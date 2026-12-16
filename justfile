@@ -1,0 +1,50 @@
+# zynthian-server — web instrument UI for a headless Zynthian box
+#
+# Ops recipes talk to ${ZHOST:-zynthian.local} over ssh (see docs/DEPLOYMENT.md).
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Full idempotent provision of the box (ssh key, audio/jackd, vnc, driver) + report
+provision:
+	bash ops/upsert-ssh-key.sh
+	bash ops/upsert-audio.sh
+	bash ops/upsert-vnc.sh
+	bash ops/upsert-ctrldev.sh
+	bash ops/check.sh
+
+# Build the Rust server for aarch64 and ship binary + SPA + systemd unit
+deploy:
+	bash ops/deploy-webui.sh
+
+# Read-only health report of the box
+check:
+	bash ops/check.sh
+
+# Upserts (each is idempotent and safe to re-run)
+upsert-ssh-key:
+	bash ops/upsert-ssh-key.sh
+
+upsert-audio:
+	bash ops/upsert-audio.sh
+
+upsert-vnc:
+	bash ops/upsert-vnc.sh
+
+upsert-ctrldev:
+	bash ops/upsert-ctrldev.sh
+
+# Copy the box's aarch64 libjack into vendor/ for cross-linking
+vendor:
+	bash ops/fetch-vendor-libs.sh
+
+# Build the aarch64 binary here (no Pi build)
+build:
+	cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28
+
+# Grab a PNG of the zynthian UI over VNC
+snap:
+	python3 ops/vncsnap.py /tmp/zynthian-screen.png
+
+# Restart the zynthian UI (it does not start until jackd is up)
+restart-ui:
+	ssh ${ZUSER:-root}@${ZHOST:-zynthian.local} 'systemctl restart zynthian.service'

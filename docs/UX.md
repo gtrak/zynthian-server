@@ -1,0 +1,391 @@
+# UX — playing a headless Zynthian from a browser
+
+The goal: pick up the phone/laptop, play the box as an instrument with the
+kept-hardware (LPK25, Launchpad X, original Launchpad), swap instruments
+without stopping, tweak sound on the fly, and never *need* a monitor.
+
+Design rule that keeps everything else simple:
+
+> **One input owns one Deck. One Deck owns one instrument.**
+> **Focus follows the hand.**
+
+Everything below follows from those two lines.
+
+---
+
+## 1. The model
+
+| Unit | What it is | Hardware / software |
+|---|---|---|
+| **Input** | thing that produces notes | LPK25, Launchpad X, original Launchpad, on-screen keyboard/touch |
+| **Deck** | a lane for one performer's hand | = one Zynthian chain |
+| **Instrument** | engine + preset loaded on a Deck | Zynthian engine + preset |
+| **Surface** | how a Deck is played | piano keys, 8×8 pads, drum pads |
+| **Rack** | parameters of the focused Deck (engine params, envelope, FX params) | Zynthian controllers |
+| **Mixer** | faders / pan / mute / solo of all Decks | Zynthian zynmixer |
+
+A **Deck** card is the atomic UI object. It shows: input name, its surface
+icon, the instrument chip (`ZynAddSubFX · Brass/Trumpet`), FX chips, level
+fader + mute. It never shows anything else.
+
+Decks are created automatically: one per detected MIDI input (plus one for the
+on-screen keyboard). No setup screen, no configuration.
+
+---
+
+## 2. Screen
+
+One screen, three zones, no navigation hierarchy except two overlays.
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│  DECKS                                              [Mixer] [Screen]  │
+│                                                                      │
+│ ┌──────────────┐  ┌─────────────────────────┐   ┌─────────────────┐  │
+│ │ ● LPK25      │  │   SURFACE (canvas)      │   │                 │  │
+│ │  ZynAddSubFX │  │   piano keys  /  pads   │   │  VNC pane       │  │
+│ │  Brass/Trump │  │                         │   │  (zynthian UI)  │  │
+│ │  vol ▓▓▓▓░░  │  │─────────────────────────│   │  collapsible    │  │
+│ │  M  S        │  │   RACK (knobs)          │   │                 │  │
+│ │              │  │  [Attack][Decay][Sust]  │   │                 │  │
+│ ├──────────────┤  │  [Release][Cutoff][Res] │   │                 │  │
+│ │ ○ Launchpad X│  └─────────────────────────┘   └─────────────────┘  │
+│ │  FluidSynth  │                                                      │
+│ │  Piano       │      focused deck = the Deck the rack edits         │
+│ └──────────────┘                                                      │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+* **Deck rail** (left, always visible): the whole "who plays what" picture.
+  Tap a card to focus it. The focused card is outlined and its surface fills
+  the centre. MIDI activity flashes the card's LED dot, so you can see which
+  hardware is talking.
+* **Centre**: the focused Deck's **Surface** (canvas) on top, its **Rack**
+  (knobs) below.
+* **Right**: **VNC pane**, collapsible (`Screen` button). It is the escape
+  hatch to the real Zynthian UI, not the main path.
+* Top bar: `Mixer` (overlay), `Screen` (VNC), `Panic` (all notes off), a
+  **monitor** control (speaker icon + level meter + latency readout) and a
+  status dot for audio/MIDI health.
+
+**Responsive**: desktop (≥ 900px) keeps the three-zone workspace above.
+Phones/small screens (portrait < 900px, or phone landscape up to 1099px wide
+with a short ≤520px viewport) use the single-screen navigation shell in
+"Mobile layout (compact screens)" at the end of this document: one function
+per screen, a persistent deck/monitor/panic header, and a five-item top tab
+bar (`Play · Sound · Seq · Mix · More`) immediately below it.
+
+---
+
+## 3. Flows
+
+### 3.1 Pick an instrument for a controller (the core loop)
+
+1. Tap the Deck card (e.g. `LPK25`).
+2. Tap the instrument chip → **Instrument browser** slides in full-screen.
+3. Left column: families (`Synth`, `Sampler`, `Piano`, `Organ`, `Drums`,
+   `Special`). Right: engines + presets, with a search box.
+4. **One tap on a preset loads it into that Deck and auditions it
+   immediately** — no OK button. The Deck keeps sounding while you browse;
+   tapping another preset just swaps it. `←` returns to the Deck.
+5. The chip now reads `FluidSynth · Piano/Acoustic Grand`.
+
+Fast path while playing: the chip's `‹ ›` arrows step through presets of the
+*current* engine without opening the browser (one tap = next sound). A 🎲
+button loads a random preset — for when you just want to find something.
+
+### 3.2 Tweak it (parameters / envelope)
+
+The **Rack** is always bound to the focused Deck, and shows the focused
+processor (the instrument, or a selected FX).
+
+* Pages: **Main** (first 8 engine params) · **Env** (attack/decay/sustain/
+  release and anything else matching envelope names) · **FX** (focused
+  processor) · **All** (everything, in a scrollable grid).
+* Gesture: **drag up/down on a knob** (relative, 300 px = full sweep).
+  Shift-drag or two-finger drag = fine (×10). Double-tap = default value.
+  Click-and-hold shows name, range, and value.
+* **Learn**: long-press a knob → "Learn MIDI CC", then move a knob on that
+  Deck's hardware. (Zynthian's own MIDI learn underneath.)
+* Values are big and live (`Attack 12 ms`), so the Rack works under a
+  finger without looking closely.
+
+### 3.3 Process it (FX)
+
+* Each Deck card has an **FX strip**: `[ + ]` and one chip per processor.
+* Tap `+` → effect browser (the same browser, filtered to effects). Pick one
+  → it is added to the chain, and its knobs fall into the Rack.
+* Tap an FX chip → Rack edits that processor; long-press → bypass / remove.
+* FX chips show bypass state (strike-through) so the live picture is honest.
+
+### 3.4 Remix (mixer)
+
+`Mixer` in the top bar overlays a classic strip view: one column per Deck —
+vertical fader (touch drag, double-tap = 0 dB), pan, **M**ute, **S**olo, and
+the Deck's name/instrument. Master fader + meter on the right. Same
+interaction language (drag, double-tap reset) as the Rack.
+
+### 3.5 Play (surfaces)
+
+The Surface depends on how the focused Deck's input is played:
+
+* **Keyboard** (LPK25, on-screen): canvas piano, 2–3 octaves. Touch: press =
+  note, Y position = velocity, two fingers = no accidental slide-off.
+  Mouse: click/drag. Computer keyboard: `a w s e d f t g y h u j k` = the
+  usual chromatic run, `z`/`x` = octave, `c`/`v` = velocity.
+* **Launchpad** (X or original): a canvas mirror of the physical 8×8 grid.
+  Pads produce notes in the Deck's current **scale** (root + scale selector
+  in the surface header, e.g. `C minor`), lowest pad bottom-left; the canvas
+  lights exactly what the hardware LEDs light. Tapping a pad on screen does
+  the same as pressing it; the physical LED is driven back.
+  Side buttons: octave up/down, scale next, preset next/prev.
+* Both surfaces show held notes lighting up from **hardware input** too (our
+  MIDI tap), so the screen is a faithful "what's happening" display.
+
+### 3.6 Escape hatch: the VNC pane
+
+`Screen` slides over the real Zynthian UI (1024×768, x11vnc) with pointer
+input. Use it for anything outside this UI (zynseq, snapshots, admin,
+engine-native GUIs on display :1). Toggle with `v`.
+
+---
+
+## 4. Interaction language (one set of rules everywhere)
+
+| Gesture | Meaning |
+|---|---|
+| tap | select / load / press |
+| drag vertical | change a value (knob, fader) |
+| drag horizontal | pan, scroll lists |
+| double-tap knob/fader | reset to default |
+| long-press | context menu (learn MIDI, remove, bypass) |
+| two-finger drag | fine adjust |
+
+Keyboard: `1…9` focus deck · `Tab` cycle decks · `←→↑↓` rack select/adjust
+· `[ ]` octave · `, .` prev/next preset · `f` FX page · `m` mixer ·
+`v` VNC · `Space` panic.
+
+**Safety**: every path that can lose a note-off releases it — window blur,
+WebSocket drop, Deck switch → `All Notes Off` on that Deck's channel. Panic
+is always one tap away.
+
+---
+
+## 5. Hearing it: low-latency monitoring in the browser
+
+The box usually has no speakers/screen attached to it, so the browser can
+**play the mix out of its own speakers** — the instrument is then complete in
+one tab.
+
+* **What is streamed**: the Zynthian master bus, tapped from
+  `system:playback_1/2` (post-mixer, post-FX) as 48 kHz stereo PCM.
+* **Transport**: `/ws/audio`, binary WebSocket frames — 8-byte header
+  (`seq`, `frames`, `flags`) + interleaved `i16` stereo. No encoder, no extra
+  library, ~1.5 Mbit/s on the LAN; a 512-frame block per JACK period.
+* **Playback**: an `AudioWorklet` with a small jitter buffer. Target buffer
+  is selectable in the monitor menu: **Low** (~20 ms) · **Balanced** (~40 ms,
+  default) · **Safe** (~80 ms). The worklet reports underruns and the buffer
+  is nudged up only when it actually starves, never below target.
+* **Honest latency**: the readout shows measured buffer + JACK period
+  (`512×3 @48k ≈ 21 ms`), so you know what you are feeling.
+* **Failure behaviour**: dropped blocks (slow client) are skipped rather than
+  queued — late audio is worse than a gap. When monitoring is off the server
+  does not stream anything (the socket is simply not opened).
+* **Local vs remote**: if you do have speakers on the box, toggle the monitor
+  off — you do not want both.
+
+Monitor control in the top bar: speaker on/off, volume (its own fader,
+independent of the mixer), buffer mode, level meter, latency readout.
+
+---
+
+## 6. What maps to what (feasibility)
+
+This UX assumes we can read/write Zynthian's live state. Concretely:
+
+| UX concept | Zynthian API (via a small `ctrldev_user` driver) |
+|---|---|
+| Deck = chain | `state_manager.chain_manager.add_chain(...)` / `remove_chain` |
+| Instrument | engine code + `processor.set_preset` |
+| Rack knobs | focused `processor.controllers` (name/value/min/max) |
+| FX | `chain_manager.add_processor(chain_id, eng_code)` |
+| Mixer | zynmixer: chain level / balance / mute / solo |
+| Delegate per input | `chain_manager.set_chain_midi_inputs(chain_id, [zmip…)`) |
+| Note injection | our JACK client → `ZynMidiRouter:devN_in` |
+| Hardware LED feedback | our JACK client → `system:midi_playback_N` |
+| VNC | RFB proxy → x11vnc :5900 |
+| Monitor audio | JACK client audio inputs ← `system:playback_1/2`, PCM over `/ws/audio` |
+
+The driver is the only Python we add (≈200 lines, runs inside the existing
+Zynthian UI process), because Zynthian has no external state API. The Rust
+binary remains the only long-running process we own: it serves the SPA, the
+MIDI bridge and the VNC proxy.
+
+---
+
+## 7. Build order (coherent first, complete later)
+
+1. **Monitor audio** (hear the box in the tab) + MIDI bridge (play it).
+2. Deck rail + focus + **instrument browser → chain** (the core loop).
+3. Canvas keyboard surface + Rack (params + envelope page).
+4. Preset `‹ ›` fast path.
+5. Mixer overlay.
+6. FX strip + effect browser.
+7. Launchpad surface mirrors (X, then original) with LED round-trip.
+8. VNC pane.
+9. Learn MIDI + fine gestures + polish.
+
+Each step leaves a usable instrument; nothing depends on a later step.
+
+## Launchpad surface (pads view)
+
+The Launchpad is **hardware-first**: the Rust bridge (`src/launchpad.rs`)
+owns the Launchpad with no browser open (input taps, LEDs, Programmer mode,
+transport, mixer).  The browser pads view is a **mirror/remote** of that
+state: it renders the LED surface from `GET /api/lp/state` and every click /
+pad press posts a `POST /api/lp/action` to the same state machine the
+hardware uses.  The browser never drives LED SysEx or handles hardware taps
+itself anymore.
+
+The pads view mirrors the Launchpad X's printed layout 1:1 (see
+`docs/launchpad.md` for the full table): top row **▲ ▼ ◄ ► / Session / Note /
+Custom / Capture MIDI**, right column **Volume / Pan / Send A / Send B /
+Stop Clip / Mute / Solo / Record Arm**, and the 8×8 grid between them.
+
+* **Session = STEPPER**: rows are steps, columns are tracks (decks); a pad
+  toggles that deck's step, each track has its own colour (same palette as
+  Ableton's Session clip columns). ▲▼ = step page, ◄► = select deck.
+* **Note = NOTES**: pads play the **armed deck** in the selected scale (the
+  note transform runs in the JACK realtime callback at the tap event's frame
+offset).  ▲▼ = octave, ◄► = root key.  While the sequencer runs, played
+  notes are captured into the armed deck's pattern at the current step
+  (Capture MIDI).
+* **Custom = PIANO ROLL**: 8 pitches × 8 steps of the armed deck.
+  ▲▼ = pitch window, ◄► = step page.
+* **Right column = the hardware's Mixer functions**: Volume and Pan replace
+  the grid with per-track faders (vertical / horizontal); Stop Clip, Mute,
+  Solo and Record Arm overlay the bottom row with per-track triggers
+  (stop / mute / solo / **arm the deck for the pads**).  Selecting a function
+  again closes it.
+* **Capture MIDI** (`●`) starts/stops the sequencer (red LED while running).
+
+**In the web UI**: Play → Pads shows whether a Launchpad is detected on USB
+(warning in amber when not) and has a `?` **Launchpad help** sheet/modal with
+the full top-row/right-column/grid reference and live mode/armed-deck info.
+The on-screen pads are a touch mirror — tapping them does exactly what the
+hardware does.
+
+**Armed deck**: the Launchpad's pads (Note/Custom) and RT note transform
+target the *armed deck*, which is independent of the browser's focused deck
+and the web UI's active chain.  Record Arm selects it; the choice persists in
+`/zynthian/zynthian-my-data/webui-launchpad.json` together with the pad mode,
+mixer function, scale, root, octave and page (survives restarts and is
+independent of browser localStorage).
+
+While the bridge runs, Rust keeps the Launchpad in Programmer mode and
+returns it to Live mode on service exit; Zynthian's built-in Launchpad X
+driver is unloaded and the raw Launchpad input is unrouted from the chains so
+pads cannot double-trigger (see `docs/DEPLOYMENT.md`).
+
+
+---
+
+## Mobile layout (compact screens)
+
+Small screens do one job at a time. Below `900px` the workspace is replaced
+by a single-screen shell; desktop keeps the multi-zone workspace unchanged.
+The same state and components back both presentations.
+
+```
+┌─────────────────────────────────┐
+│ [● LPK25 · ZynAddSubFX ▾] 🔊21ms │  deck pill      monitor pill
+│                              [panic]│
+├─────────────────────────────────┤
+│ ▶Play ♪Sound ▦Seq 🎚Mix ⋯More   │  top tab bar
+├─────────────────────────────────┤
+│                                 │
+│          one screen             │
+│                                 │
+│                                 │
+└─────────────────────────────────┘
+```
+
+### Persistent shell
+
+- **Deck pill** (left): activity dot + focused deck title · instrument. Tap
+  opens the **Deck sheet** (bottom sheet): every deck card (input dot, name,
+  instrument, channel, level, focus), tap to focus, `presets` /
+  `instrument` actions, and `＋ deck`.
+- **Monitor pill** (right): speaker on/off + compact latency readout. Tap
+  opens the **Monitor sheet**: monitor toggle, latency/underrun detail,
+  jitter-buffer mode, output device.
+- **Panic**: always one tap, on every screen.
+- **Fullscreen** (`⛶`): enters/exits browser fullscreen (also in the desktop top
+  bar); hosts a clean instrument view with the browser chrome hidden.
+- The shell is hidden only while the VNC screen is open full-bleed.
+
+### The five screens
+
+| Tab | One job | Contents |
+|---|---|---|
+| **Play** | Make sound with the focused deck | Full-height canvas surface; `keys │ pads` toggle; contextual strip (pads: Launchpad mode/scale/page and an explicit "Launchpad plays: *deck*" label since the hardware armed deck is independent of web focus; keys: octave ±). No rack, deck rail, mixer or sequencer; follow-focus lives in More → Devices. |
+| **Sound** | Shape the focused deck's sound | Sub-tabs `Presets │ Params │ FX`. **Presets:** bank/search/list, one-tap load & audition, change-instrument picker, preset ‹ ›. **Params:** full-height knob grid for the selected processor with Main/Env/All pages and large values. **FX:** synth + FX slots for the focused deck (bypass state shown), add effect (searchable Audio Effect catalog), remove with confirm; tap a slot to edit its params. |
+| **Seq** | Operate and edit the pattern | Header: play/stop, BPM, length, Clear (confirm). `Steps │ Roll` sub-tabs: steps grid with deck rows and playhead; piano roll for the focused deck with octave window. Transport persists across tabs. |
+| **Mix** | Balance the decks | One channel strip per deck in a horizontal snap-scrolling carousel (peek of next): tall fader, pan, mute, solo, level readout, name/instrument. Double-tap fader resets. |
+| **More** | Orchestration / secondary pages | Push-list of full-screen pages with a back button: **Snapshots & ZS3**, **Screen (VNC)**, **Devices & routing**, **About/status**. |
+
+`Step │ Roll` and `Presets │ Params │ FX` are modes of one screen, not
+navigation levels. Top tabs switch jobs; state (focused deck, transport,
+scroll, search) is preserved. Switching away from Play releases held notes.
+
+### Deck sheet and cross-links
+
+- The Deck sheet is the universal focused-deck switcher (Play/Sound/Seq).
+- Instrument chip → **Sound → Presets**; `＋ deck` opens the engine picker;
+  FX actions → **Sound → FX**.
+- The Launchpad's armed deck is shown separately in Play→Pads (`Launchpad
+  plays: …`) so the adult knows what the child's hardware pads target.
+- Mix columns identify decks; Seq steps rows show each deck's title.
+
+### More pages and navigation rules
+
+- **Snapshots & ZS3** — current snapshot, save with inline overwrite confirm,
+  snapshot list with two-step load confirm, ZS3 prev/next/save/load.
+- **Screen (VNC)** — full-bleed RFB view with a floating `← back` chip; closing
+  destroys the VNC client; top nav/header are hidden while open.
+- **Devices & routing** — physical inputs with follow state, follow-focus
+  toggle, Launchpad read-only note; tap a device to configure its port
+  assignment/note-range rules; back returns to the list.
+- **About/status** — connection status, deck/processor summary, engine
+  bridge/sequencer latency hint.
+- **Back behaviour:** browser/Android back closes an open sheet or exits VNC,
+  then pops a More sub-page, then returns to the previous top tab.
+  Hash routes (`#/play`, `#/sound/params`, `#/seq`, `#/mix`,
+  `#/more/snapshots`, `#/more/screen`, `#/more/devices`, `#/more/about`)
+  keep reloads and deep links predictable.
+- **Sheets** (deck, monitor) are transient: backdrop tap, close button, Esc,
+  or Back closes them.
+- **Touch rules:** primary controls (header, tabs, nav, sheets, lists) are
+  ≥ 44px tall (40px in short landscape chrome); dense grids (step cells,
+  piano-roll cells) stay compact and scroll horizontally where needed;
+  safe-area insets on the top chrome and content edges; no hover-only actions;
+  one primary scroll container per screen; the surface canvas resizes when
+  returning to Play or rotating the device.
+- **Landscape phones** (≤1099px wide, ≤520px high) keep the compact shell:
+  top chrome shrinks slightly, nav tabs stay a single horizontal row, Mix
+  shows two strips per width, and the active screen survives rotation.
+
+### Existing elements on compact
+
+| Desktop element | Compact home |
+|---|---|
+| deck rail | Deck sheet from the deck pill |
+| surface + rack stacked | Play (surface) and Sound→Params (rack) |
+| instrument/preset modal | Sound→Presets (engine picker for `＋ deck` stays a full-screen sheet) |
+| mixer overlay | Mix tab |
+| seq + roll combined | Seq tab with `Steps │ Roll` |
+| snapshots modal | More → Snapshots & ZS3 |
+| VNC side pane | More → Screen (full-bleed) |
+| top-bar monitor/latency/buffer | monitor pill → Monitor sheet |
+| top-bar mixer/steps/snapshots/screen buttons | top tabs / More (desktop buttons unchanged) |
+| `#modebar` focus sheets / `⤢` expand buttons | removed; replaced by the compact shell |

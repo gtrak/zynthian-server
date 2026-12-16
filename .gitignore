@@ -1,0 +1,24 @@
+node_modules/
+public/*.js
+
+# Rust build outputs
+target/
+addons/zynthian-bridge/target/
+
+# Link-time vendor libraries fetched from the box by ops/fetch-vendor-libs.sh.
+# libzynseq.so is GPL upstream code and is never redistributed here - see NOTICE.
+vendor/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local secrets and certificates - never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editor/OS noise
+.DS_Store

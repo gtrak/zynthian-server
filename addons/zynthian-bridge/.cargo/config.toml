@@ -1,0 +1,24 @@
+# Cross build for the Raspberry Pi (Debian 13 trixie, aarch64, glibc 2.41).
+#
+#   cd addons/zynthian-bridge
+#   cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28
+#
+# `../../vendor/aarch64-linux-gnu` holds the link-time libraries fetched from
+# the box by `bash ops/fetch-vendor-libs.sh`; it is resolved relative to this
+# crate's directory, which is where cargo runs.  The libraries are needed at
+# link time only - the Pi resolves the real ones at runtime.
+#
+# `-L` (not `-Lnative=`) because the zig cc wrapper hands link args straight to
+# lld, which does not understand clang's `native=` prefix.  The libraries
+# themselves are named by `#[link(name = "zynseq")]` / `#[link(name = "jack")]`
+# in `src/ffi.rs`, so no `-l` link arg is needed here.
+#
+# Note: cargo also reads the repo-root `.cargo/config.toml` when building from
+# here, so its root-relative `-Lvendor/aarch64-linux-gnu` is passed too and lld
+# warns that the directory does not exist from this cwd.  Harmless (the libs
+# below are found), but it is why every addon link prints one warning.
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = [
+  "-C", "link-arg=-L../../vendor/aarch64-linux-gnu",
+]

@@ -1,0 +1,243 @@
+# zynthian-server
+
+A complete, low-latency **web + Launchpad instrument for a headless Zynthian box**.
+
+`zynthian-server` turns a Raspberry Pi running [Zynthian](https://zynthian.org) into a
+playable, self-contained instrument with **no monitor, no keyboard and no X11 required**:
+physical MIDI controllers and Launchpads play the synths directly through JACK, the
+sequencer runs in Zynthian's own `zynseq` engine, and a strict TypeScript SPA provides
+observability, deep editing, mixing, snapshots, audio monitoring and VNC when you want a
+screen.
+
+The project is deliberately split along a licence boundary:
+
+* **`zynthian-webui` (MIT)** — the Rust HTTP/WebSocket server, the strict TypeScript web
+  front end, and the idempotent provisioning scripts.
+* **`zynthian-bridge` (GPL-3.0-or-later)** — a separate companion daemon in
+  [`addons/zynthian-bridge/`](addons/zynthian-bridge/) that hosts Zynthian's GPL `zynseq`
+  sequencer engine and exposes it over a Unix-socket RPC, plus the control-device driver
+  that runs inside the Zynthian UI process.
+
+No GPL code is linked into the MIT binary; the processes talk over documented sockets and
+SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
+
+![Desktop workspace](docs/screenshots/desktop.png)
+
+## Highlights
+
+### Play it
+
+* **Canvas keyboard** with velocity by touch/pointer, computer-keyboard playing
+  (`a w s e d f t g y h u j k`, `z`/`x` for octave) and multi-touch chords.
+* **8×8 pads** with scales/roots, step toggling, note entry, piano-roll layout and
+  mixer functions — mirrored live from the hardware surface.
+* **Launchpad X and original Launchpad (MK1)**, hardware-first:
+  * `Session` = step sequencer, `Note` = play/record notes, `Custom` = piano roll.
+  * Top row `▲ ▼ ◄ ►` navigation, `● Capture MIDI` transport.
+  * Right column uses the printed mixer functions (`Volume`, `Pan`, `Send A/B`,
+    `Stop Clip`, `Mute`, `Solo`, `Record Arm`).
+  * Pad notes are remapped in the JACK realtime callback straight into the armed deck's
+    MIDI channel at the original event time — **the browser and Python are never in the
+    note path**.
+  * USB hotplug is handled automatically; capture indices are rewired after replug.
+* **Hardware MIDI keyboards** play the focused deck, with per-device routing rules that
+  can split or map note ranges to specific decks/channels.
+* **Panic** (button or Space) sends all-notes-off/all-sound-off on every channel.
+
+### Shape the sound
+
+* **Decks** map 1:1 to Zynthian chains: add, rename, change instrument, browse banks and
+  presets, add/remove effects, and delete.
+* **Rack** exposes engine and FX parameters as touch-friendly knobs, including envelope
+  and effect pages, with keyboard-accessible controls.
+* **Mixer** controls every deck's level, balance, mute and solo.
+* **Snapshots and ZS3** list, save, load and step through set-list states without
+  leaving the UI. Full snapshots include the sequencer state.
+
+### Write and arrange
+
+* **Step sequencer** (one row per deck) and **piano roll** for chromatic editing, backed
+  by Zynthian's own `zynseq` engine and persisted on the box.
+* Tempo, transport, pattern length, note add/remove, two-step clear and playhead polling.
+* Step/roll edits made in the browser are visible in the native Zynthian UI and vice
+  versa, because both drive the same engine through the `zynseq` shim.
+
+### Listen and observe
+
+* **Low-latency master-bus monitor** over `/ws/audio`: 48 kHz stereo PCM tapped from
+  `zynmixer_bus`, an `AudioWorklet` jitter buffer with drift correction, and an
+  output-device picker where the browser supports it.
+* **Built-in VNC** (`/ws/vnc`) proxies the real Zynthian UI into a canvas, with pointer
+  and keyboard input — an escape hatch for Zynthian screens this app doesn't wrap.
+* **Fullscreen**, **mobile layout** (one function per screen, top tabs, hash routing,
+  bottom sheets, landscape support), and **desktop workspace** for at-a-glance control.
+* **Launchpad help** in-app: connection state, current mode/armed deck, and the complete
+  button reference.
+
+## Screenshots
+
+| Mobile Play | Mobile Pads | Launchpad Help |
+|---|---|---|
+| ![Mobile play](docs/screenshots/mobile-play.png) | ![Mobile pads](docs/screenshots/mobile-pads.png) | ![Launchpad help](docs/screenshots/mobile-help.png) |
+
+| Sound | Sequencer Roll | Mixer |
+|---|---|---|
+| ![Sound](docs/screenshots/mobile-sound.png) | ![Sequencer roll](docs/screenshots/mobile-seq-roll.png) | ![Mixer](docs/screenshots/mobile-mix.png) |
+
+![Mobile landscape pads](docs/screenshots/mobile-landscape.png)
+
+## Architecture
+
+```text
+┌──────────────────────────── Browser (strict TypeScript SPA) ───────────────────────────┐
+│  canvas keys/pads · knob rack · sequencer/roll · mixer · snapshots · VNC · monitor      │
+└───────┬───────────────┬──────────────────┬────────────────────┬──────────────────────┘
+        │ /ws/midi      │ /ws/audio        │ /ws/vnc            │ /api/*
+        ▼               ▼                  ▼                    ▼
+┌──────────────────────────────── zynthian-webui (MIT, Rust) ────────────────────────────┐
+│  JACK bridge (MIDI taps/transform/output, master-bus PCM tap)                           │
+│  HTTP + WebSocket server (HTTP :8088, HTTPS :8443)                                      │
+│  ctrldev SysEx RPC client · seq_rpc Unix-socket client · snapshot orchestration         │
+│  Launchpad surface state machine + device discovery/wiring                              │
+└───────┬───────────────────────────┬─────────────────────────────┬──────────────────────┘
+        │ JACK (RT)                 │ SysEx over virtual MIDI     │ Unix socket JSON RPC
+        ▼                           ▼                             ▼
+  ZynMidiRouter / zynmixer   zynthian-ui + ctrldev driver   zynthian-bridge (GPL addon)
+  synths + audio bus         (inside Zynthian process)       libzynseq + JACK client `zynseq`
+                                                             ▲
+                                                             │ Python shim (`RpcLibSeq`)
+                                                       native Zynthian UI / zynseq.py
+```
+
+Key design points:
+
+* **The box owns the performance state.** Sequencer patterns/scheduling live in
+  `zynseq`; decks and Launchpad settings are persisted on the box; the browser is a view
+  and remote.
+* **No browser in the hardware note path.** Launchpad pad events are transformed in the
+  JACK realtime callback and written to `midi_out` in the same cycle/offset.
+* **Two process boundaries for GPL compliance and reliability.** The GPL addon owns the
+  single `zynseq` engine and JACK client; the MIT server talks to it through framed JSON
+  RPC. Mixer/snapshot/chain operations stay inside the Zynthian UI process via a small
+  GPL ctrldev driver, reached over SysEx.
+* **Idempotent operations.** Everything provisioned on the box is an upsert script under
+  [`ops/`](ops/), with backups and rollback where a change touches upstream files.
+
+Deeper reading: [Architecture](docs/ARCHITECTURE.md),
+[HTTP/WebSocket API](docs/API.md), [Deployment & operations](docs/DEPLOYMENT.md),
+[Development](docs/DEVELOPMENT.md), [UX design](docs/UX.md),
+[Launchpad MIDI reference](docs/launchpad.md),
+[Zynthian platform research](docs/platform.md), and the
+[GPL addon protocol](addons/zynthian-bridge/PROTOCOL.md).
+
+## Repository layout
+
+```text
+Cargo.toml, src/                 MIT Rust server (HTTP/WS, JACK, MIDI, Launchpad, seq/snapshots)
+web/, public/style.css           strict TypeScript SPA sources; tsc emits public/*.js
+addons/zynthian-bridge/          GPL-3.0-or-later addon: engine daemon, shim, ctrldev driver
+ops/                             idempotent provisioning/deploy scripts + justfile recipes
+docs/                            architecture, API, deployment, UX, Launchpad and screenshots
+examples/                        curl tour, standalone WebSocket note player, Launchpad sheet
+```
+
+## Quick start
+
+Tested on a Raspberry Pi 4 running ZynthianOS (Vangelis, aarch64) with the onboard
+headphone output and JACK 2. The server is cross-compiled on a Linux workstation; nothing
+is built on the Pi.
+
+### Prerequisites
+
+* A reachable Zynthian box with SSH access (root or a sudo-capable account).
+* Rust toolchain + [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and
+  Zig 0.14.x for the `aarch64-unknown-linux-gnu.2.28` target.
+* Python 3 with `paramiko` (only for the initial password bootstrap of
+  `ops/upsert-ssh-key.sh`).
+* Node.js and TypeScript (`npm install` installs `typescript`; `bash ops/build-web.sh`
+  type-checks and emits `public/*.js`). The compiled JS is git-ignored.
+* The aarch64 link-time vendor libraries copied from the box (see below). They are not
+  committed: `libzynseq.so` is GPL upstream code and `libjack` is fetched from the target
+  system.
+
+```bash
+# 1. Configure access and secrets locally (never commit these)
+cp examples/config.env.example .env        # then edit; source it or export vars
+export ZHOST=zynthian.local ZUSER=root
+export VNC_PASS='choose-a-short-password'  # RFB uses at most 8 characters
+# only for first-time password bootstrap:
+# export ZPASS='...'
+
+# 2. Build frontend and Rust binaries
+npm install
+bash ops/build-web.sh
+bash ops/fetch-vendor-libs.sh              # copies libjack + libzynseq.so into vendor/
+cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28
+
+# 3. Provision the box (each step is idempotent and backs up touched files)
+bash ops/upsert-ssh-key.sh
+bash ops/upsert-audio.sh
+bash ops/upsert-vnc.sh
+bash ops/upsert-ctrldev.sh
+bash ops/upsert-zynseq-shim.sh             # deploys the bridge + shim + systemd ordering
+
+# 4. Deploy the server + SPA and check health
+bash ops/deploy-webui.sh
+bash ops/check.sh
+```
+
+Open **`https://<box>:8443/`** (accept the certificate warning if the box certificate is
+self-signed) or **`http://<box>:8088/`**. HTTPS is required for secure-context browser
+features (the `AudioWorklet` monitor path and output-device selection). HTTPS is served
+when a certificate/key pair is present at the configured paths (by default Zynthian's
+webconf certificate under `/zynthian/zynthian-webconf/cert/`).
+
+See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the full sequence, environment
+variables, rollback (`bash ops/upsert-zynseq-shim.sh --revert`), service layout and
+troubleshooting.
+
+## Environment and security
+
+* **No credentials or private hostnames are committed.** Host, user, VNC password and
+  bootstrap password are environment variables (`ZHOST`, `ZUSER`, `ZPORT`, `ZPASS`,
+  `VNC_PASS`).
+* **`VNC_PASS` is required** by `ops/upsert-vnc.sh`, `ops/deploy-webui.sh` and the Rust
+  VNC proxy (`/ws/vnc`); there is no fallback password.
+* Defaults: `ZHOST` defaults to `zynthian.local` (mDNS) and `ZUSER` to `root`.
+  `ops/upsert-ssh-key.sh` installs your SSH public key so later scripts use key auth and
+  do not need `ZPASS`.
+* Use `docs/DEPLOYMENT.md` for the security checklist (TLS certificates, firewall, VNC
+  password hygiene, least-privilege box access).
+* See [`SECURITY.md`](SECURITY.md) for reporting and scope.
+
+## Examples
+
+* [`examples/config.env.example`](examples/config.env.example) — all overridable
+  environment variables.
+* [`examples/api-tour.sh`](examples/api-tour.sh) — a safe, read-only `curl` tour of the
+  REST API.
+* [`examples/play-note.html`](examples/play-note.html) — standalone browser example that
+  sends MIDI notes over `/ws/midi` and demonstrates panic.
+* [`examples/launchpad-cheatsheet.md`](examples/launchpad-cheatsheet.md) — printable
+  Launchpad X / MK1 button map.
+
+## Tests
+
+* Rust unit tests (JACK transforms, protocol parsing, snapshot/seq validation, etc.):
+
+  ```bash
+  cargo test --offline
+  ```
+
+* Addon tests run on the box against the live socket; see
+  [`addons/zynthian-bridge/README.md`](addons/zynthian-bridge/README.md).
+* Frontend type-checking is enforced by `bash ops/build-web.sh` (`tsc --noEmit`-strict
+  build; any type error fails deployment).
+
+## Licence
+
+* Main server, web front end, ops scripts, docs and examples: **MIT** — see
+  [`LICENSE`](LICENSE).
+* `addons/zynthian-bridge/`: **GPL-3.0-or-later** — see
+  [`addons/zynthian-bridge/LICENSE`](addons/zynthian-bridge/LICENSE).
+* Upstream Zynthian and third-party components are credited in [`NOTICE`](NOTICE).

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zynthian MIDI WebSocket example</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 2rem auto; max-width: 42rem;
+         padding: 0 1rem; background: #0f1117; color: #e8ecf4; }
+  h1 { font-size: 1.2rem; }
+  label { display: block; margin: .75rem 0 .2rem; color: #8c96a8; }
+  input { padding: .45rem .6rem; width: 100%; box-sizing: border-box;
+          background: #171b24; color: inherit; border: 1px solid #333b4b; border-radius: 6px; }
+  .row { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; }
+  button { font: inherit; padding: .65rem 1rem; border-radius: 8px; border: 1px solid #354052;
+           background: #1d2433; color: #e8ecf4; cursor: pointer; touch-action: none; }
+  button:active { background: #2b6f69; border-color: #5fd0c7; }
+  button.panic { margin-left: auto; border-color: #8a3a3a; color: #ffb8b8; }
+  #status { margin-top: 1rem; color: #8c96a8; white-space: pre-wrap; }
+  #decks { color: #8c96a8; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Zynthian MIDI WebSocket example</h1>
+<p>Connects to <code>/ws/midi</code> and sends binary MIDI frames to the focused deck's
+synth. Tap/hold a note button; release to send note-off. Panic sends all notes/sound off.
+Tip: if HTTPS uses a self-signed certificate, visit <code>https://&lt;box&gt;:8443/</code>
+once and accept the certificate, then reload this page.</p>
+
+<label for="host">Box host[:port]</label>
+<input id="host" value="">
+<div class="row">
+  <button id="connect">Connect</button>
+  <button data-note="60">C4</button>
+  <button data-note="64">E4</button>
+  <button data-note="67">G4</button>
+  <button data-note="72">C5</button>
+  <button id="panic" class="panic">Panic</button>
+</div>
+<div id="status">not connected</div>
+<div id="decks"></div>
+
+<script>
+const hostInput = document.getElementById("host");
+const statusEl = document.getElementById("status");
+const decksEl = document.getElementById("decks");
+hostInput.value = location.host || "zynthian.local:8443";
+
+let ws = null;
+let scheme = location.protocol === "http:" ? "ws" : "wss";
+
+function setStatus(text) { statusEl.textContent = text; }
+
+function send(bytes) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    setStatus("not connected — press Connect");
+    return;
+  }
+  ws.send(new Uint8Array(bytes));
+}
+
+function connect() {
+  if (ws) { try { ws.close(); } catch (_) {} }
+  const host = hostInput.value.trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  if (location.protocol !== "https:") scheme = "ws";
+  const url = `${scheme}://${host}/ws/midi`;
+  setStatus(`connecting to ${url} …`);
+  ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    setStatus("connected — tap a note button");
+    loadState(host);
+  };
+  ws.onclose = () => setStatus("disconnected");
+  ws.onerror = () => setStatus("connection error (check host, certificate, and network)");
+}
+
+async function loadState(host) {
+  try {
+    const res = await fetch(`${scheme === "wss" ? "https" : "http"}://${host}/api/state`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const chains = (data.zynthian && data.zynthian.chains) || [];
+    const names = chains.filter((c) => c.id !== 0).map((c) => c.title || `chain ${c.id}`);
+    decksEl.textContent = names.length ? `Decks on box: ${names.join(", ")}` : "";
+  } catch (_) {
+    /* fetch may be blocked cross-origin or by an untrusted certificate; MIDI still works */
+  }
+}
+
+function noteOn(note) {
+  send([0x01, 0x90, note, 100]);
+}
+function noteOff(note) {
+  send([0x01, 0x80, note, 0]);
+}
+
+document.getElementById("connect").addEventListener("click", connect);
+document.getElementById("panic").addEventListener("click", () => send([0x03]));
+for (const btn of document.querySelectorAll("[data-note]")) {
+  const note = Number(btn.dataset.note);
+  btn.addEventListener("pointerdown", (e) => {
+    btn.setPointerCapture(e.pointerId);
+    noteOn(note);
+    e.preventDefault();
+  });
+  const release = () => noteOff(note);
+  btn.addEventListener("pointerup", release);
+  btn.addEventListener("pointercancel", release);
+  btn.addEventListener("lostpointercapture", release);
+}
+window.addEventListener("beforeunload", () => { if (ws) ws.close(); });
+</script>
+</body>
+</html>

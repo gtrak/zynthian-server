@@ -1,0 +1,13 @@
+# Cross build for the Raspberry Pi (Debian 13 trixie, aarch64, glibc 2.41).
+#
+#   cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28
+#
+# `vendor/aarch64-linux-gnu/libjack.so.0` is a copy of the box's libjack (see
+# ops/fetch-vendor-libs.sh) - it is only needed at link time; the binary
+# resolves the real one at runtime.
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = [
+  "-C", "link-arg=-Lvendor/aarch64-linux-gnu",
+  "-C", "link-arg=-ljack",
+]

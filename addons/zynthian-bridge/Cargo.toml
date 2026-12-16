@@ -1,0 +1,21 @@
+[package]
+name = "zynthian-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "GPL addon daemon: owns the zynseq engine for the zynthian-webui instrument (separate process, never linked into the MIT server)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "net",
+    "signal",
+    "io-util",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+crossbeam-queue = "0.3"

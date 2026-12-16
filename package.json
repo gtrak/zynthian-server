@@ -1,0 +1,14 @@
+{
+  "name": "zynthian-webui-frontend",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript frontend for the Zynthian web instrument UI (compiled to public/)",
+  "scripts": {
+    "build": "tsc -p web/tsconfig.json",
+    "watch": "tsc -p web/tsconfig.json --watch",
+    "typecheck": "tsc -p web/tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

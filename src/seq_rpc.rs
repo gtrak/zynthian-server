@@ -1,0 +1,545 @@
+//! Minimal MIT client for the `zynthian-bridge` RPC socket.
+//!
+//! The GPL addon `addons/zynthian-bridge/` is the only process that links
+//! `libzynseq.so`; this module speaks its documented wire protocol
+//! (`addons/zynthian-bridge/PROTOCOL.md`):
+//!
+//! ```text
+//! frame    := uint32_be length | UTF-8 JSON payload
+//! request  := {"id": <number>, "fn": "<name>", "args": [...]}
+//! response := {"id": <same>, "ok": true,  "result": <...>, "blobs": ["<base64>", ...]}
+//!           | {"id": <same>, "ok": false, "err": "<message>"}
+//! ```
+//!
+//! One request per connection (as documented), serialized locally by a mutex
+//! and executed on the blocking thread pool so a slow call (`getState` takes
+//! ~130 ms on the Pi) never blocks a tokio worker.  Nothing here is GPL code:
+//! only the documented protocol.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+/// Default bridge socket (`RuntimeDirectory=` of `zynthian-bridge.service`).
+pub const DEFAULT_SOCKET: &str = "/run/zynthian-bridge/seq.sock";
+/// `getState()` on the Pi takes ~130 ms; past this bound the bridge is wedged.
+const IO_TIMEOUT: Duration = Duration::from_secs(8);
+/// Short per-request connect retry: the daemon may be restarting.
+const CONNECT_ATTEMPTS: u32 = 3;
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(60);
+/// Protocol frame limit (16 MiB).
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// `getPattern()` / `getPatternAt()` answer this when the slot is empty.
+pub const PATTERN_NONE: u32 = u32::MAX;
+
+/// Why a bridge call failed.  Mapped onto HTTP status codes by the routes:
+/// `Unavailable` -> 503 (the engine host is down), `Rpc` -> 502 (the bridge
+/// answered a domain error or a bad frame).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeqError {
+    Unavailable(String),
+    Rpc(String),
+}
+
+impl std::fmt::Display for SeqError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SeqError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            SeqError::Rpc(m) => write!(f, "rpc error: {m}"),
+        }
+    }
+}
+
+/// One RPC answer: the JSON `result` plus any decoded `blobs`.
+#[derive(Clone, Debug)]
+pub struct SeqReply {
+    pub result: Value,
+    pub blobs: Vec<Vec<u8>>,
+}
+
+/// Serialized Unix-socket client for `/run/zynthian-bridge/seq.sock`.
+pub struct SeqRpc {
+    socket: PathBuf,
+    next_id: AtomicU64,
+    /// The bridge serializes libzynseq calls itself; this lock keeps one
+    /// in-process request (e.g. `selectPattern` followed by `addNote`) from
+    /// interleaving with another HTTP handler's request.
+    lock: Mutex<()>,
+}
+
+impl SeqRpc {
+    /// Socket path from `ZYNSEQ_SOCK`, then `ZYNTHIAN_BRIDGE_SOCK`, else
+    /// [`DEFAULT_SOCKET`].  The env overrides exist for tests.
+    pub fn from_env() -> Self {
+        let socket = std::env::var("ZYNSEQ_SOCK")
+            .or_else(|_| std::env::var("ZYNTHIAN_BRIDGE_SOCK"))
+            .unwrap_or_else(|_| DEFAULT_SOCKET.to_string());
+        Self::with_socket(socket)
+    }
+
+    pub fn with_socket(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            next_id: AtomicU64::new(0),
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
+    /// One framed request/response round trip.
+    pub async fn call(&self, func: &str, args: Value) -> Result<SeqReply, SeqError> {
+        let _serial = self.lock.lock().await;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let socket = self.socket.clone();
+        let func = func.to_string();
+        let args = if args.is_null() { json!([]) } else { args };
+        tokio::task::spawn_blocking(move || call_blocking(&socket, id, &func, args))
+            .await
+            .map_err(|e| SeqError::Rpc(format!("rpc worker failed: {e}")))?
+    }
+
+    // -- typed helpers used by the /api/seq routes -------------------------
+
+    /// `getState` -> the engine's state JSON (`patns` holds pattern events).
+    pub async fn get_state(&self) -> Result<Value, SeqError> {
+        let reply = self.call("getState", json!([])).await?;
+        let bytes = reply
+            .blobs
+            .first()
+            .ok_or_else(|| SeqError::Rpc("getState: response carries no state blob".to_string()))?;
+        serde_json::from_slice(bytes)
+            .map_err(|e| SeqError::Rpc(format!("getState: malformed state JSON: {e}")))
+    }
+
+    pub async fn get_tempo(&self) -> Result<f64, SeqError> {
+        let reply = self.call("getTempo", json!([])).await?;
+        expect_f64(&reply.result, "getTempo")
+    }
+
+    pub async fn set_tempo(&self, bpm: f64) -> Result<(), SeqError> {
+        self.call("setTempo", json!([bpm])).await.map(|_| ())
+    }
+
+    pub async fn get_bpb(&self) -> Result<u8, SeqError> {
+        let reply = self.call("getBpb", json!([])).await?;
+        expect_u8(&reply.result, "getBpb")
+    }
+
+    pub async fn get_beat(&self) -> Result<u32, SeqError> {
+        let reply = self.call("getBeat", json!([])).await?;
+        expect_u32(&reply.result, "getBeat")
+    }
+
+    pub async fn get_ppqn(&self) -> Result<u32, SeqError> {
+        let reply = self.call("getPPQN", json!([])).await?;
+        expect_u32(&reply.result, "getPPQN")
+    }
+
+    pub async fn get_playing_sequences(&self) -> Result<u64, SeqError> {
+        let reply = self.call("getPlayingSequences", json!([])).await?;
+        expect_u64(&reply.result, "getPlayingSequences")
+    }
+
+    /// Pattern id attached at `(scene, phrase, sequence, track, position)`, or
+    /// `None` when the slot is empty.
+    pub async fn get_pattern(
+        &self,
+        scene: u8,
+        phrase: u8,
+        sequence: u8,
+        track: u32,
+        position: u32,
+    ) -> Result<Option<u32>, SeqError> {
+        let reply = self
+            .call("getPattern", json!([scene, phrase, sequence, track, position]))
+            .await?;
+        let id = expect_u32(&reply.result, "getPattern")?;
+        Ok((id != PATTERN_NONE).then_some(id))
+    }
+
+    pub async fn get_beats_in_pattern(&self, pattern: u32) -> Result<u32, SeqError> {
+        let reply = self.call("getBeatsInPattern", json!([pattern])).await?;
+        expect_u32(&reply.result, "getBeatsInPattern")
+    }
+
+    pub async fn set_beats_in_pattern(&self, pattern: u32, beats: u32) -> Result<(), SeqError> {
+        self.call("setBeatsInPattern", json!([pattern, beats])).await.map(|_| ())
+    }
+
+    pub async fn get_clocks_per_step(&self, pattern: u32) -> Result<u32, SeqError> {
+        let reply = self.call("getClocksPerStep", json!([pattern])).await?;
+        expect_u32(&reply.result, "getClocksPerStep")
+    }
+
+    pub async fn get_play_state(&self, scene: u8, phrase: u8, sequence: u8) -> Result<u8, SeqError> {
+        let reply = self.call("getPlayState", json!([scene, phrase, sequence])).await?;
+        expect_u8(&reply.result, "getPlayState")
+    }
+
+    pub async fn set_play_state(
+        &self,
+        scene: u8,
+        phrase: u8,
+        sequence: u8,
+        state: u8,
+    ) -> Result<(), SeqError> {
+        self.call("setPlayState", json!([scene, phrase, sequence, state]))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn get_sequence_play_position(
+        &self,
+        scene: u8,
+        phrase: u8,
+        sequence: u8,
+    ) -> Result<u32, SeqError> {
+        let reply = self
+            .call("getSequencePlayPosition", json!([scene, phrase, sequence]))
+            .await?;
+        expect_u32(&reply.result, "getSequencePlayPosition")
+    }
+
+    pub async fn set_sequence_play_position(
+        &self,
+        scene: u8,
+        phrase: u8,
+        sequence: u8,
+        clock: u32,
+    ) -> Result<(), SeqError> {
+        self.call(
+            "setSequencePlayPosition",
+            json!([scene, phrase, sequence, clock]),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn transport_start(&self, id: u8) -> Result<(), SeqError> {
+        self.call("transportStart", json!([id])).await.map(|_| ())
+    }
+
+    pub async fn transport_stop(&self, id: u8) -> Result<(), SeqError> {
+        self.call("transportStop", json!([id])).await.map(|_| ())
+    }
+
+    /// Select the C global pattern (`g_pPattern`) that `addNote` / `removeNote`
+    /// act on.
+    pub async fn select_pattern(&self, pattern: u32) -> Result<(), SeqError> {
+        self.call("selectPattern", json!([pattern])).await.map(|_| ())
+    }
+
+    /// Add (or replace) a note in the selected pattern.  `false` when the
+    /// engine rejects it (step outside the pattern, bad note/velocity).
+    pub async fn add_note(
+        &self,
+        step: u32,
+        note: u8,
+        velocity: u8,
+        duration: f32,
+        offset: f32,
+    ) -> Result<bool, SeqError> {
+        let reply = self
+            .call("addNote", json!([step, note, velocity, duration, offset]))
+            .await?;
+        expect_bool(&reply.result, "addNote")
+    }
+
+    pub async fn remove_note(&self, step: u32, note: u8) -> Result<(), SeqError> {
+        self.call("removeNote", json!([step, note])).await.map(|_| ())
+    }
+
+    pub async fn clear_pattern(&self, pattern: u32) -> Result<(), SeqError> {
+        self.call("clearPattern", json!([pattern])).await.map(|_| ())
+    }
+
+    pub async fn get_tracks_in_sequence(
+        &self,
+        scene: u8,
+        phrase: u8,
+        sequence: u8,
+    ) -> Result<u32, SeqError> {
+        let reply = self
+            .call("getTracksInSequence", json!([scene, phrase, sequence]))
+            .await?;
+        expect_u32(&reply.result, "getTracksInSequence")
+    }
+
+    /// Append a track to a sequence; returns the new track index.
+    pub async fn add_track_to_sequence(
+        &self,
+        scene: u8,
+        phrase: u8,
+        sequence: u8,
+        track: u32,
+    ) -> Result<u32, SeqError> {
+        let reply = self
+            .call("addTrackToSequence", json!([scene, phrase, sequence, track]))
+            .await?;
+        expect_u32(&reply.result, "addTrackToSequence")
+    }
+
+    pub async fn get_channel(
+        &self,
+        scene: u8,
+        phrase: u8,
+        sequence: u8,
+        track: u32,
+    ) -> Result<u8, SeqError> {
+        let reply = self
+            .call("getChannel", json!([scene, phrase, sequence, track]))
+            .await?;
+        expect_u8(&reply.result, "getChannel")
+    }
+
+    pub async fn set_channel(
+        &self,
+        scene: u8,
+        phrase: u8,
+        sequence: u8,
+        track: u32,
+        channel: u8,
+    ) -> Result<(), SeqError> {
+        self.call("setChannel", json!([scene, phrase, sequence, track, channel]))
+            .await
+            .map(|_| ())
+    }
+
+    /// Allocate a new empty pattern; returns its id.
+    pub async fn create_pattern(&self) -> Result<u32, SeqError> {
+        let reply = self.call("createPattern", json!([])).await?;
+        expect_u32(&reply.result, "createPattern")
+    }
+
+    pub async fn add_pattern(
+        &self,
+        scene: u8,
+        phrase: u8,
+        sequence: u8,
+        track: u32,
+        position: u32,
+        pattern: u32,
+        force: bool,
+    ) -> Result<bool, SeqError> {
+        let reply = self
+            .call(
+                "addPattern",
+                json!([scene, phrase, sequence, track, position, pattern, force]),
+            )
+            .await?;
+        expect_bool(&reply.result, "addPattern")
+    }
+}
+
+fn call_blocking(socket: &Path, id: u64, func: &str, args: Value) -> Result<SeqReply, SeqError> {
+    let payload = serde_json::to_vec(&json!({"id": id, "fn": func, "args": args}))
+        .map_err(|e| SeqError::Rpc(format!("encode request: {e}")))?;
+    if payload.len() > MAX_FRAME {
+        return Err(SeqError::Rpc(format!("request too large ({} bytes)", payload.len())));
+    }
+
+    let mut stream = connect_with_retry(socket)?;
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+
+    let mut len_buf = (payload.len() as u32).to_be_bytes().to_vec();
+    len_buf.extend_from_slice(&payload);
+    stream
+        .write_all(&len_buf)
+        .and_then(|_| stream.flush())
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+
+    let mut header = [0u8; 4];
+    stream
+        .read_exact(&mut header)
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(SeqError::Rpc(format!("bad response frame length {len}")));
+    }
+    let mut body = vec![0u8; len];
+    stream
+        .read_exact(&mut body)
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|e| SeqError::Rpc(format!("malformed response: {e}")))?;
+    if !value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let message = value
+            .get("err")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        return Err(SeqError::Rpc(format!("{func}: {message}")));
+    }
+    let result = value.get("result").cloned().unwrap_or(Value::Null);
+    let mut blobs = Vec::new();
+    if let Some(items) = value.get("blobs").and_then(Value::as_array) {
+        for item in items {
+            let encoded = item
+                .as_str()
+                .ok_or_else(|| SeqError::Rpc("blob is not a base64 string".to_string()))?;
+            blobs.push(base64_decode(encoded).map_err(|e| SeqError::Rpc(format!("bad blob: {e}")))?);
+        }
+    }
+    Ok(SeqReply { result, blobs })
+}
+
+fn connect_with_retry(socket: &Path) -> Result<UnixStream, SeqError> {
+    let mut last = String::new();
+    for attempt in 0..CONNECT_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(CONNECT_RETRY_DELAY);
+        }
+        match UnixStream::connect(socket) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(SeqError::Unavailable(format!("{}: {last}", socket.display())))
+}
+
+/// Standard base64 (`A-Z a-z 0-9 + /`, `=` padding); missing padding is
+/// tolerated, as the protocol allows.
+fn base64_decode(encoded: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(encoded.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in encoded.bytes() {
+        if byte == b'=' || byte.is_ascii_whitespace() {
+            continue;
+        }
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            other => return Err(format!("invalid base64 byte {other:#x}")),
+        };
+        acc = (acc << 6) | u32::from(digit);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+fn expect_f64(value: &Value, what: &str) -> Result<f64, SeqError> {
+    value
+        .as_f64()
+        .ok_or_else(|| SeqError::Rpc(format!("{what}: expected a number, got {value}")))
+}
+
+fn expect_u64(value: &Value, what: &str) -> Result<u64, SeqError> {
+    value
+        .as_u64()
+        .ok_or_else(|| SeqError::Rpc(format!("{what}: expected an unsigned integer, got {value}")))
+}
+
+fn expect_u32(value: &Value, what: &str) -> Result<u32, SeqError> {
+    let n = expect_u64(value, what)?;
+    u32::try_from(n).map_err(|_| SeqError::Rpc(format!("{what}: {n} overflows u32")))
+}
+
+fn expect_u8(value: &Value, what: &str) -> Result<u8, SeqError> {
+    let n = expect_u64(value, what)?;
+    u8::try_from(n).map_err(|_| SeqError::Rpc(format!("{what}: {n} overflows u8")))
+}
+
+fn expect_bool(value: &Value, what: &str) -> Result<bool, SeqError> {
+    value
+        .as_bool()
+        .ok_or_else(|| SeqError::Rpc(format!("{what}: expected a bool, got {value}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_decodes_standard_alphabet_and_missing_padding() {
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert_eq!(base64_decode("cG9uZw==").unwrap(), b"pong");
+        assert_eq!(base64_decode("cG9uZw").unwrap(), b"pong");
+        assert_eq!(base64_decode("eyJhIjoxfQ==").unwrap(), b"{\"a\":1}");
+        assert_eq!(base64_decode("+/8=").unwrap(), vec![0xfb, 0xff]);
+        assert!(base64_decode("not base64!").is_err());
+    }
+
+    #[test]
+    fn missing_socket_is_reported_unavailable() {
+        let path = std::env::temp_dir().join(format!("zynthian-seq-missing-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let rpc = SeqRpc::with_socket(&path);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = runtime.block_on(rpc.call("ping", json!([]))).unwrap_err();
+        match err {
+            SeqError::Unavailable(msg) => assert!(msg.contains("zynthian-seq-missing"), "{msg}"),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn framed_calls_round_trip_against_a_stub_bridge() {
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("zynthian-seq-stub-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut header = [0u8; 4];
+                stream.read_exact(&mut header).unwrap();
+                let len = u32::from_be_bytes(header) as usize;
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let func = request["fn"].as_str().unwrap();
+                let response = match func {
+                    "ping" => json!({"id": request["id"], "ok": true, "result": "pong"}),
+                    "getState" => json!({
+                        "id": request["id"], "ok": true, "result": 8,
+                        "blobs": ["eyJ0ZW1wbyI6MTIwfQ"]
+                    }),
+                    "getTempo" => json!({"id": request["id"], "ok": false, "err": "boom"}),
+                    other => json!({"id": request["id"], "ok": false, "err": format!("unknown {other}")}),
+                };
+                let payload = serde_json::to_vec(&response).unwrap();
+                stream.write_all(&(payload.len() as u32).to_be_bytes()).unwrap();
+                stream.write_all(&payload).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let rpc = SeqRpc::with_socket(&path);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let pong = rpc.call("ping", json!([])).await.unwrap();
+            assert_eq!(pong.result, json!("pong"));
+            let state = rpc.get_state().await.unwrap();
+            assert_eq!(state, json!({"tempo": 120}));
+            match rpc.get_tempo().await.unwrap_err() {
+                SeqError::Rpc(msg) => assert!(msg.contains("boom"), "{msg}"),
+                other => panic!("expected Rpc, got {other:?}"),
+            }
+        });
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+}
