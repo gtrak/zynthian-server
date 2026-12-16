@@ -1,0 +1,486 @@
+import { describe, expect, test } from "bun:test"
+import { Schema } from "effect"
+import {
+  SCALE_ORDER,
+  type AppModel,
+  type SeqState,
+} from "../domain/model.js"
+import { AppMessage } from "../domain/messages.js"
+import {
+  clamp,
+  defaultSeqNote,
+  isWhite,
+  keyboardEnd,
+  noteLabel,
+  padNote,
+  parseNoteBound,
+  pitchName,
+  scaleNameOf,
+  DEFAULT_SEQ_NOTES,
+} from "../core/pitch.js"
+import {
+  borderAt,
+  effectiveCanvasSize,
+  hitSurface,
+  keyAt,
+  keyGeometry,
+  knobValueDuringDrag,
+  padAt,
+  padGeom,
+  padCenter,
+  rightCenter,
+  topCenter,
+  velocityAt,
+} from "../core/canvas.js"
+import {
+  isCompactViewport,
+  moreTitle,
+  navTabRoute,
+  parentRoute,
+  routeHash,
+  routeOfHash,
+  routeTab,
+  soundTabOfRoute,
+} from "../core/navigation.js"
+import {
+  decodeHistoryState,
+  encodeDevFollow,
+  parseDevFollow,
+  readInitialProps,
+} from "../core/prefs.js"
+import {
+  RawApiState,
+  RawLpState,
+  normalizeApiState,
+  normalizeController,
+  normalizeLpState,
+  normalizeMixer,
+  normalizeSnapReply,
+  normalizeSeqState,
+  normalizeSeqPlayhead,
+} from "../core/normalize.js"
+import {
+  monitorButtonText,
+  monitorLatencyText,
+  monitorPillText,
+  monitorTargetFrames,
+  monitorFloorFrames,
+  monitorToggleIntent,
+  monitorActive,
+} from "../core/monitor.js"
+import {
+  initialSnapshotOpenState,
+  snapshotExists,
+  snapshotLoadedNotice,
+  validateSnapshotName,
+  zs3Notice,
+  zs3SavedNotice,
+  zs3Title,
+} from "../core/snapshots.js"
+import {
+  jitterHealthyTick,
+  jitterMaxFrames,
+  jitterSlackFrames,
+  jitterTrimFrames,
+  jitterUnderrunTarget,
+} from "../core/jitter.js"
+import { KEY_SEMITONES, keyDownMessage, keyUpMessage } from "../core/shortcuts.js"
+
+describe("pitch and scales", () => {
+  test("padNote ascends through the scale and clamps to MIDI", () => {
+    expect(padNote(0, "minor pentatonic", 0, 48)).toBe(60)
+    expect(padNote(1, "minor pentatonic", 0, 48)).toBe(63)
+    expect(padNote(4, "minor pentatonic", 0, 48)).toBe(70)
+    expect(padNote(5, "minor pentatonic", 0, 48)).toBe(72)
+    expect(padNote(64, "chromatic", 0, 48)).toBe(124)
+    expect(padNote(64, "chromatic", 11, 96)).toBe(127)
+  })
+  test("scaleNameOf falls back to minor pentatonic", () => {
+    expect(scaleNameOf("dorian")).toBe("dorian")
+    expect(scaleNameOf("weird")).toBe("minor pentatonic")
+    expect(SCALE_ORDER).toContain("chromatic")
+  })
+  test("defaultSeqNote follows column order and note prefs", () => {
+    const decks = [...Array(3)].map((_, i) => ({ id: i + 1, midiChan: i, processors: [], mixer: { level: 0.8, balance: 0, mute: false, solo: false }, title: null }))
+    expect(defaultSeqNote(decks, [], 0)).toBe(DEFAULT_SEQ_NOTES[0])
+    expect(defaultSeqNote(decks, [], 1)).toBe(DEFAULT_SEQ_NOTES[1])
+    expect(defaultSeqNote(decks, [{ chan: 0, note: 42 }], 0)).toBe(42)
+  })
+  test("parseNoteBound accepts 0 and clamps", () => {
+    expect(parseNoteBound("0", 127)).toBe(0)
+    expect(parseNoteBound("", 127)).toBe(127)
+    expect(parseNoteBound("nope", 12)).toBe(12)
+    expect(parseNoteBound("200", 0)).toBe(127)
+    expect(parseNoteBound("-5", 0)).toBe(0)
+  })
+  test("labels and ranges", () => {
+    expect(isWhite(60)).toBe(true)
+    expect(isWhite(61)).toBe(false)
+    expect(keyboardEnd(48)).toBe(78)
+    expect(noteLabel(60)).toBe("C4")
+    expect(pitchName(61)).toBe("C#")
+    expect(clamp(15, 0, 10)).toBe(10)
+  })
+})
+
+describe("canvas geometry and hit testing", () => {
+  const size = effectiveCanvasSize(1000, 400)
+  test("effective size enforces minimums", () => {
+    expect(effectiveCanvasSize(10, 10)).toEqual({ width: 240, height: 120 })
+    expect(effectiveCanvasSize(1000.4, 399.6)).toEqual({ width: 1000, height: 400 })
+  })
+  test("key geometry covers whites and blacks", () => {
+    const geom = keyGeometry(48, 1000)
+    const whites = geom.filter((k) => !k.black)
+    const blacks = geom.filter((k) => k.black)
+    expect(whites[0]?.note).toBe(48)
+    expect(whites.length).toBeGreaterThan(10)
+    expect(blacks.length).toBeGreaterThan(5)
+    expect(keyAt(48, size, 5, 300)).toBe(48)
+    const black = blacks[0]!
+    expect(keyAt(48, size, black.x + black.w / 2, 20)).toBe(black.note)
+    expect(keyAt(48, size, 5000, 20)).toBeNull()
+    expect(velocityAt(0, 400)).toBe(38)
+    expect(velocityAt(400, 400)).toBe(127)
+  })
+  test("pad geometry, centers, hit testing and borders", () => {
+    const geom = padGeom(1000, 400)
+    expect(padCenter(geom, 0).s).toBe(geom.p)
+    expect(topCenter(geom, 0).cx).toBeLessThan(topCenter(geom, 1).cx)
+    expect(padCenter(geom, 0).y).toBeGreaterThan(padCenter(geom, 8).y)
+    const c = padCenter(geom, 9)
+    expect(hitSurface("pads", 48, size, c.x + c.s / 2, c.y + c.s / 2)).toEqual({ _tag: "Pad", index: 9 })
+    const top = topCenter(geom, 4)
+    expect(hitSurface("pads", 48, size, top.cx, top.cy)).toEqual({ _tag: "Top", t: 4 })
+    const right = rightCenter(geom, 7)
+    expect(hitSurface("pads", 48, size, right.cx, right.cy)).toEqual({ _tag: "Right", q: 7 })
+    expect(padAt(geom, 0, 0)).toBeNull()
+    expect(borderAt(geom, -100, -100)).toBeNull()
+  })
+  test("hitSurface keys use velocity", () => {
+    const hit = hitSurface("keys", 48, size, 5, 350)
+    expect(hit._tag).toBe("Key")
+    if (hit._tag === "Key") {
+      expect(hit.note).toBe(48)
+      expect(hit.velocity).toBeGreaterThan(100)
+    }
+  })
+  test("knob vertical drag respects shift span and toggle", () => {
+    expect(knobValueDuringDrag(50, 0, 100, false, 200, 200 - 110, false)).toBe(100)
+    expect(knobValueDuringDrag(50, 0, 100, false, 200, 200 - 150, true)).toBe(75)
+    expect(knobValueDuringDrag(0, 0, 1, true, 200, 100, false)).toBe(0)
+    expect(knobValueDuringDrag(1, 0, 1, true, 200, 300, false)).toBe(0)
+  })
+})
+
+describe("routing", () => {
+  test("round trips every route and tabs", () => {
+    const routes = [
+      { _tag: "Play" as const },
+      { _tag: "SoundPresets" as const },
+      { _tag: "SoundParams" as const },
+      { _tag: "SoundFx" as const },
+      { _tag: "Seq" as const },
+      { _tag: "Mix" as const },
+      { _tag: "MoreRoot" as const },
+      { _tag: "MoreSnapshots" as const },
+      { _tag: "MoreScreen" as const },
+      { _tag: "MoreDevices" as const },
+      { _tag: "MoreDevice" as const, name: "LPK25 MIDI 1" },
+      { _tag: "MoreAbout" as const },
+    ]
+    for (const r of routes) expect(routeOfHash(routeHash(r))).toEqual(r)
+    expect(routeOfHash("")).toEqual({ _tag: "Play" })
+    expect(routeOfHash("#/bogus")).toEqual({ _tag: "Play" })
+    expect(routeTab({ _tag: "SoundFx" })).toBe("sound")
+    expect(soundTabOfRoute({ _tag: "SoundParams" })).toBe("params")
+    expect(navTabRoute("seq", "presets")).toEqual({ _tag: "Seq" })
+    expect(parentRoute({ _tag: "MoreDevice", name: "x" })).toEqual({ _tag: "MoreDevices" })
+    expect(parentRoute({ _tag: "MoreScreen" })).toEqual({ _tag: "MoreRoot" })
+    expect(moreTitle({ _tag: "MoreAbout" })).toBe("About & status")
+  })
+  test("compact breakpoint matches the CSS media query", () => {
+    expect(isCompactViewport({ width: 390, height: 844 })).toBe(true)
+    expect(isCompactViewport({ width: 899, height: 900 })).toBe(true)
+    expect(isCompactViewport({ width: 900, height: 900 })).toBe(false)
+    expect(isCompactViewport({ width: 1099, height: 520 })).toBe(true)
+    expect(isCompactViewport({ width: 1099, height: 521 })).toBe(false)
+    expect(isCompactViewport({ width: 1100, height: 400 })).toBe(false)
+  })
+})
+
+describe("preferences", () => {
+  test("devFollow encodes old object shape and parses safely", () => {
+    expect(encodeDevFollow([1, 3])).toBe('{"1":true,"3":true}')
+    expect(parseDevFollow('{"1":true,"2":false,"3":true,"x":true}')).toEqual([1, 3])
+    expect(parseDevFollow("not json")).toEqual([])
+    expect(parseDevFollow("[1]")).toEqual([])
+    expect(parseDevFollow(null)).toEqual([])
+  })
+  test("history state and initial props parse with defaults", () => {
+    expect(decodeHistoryState({ msheet: "decks", from: "#/play" })).toEqual({ historySheet: "decks", from: "#/play" })
+    expect(decodeHistoryState({ msheet: "nope" })).toEqual({ historySheet: null, from: null })
+    const store = new Map<string, string>([
+      ["focusDeck", "3"],
+      ["octave", "999"],
+      ["surface", "pads"],
+      ["seqView", "roll"],
+      ["rackPage", "Env"],
+      ["followFocus", "1"],
+      ["monitorMode", "balanced"],
+      ["monitorSink", "abc"],
+      ["devFollow", '{"4":true}'],
+    ])
+    const props = readInitialProps(
+      { getItem: (k) => store.get(k) ?? null },
+      { viewport: { width: 390, height: 844 }, hash: "", historyState: null, fullscreen: true },
+    )
+    expect(props).toEqual({
+      viewport: { width: 390, height: 844 },
+      hash: "#/play",
+      historySheet: null,
+      historyFrom: null,
+      fullscreen: true,
+      focusDeckId: 3,
+      rackPage: "Env",
+      octave: 96,
+      surface: "pads",
+      seqView: "roll",
+      followFocus: true,
+      devFollow: [4],
+      monitorMode: "balanced",
+      monitorSink: "abc",
+    })
+    const defaults = readInitialProps({ getItem: () => null }, { viewport: { width: 1200, height: 800 }, hash: "#/seq", historyState: null, fullscreen: false })
+    expect(defaults.focusDeckId).toBeNull()
+    expect(defaults.octave).toBe(48)
+    expect(defaults.surface).toBe("keys")
+    expect(defaults.hash).toBe("#/seq")
+  })
+})
+
+describe("server normalization", () => {
+  test("raw api state decodes and normalizes snake case", () => {
+    const raw = Schema.decodeUnknownSync(RawApiState)({
+      midi_slot: "ZynMidiRouter:dev3_in",
+      devices: [{ index: 1, name: "LPK25 MIDI 1" }],
+      zynthian: {
+        chains: [
+          {
+            id: 0,
+            title: "Main",
+            midi_chan: null,
+            processors: [],
+            mixer: {},
+          },
+          {
+            id: 2,
+            title: "Lead",
+            midi_chan: 0,
+            mixer: { level: 0.5, mute: true },
+            processors: [
+              {
+                id: 5,
+                kind: "synth",
+                name: "ZynAddSubFX",
+                preset: "Brass",
+                controllers: [{ symbol: "volume", value: 96 }, { symbol: "bypass", toggle: true, labels: ["off", "on"] }],
+              },
+            ],
+          },
+        ],
+        devices: [{ zmip: 1, name: "Launchpad X" }],
+      },
+    })
+    const state = normalizeApiState(raw)
+    expect(state.midiSlot).toBe("ZynMidiRouter:dev3_in")
+    expect(state.audioListeners).toBe(0)
+    expect(state.devices).toEqual([{ index: 1, name: "LPK25 MIDI 1" }])
+    expect(state.zynthian.chains[1]?.mixer).toEqual({ level: 0.5, balance: 0, mute: true, solo: false })
+    expect(state.zynthian.chains[1]?.processors[0]?.controllers[0]).toMatchObject({ symbol: "volume", value: 96, min: 0, max: 1 })
+    expect(state.zynthian.chains[1]?.processors[0]?.controllers[1]).toMatchObject({ toggle: true, labels: ["off", "on"] })
+    expect(() => Schema.decodeUnknownSync(RawApiState)({ zynthian: { chains: "nope" } })).toThrow()
+  })
+  test("mixer and controller defaults bridge malformed/partial data", () => {
+    expect(normalizeMixer({})).toEqual({ level: 0.8, balance: 0, mute: false, solo: false })
+    const c = normalizeController({ symbol: "x" })
+    expect(c).toEqual({ symbol: "x", name: "x", value: 0, min: 0, max: 1, default: null, toggle: false, labels: null, group: null })
+  })
+  test("lp normalize sanitizes ranges and fallbacks", () => {
+    const raw = Schema.decodeUnknownSync(RawLpState)({
+      ok: true,
+      padMode: "bogus",
+      mixFn: "sendA",
+      armedChan: 25,
+      padPage: 99,
+      rollBase: 999,
+      octave: 1,
+      root: 13,
+      scale: "nope",
+      leds: { grid: [1, 2] },
+      devices: [{ name: "LP", capture: 4.6 }],
+    })
+    const lp = normalizeLpState(raw)
+    expect(lp.padMode).toBe("stepper")
+    expect(lp.mixFn).toBe("sendA")
+    expect(lp.armedChan).toBe(15)
+    expect(lp.padPage).toBe(7)
+    expect(lp.rollBase).toBe(120)
+    expect(lp.octave).toBe(12)
+    expect(lp.root).toBe(1)
+    expect(lp.scale).toBe("minor pentatonic")
+    expect(lp.leds.top).toEqual([])
+    expect(lp.devices[0]?.capture).toBe(5)
+  })
+  test("seq state and playhead normalize defaults", () => {
+    const raw = Schema.decodeUnknownSync(
+      Schema.Struct({
+        ok: Schema.optional(Schema.Boolean),
+        tempo: Schema.optional(Schema.Number),
+        decks: Schema.optional(Schema.Array(Schema.Unknown)),
+      }),
+    )({ ok: true, decks: [] })
+    expect(normalizeSeqState(raw as never).tempo).toBe(120)
+    const seq = normalizeSeqState({
+      ok: true,
+      tempo: 99,
+      bpb: 3,
+      decks: [
+        {
+          chan: 2,
+          steps: 16,
+          steps_per_beat: 4,
+          clocks_per_step: 6,
+          play_state: 1,
+          play_step: 3,
+          notes: [{ step: 1, note: 200, velocity: 300, duration: -1 }],
+        },
+      ],
+    })
+    expect(seq.decks[0]).toMatchObject({ chan: 2, stepsPerBeat: 4, clocksPerStep: 6, playState: 1, playStep: 3 })
+    expect(seq.decks[0]?.notes[0]).toEqual({ step: 1, note: 127, velocity: 127, duration: -1 })
+    const ph = normalizeSeqPlayhead({ ok: true, playing: true, step: 5, decks: [{ chan: 3, play_state: 1, play_step: 5 }] })
+    expect(ph).toEqual({ ok: true, beat: 0, playing: true, playingSequences: 0, step: 5, decks: [{ chan: 3, playState: 1, playStep: 5 }] })
+  })
+  test("snapshot reply normalization exposes view and notices", () => {
+    const reply = normalizeSnapReply({
+      ok: true,
+      snapshots: ["a.zss"],
+      current: "a.zss",
+      zs3: [{ id: "zs3-1", title: "Verse", index: 1 }],
+      current_zs3: "zs3-1",
+      loaded: "a.zss",
+    })
+    expect(reply.view).toEqual({ snapshots: ["a.zss"], current: "a.zss", zs3: [{ id: "zs3-1", title: "Verse", index: 1 }], currentZs3: "zs3-1" })
+    expect(reply.loaded).toBe("a.zss")
+    const bad = normalizeSnapReply({ ok: false, error: "nope" })
+    expect(bad.ok).toBe(false)
+    expect(bad.error).toBe("nope")
+    expect(bad.view).toBeNull()
+  })
+})
+
+describe("monitor policy", () => {
+  const stats = { bufferMs: 20, targetMs: 20, underruns: 0, dropped: 0, peak: 0 }
+  const on = { _tag: "On" as const, stats, baseLatencyMs: 10, deviceLatencyMs: 32 }
+  test("mode frames and labels", () => {
+    expect(monitorTargetFrames("auto")).toBe(960)
+    expect(monitorTargetFrames("safe")).toBe(3840)
+    expect(monitorFloorFrames("low")).toBe(624)
+    expect(monitorActive(on)).toBe(true)
+    expect(monitorButtonText(on)).toBe("🔊 monitor")
+    expect(monitorButtonText({ _tag: "Off" })).toBe("🔇 monitor")
+    expect(monitorPillText(on)).toBe("62ms")
+    expect(monitorPillText({ _tag: "Starting" })).toBe("starting…")
+    expect(monitorLatencyText(on)).toBe("62ms (20 buf + 10 base + 32 device)")
+    expect(monitorLatencyText({ _tag: "On", stats: { ...stats, underruns: 1 }, baseLatencyMs: 0, deviceLatencyMs: 0 })).toBe(
+      "20ms (20 buf + 0 base + 0 device) · 1 underrun",
+    )
+    expect(monitorLatencyText({ _tag: "Off" })).toBe("monitor is off")
+    expect(monitorToggleIntent({ _tag: "Off" })).toBe("start")
+    expect(monitorToggleIntent(on)).toBe("stop")
+    expect(monitorToggleIntent({ _tag: "Starting" })).toBe("stop")
+  })
+})
+
+describe("snapshots validation", () => {
+  const view = { snapshots: ["song.zss"], current: "song.zss", zs3: [{ id: "zs3-1", title: "Chorus", index: 0 }], currentZs3: "zs3-1" }
+  test("names are strict basenames with .zss extension appended", () => {
+    expect(validateSnapshotName("song")).toEqual({ ok: true, name: "song.zss" })
+    expect(validateSnapshotName("  My Set 2  ")).toEqual({ ok: true, name: "My Set 2.zss" })
+    expect(validateSnapshotName("")).toEqual({ ok: false, error: "enter a snapshot name" })
+    expect(validateSnapshotName("../evil")).toMatchObject({ ok: false })
+    expect(validateSnapshotName("a/b")).toMatchObject({ ok: false })
+    expect(validateSnapshotName("bad$name")).toMatchObject({ ok: false })
+    expect(validateSnapshotName("a".repeat(70)).ok).toBe(false)
+  })
+  test("labels and notices", () => {
+    expect(snapshotExists(view, "song.zss")).toBe(true)
+    expect(snapshotExists(view, "x.zss")).toBe(false)
+    expect(zs3Title(view, "zs3-1")).toBe("Chorus")
+    expect(zs3Title(view, "zs3-x")).toBe("zs3-x")
+    expect(snapshotLoadedNotice(null, "song.zss")).toBe("loaded song.zss")
+    expect(zs3SavedNotice("zs3-2", "Bridge")).toBe("saved ZS3 zs3-2 (Bridge)")
+    expect(zs3SavedNotice("zs3-2", null)).toBe("saved ZS3 zs3-2")
+    expect(zs3Notice(view, false, null, null, true)).toBe("no next ZS3")
+    expect(zs3Notice(view, false, null, "end", false)).toBe("end")
+    expect(zs3Notice(view, true, null, null, true)).toBe("loaded ZS3 Chorus")
+    const open = initialSnapshotOpenState(view)
+    expect(open.pending._tag).toBe("None")
+    expect(open.busy).toBe("idle")
+  })
+})
+
+describe("jitter policy", () => {
+  test("trim/underrun/healthy tick", () => {
+    expect(jitterMaxFrames(48000)).toBe(1920)
+    expect(jitterSlackFrames(48000)).toBe(576)
+    expect(jitterTrimFrames(2000, 960, 48000)).toBe(1040)
+    expect(jitterTrimFrames(1500, 960, 48000)).toBe(0)
+    expect(jitterUnderrunTarget(960, 48000)).toBe(1104)
+    expect(jitterUnderrunTarget(1900, 48000)).toBe(1920)
+    let state = { auto: true, downPause: 0, stableTicks: 31, target: 960, targetMin: 504, sampleRate: 48000 }
+    let next = jitterHealthyTick(state)
+    expect(next.target).toBe(912)
+    expect(next.stableTicks).toBe(0)
+    next = jitterHealthyTick({ ...state, target: 510 })
+    expect(next.target).toBe(510)
+    next = jitterHealthyTick({ ...state, downPause: 3, target: 960 })
+    expect(next).toEqual({ downPause: 2, stableTicks: 31, target: 960 })
+    next = jitterHealthyTick({ ...state, auto: false })
+    expect(next.target).toBe(960)
+    expect(next.stableTicks).toBe(31)
+  })
+})
+
+describe("global shortcuts", () => {
+  const model = (overrides: Partial<AppModel> = {}): AppModel => ({
+    ...({} as AppModel),
+    sheet: { _tag: "Closed" },
+    surface: "keys",
+    octave: 48,
+    keyboard: { activeUi: [], activeHw: [], heldKeys: [], pointers: [] },
+    ...overrides,
+  })
+  test("editable targets are untouched", () => {
+    expect(keyDownMessage(model(), { key: "a", code: "KeyA", editable: true, repeat: false })).toBeUndefined()
+    expect(keyUpMessage(model(), { key: "a", editable: true })).toBeUndefined()
+  })
+  test("shortcuts map to factual messages", () => {
+    expect(keyDownMessage(model({ sheet: { _tag: "Monitor" } }), { key: "Escape", code: "Escape", editable: false, repeat: false })?._tag).toBe("ShortcutCloseSheet")
+    expect(keyDownMessage(model(), { key: " ", code: "Space", editable: false, repeat: false })?._tag).toBe("ShortcutPanic")
+    expect(keyDownMessage(model({ surface: "pads" }), { key: "m", code: "KeyM", editable: false, repeat: false })?._tag).toBe("ShortcutTogglePadMode")
+    expect(keyDownMessage(model(), { key: "m", code: "KeyM", editable: false, repeat: false })).toBeUndefined()
+    expect(keyDownMessage(model(), { key: "z", code: "KeyZ", editable: false, repeat: false })).toEqual(AppMessage.ShortcutOctaveShift({ delta: -12 }))
+    expect(keyDownMessage(model(), { key: "x", code: "KeyX", editable: false, repeat: false })).toEqual(AppMessage.ShortcutOctaveShift({ delta: 12 }))
+    expect(keyDownMessage(model(), { key: "a", code: "KeyA", editable: false, repeat: false })).toEqual(AppMessage.ShortcutKeyDown({ key: "a", semitone: 0 }))
+    expect(keyDownMessage(model(), { key: "a", code: "KeyA", editable: false, repeat: true })).toBeUndefined()
+    expect(keyDownMessage(model({ keyboard: { activeUi: [], activeHw: [], heldKeys: ["a"], pointers: [] } }), { key: "a", code: "KeyA", editable: false, repeat: false })).toBeUndefined()
+    expect(keyDownMessage(model(), { key: "q", code: "KeyQ", editable: false, repeat: false })).toBeUndefined()
+    expect(KEY_SEMITONES["p"]).toBe(15)
+  })
+  test("key up only releases held keys", () => {
+    expect(keyUpMessage(model({ keyboard: { activeUi: [], activeHw: [], heldKeys: ["a"], pointers: [] } }), { key: "a", editable: false })).toEqual(AppMessage.ShortcutKeyUp({ key: "a" }))
+    expect(keyUpMessage(model(), { key: "a", editable: false })).toBeUndefined()
+  })
+})

@@ -201,8 +201,14 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
         finally:
             self.clear_busy()
             try:
-                if msg.get("cmd") in ("add_chain", "remove_chain", "set_engine",
-                                      "set_preset", "mixer", "rename"):
+                # Startup restore commands carry restore=true: the saved deck
+                # file is the input to that restore, so NEVER rewrite it from
+                # the partial chain set while it is being recreated.  A UI
+                # restart races Zynthian's own half-restore; saving then used
+                # to truncate the saved decks to whatever single chain was up.
+                if not msg.get("restore") and msg.get("cmd") in (
+                        "add_chain", "remove_chain", "set_engine",
+                        "set_preset", "mixer", "rename"):
                     self.save_decks()
             except Exception as e:
                 self.log("save_decks: %s" % e)
@@ -401,6 +407,12 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
                 continue
             seen.add(key)
             decks.append(self.deck_record(c))
+        # keep the previous good file as a manual safety net (.bak)
+        try:
+            with open(DECKS_FILE, "rb") as src, open(DECKS_FILE + ".bak", "wb") as dst:
+                dst.write(src.read())
+        except OSError:
+            pass
         self.write_json(DECKS_FILE, {"decks": decks})
 
     def cmd_unroute(self, msg, cm):

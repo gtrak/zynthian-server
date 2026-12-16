@@ -8,15 +8,15 @@ instrument. It deliberately keeps three concerns separate:
 2. **Engine ownership** — the GPL `zynseq` sequencer engine is hosted by a separate GPL
    daemon; chain/mixer/snapshot state lives in the Zynthian UI process and is reached
    through its control-device interface.
-3. **Presentation** — a strict TypeScript SPA renders surfaces and sends intent; it does
-   not schedule notes or own pattern data.
+3. **Presentation** — a strict TypeScript **Effect UI** SPA renders surfaces and sends
+   intent through a pure Elm-style core; it does not schedule notes or own pattern data.
 
 ## Process and licence map
 
 | Component | Language | Licence | Runs where | Role |
 |---|---|---|---|---|
 | `zynthian-webui` (`src/`) | Rust | MIT | Box systemd service | HTTP/HTTPS, WebSockets, JACK MIDI/audio bridge, Launchpad surface, REST API |
-| Front end (`web/` → `public/`) | TypeScript (strict) | MIT | Browser | Instrument UI, mirror/remote controls, monitor, VNC, sequencer editor |
+| Front end (`web/` → `public/`) | TypeScript (strict) + Effect 4.2.1 | MIT | Browser | Effect UI instrument UI, mirror/remote controls, monitor, VNC, sequencer editor |
 | `zynthian-bridge` (`addons/zynthian-bridge/src`) | Rust | GPL-3.0-or-later | Box systemd service | Owns the single `zynseq` JACK client and appends RPC API over `libzynseq.so` |
 | `zynseq_remote.py` | Python | GPL-3.0-or-later | Box (loaded by Zynthian UI) | ctypes-compatible RPC proxy replacing the local `libseq` loader in `zynseq.py` |
 | `zynthian_ctrldev_webui.py` | Python | GPL-3.0-or-later | Inside Zynthian UI process | SysEx RPC endpoint for chains, presets, FX, mixer, snapshots, ZS3, Launchpad ownership |
@@ -39,6 +39,29 @@ or served to the browser.
   * server → browser: `0x10 <device-index> <midi...>` tapped hardware input.
 * `/ws/audio` streams the master-bus PCM tap to the monitor.
 * `/ws/vnc` exposes an RFB proxy so the browser can view/control the real Zynthian UI.
+
+### Frontend architecture (Effect UI / Elm)
+
+`web/` is a pure functional core surrounded by Effect service edges:
+
+* `web/domain/` — Effect `Schema` domain model, tagged `AppMessage`/`CoreCmd` unions and
+  history types.
+* `web/core/` — pure transitions: `update.ts` maps `(model, message) -> [model, commands]`;
+  sequencer reconciliation, deck rules, Launchpad state, canvas hit-testing, monitor
+  jitter/buffer, snapshot state and the RFB/VNC decoder are pure modules covered by tests.
+* `web/app.ts` — root `Html.component` (`init`, `update`, `view`, `subscriptions`). Polling
+  streams, WebSockets, timers and global window events are Subscriptions; all state
+  changes go through `update`.
+* `web/services/` — Effect `Context.Service`/`Layer` boundaries: typed `Api` over
+  `HttpClient` with Schema decoding at the edge, Command services (message / queue for
+  ordered sequence edits / switch-group for knob-mixer debounce), MIDI and monitor
+  WebSockets, AudioWorklet PCM player, platform APIs.
+* `web/view/` and `web/mounts/` — pure Html view builders and canvas mounts (surface,
+  knobs, VNC) for the desktop workspace and compact shell; presentation is derived from
+  the model only.
+* Tests (`web/tests/`, `bun test web/tests`) exercise the pure core, Schema normalisation,
+  VNC decoder, Effect layers and `Story.make`/Scene Elm stories. Type-checking is strict
+  (`tsc --noEmit`), bundling is `esbuild` during `ops/build-web.sh`.
 
 ### Rust server (`src/`)
 

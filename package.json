@@ -2,13 +2,20 @@
   "name": "zynthian-webui-frontend",
   "private": true,
   "type": "module",
-  "description": "TypeScript frontend for the Zynthian web instrument UI (compiled to public/)",
+  "description": "Effect UI + strict TypeScript frontend for the Zynthian web instrument UI",
   "scripts": {
-    "build": "tsc -p web/tsconfig.json",
-    "watch": "tsc -p web/tsconfig.json --watch",
-    "typecheck": "tsc -p web/tsconfig.json --noEmit"
+    "build": "npm run typecheck && npm run bundle",
+    "typecheck": "tsc -p web/tsconfig.json",
+    "bundle": "esbuild web/main.ts --bundle --format=esm --target=es2022 --outfile=public/app.js --log-level=warning && esbuild web/audio-worklet.ts --bundle --format=esm --target=es2022 --outfile=public/audio-worklet.js --log-level=warning",
+    "watch": "esbuild web/main.ts --bundle --format=esm --target=es2022 --outfile=public/app.js --watch",
+    "test": "bun test web/tests"
   },
   "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "esbuild": "^0.28.2",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "effect": "^4.2.1"
   }
 }

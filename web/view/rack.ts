@@ -1,0 +1,108 @@
+// Pure view builders for the parameter rack.
+
+import type { Html } from "effect/ui/html"
+import { AppMessage } from "../domain/messages.js"
+import type { AppModel, Controller, Processor } from "../domain/model.js"
+import { allProcessors, focusDeck, rackControllers, selectedProcessor } from "../core/decks.js"
+import { KnobDraw } from "../mounts/knob.js"
+
+type H = Html.H<AppMessage>
+
+export const knobNode = (h: H, procId: number, ctrl: Controller) => {
+  const display = ctrl.labels !== null ? (ctrl.labels[Math.round(ctrl.value)] ?? String(ctrl.value)) : String(ctrl.value)
+  return h.div
+    .class("knob")
+    .attr("title", `${ctrl.name}\n${ctrl.value} [${ctrl.min}..${ctrl.max}]`)
+    .on(
+      "pointerdown",
+      (p) =>
+        AppMessage.KnobPointerDown({
+          procId,
+          symbol: ctrl.symbol,
+          pointerId: p.pointerId,
+          y: p.y,
+        }),
+      { capturePointer: true, preventDefault: true },
+    )
+    .on("pointermove", (p) =>
+      AppMessage.KnobPointerMove({ pointerId: p.pointerId, y: p.y, shift: p.shift }),
+    )
+    .on("pointerup", (p) => AppMessage.KnobPointerUp({ pointerId: p.pointerId }))
+    .on("pointercancel", (p) => AppMessage.KnobPointerUp({ pointerId: p.pointerId }))
+    .on("click", () => AppMessage.KnobClicked({ procId, symbol: ctrl.symbol }))
+    .on("dblclick", () => AppMessage.KnobDoubleClicked({ procId, symbol: ctrl.symbol }))
+    .children(
+      h.canvas
+        .attrs({ width: "48", height: "48" })
+        .onMount(
+          KnobDraw({
+            knob: {
+              value: ctrl.value,
+              min: ctrl.min,
+              max: ctrl.max,
+              toggle: ctrl.toggle,
+            },
+          }),
+        ),
+      h.div.class("label").children(ctrl.name),
+      h.div.class("val").children(display),
+    )
+}
+
+export const knobRow = (h: H, model: AppModel, proc: Processor) => {
+  const ctrls = rackControllers(proc, model.rackPage)
+  return h.div.class("knobs").children(ctrls.map((c) => knobNode(h, proc.id, c)))
+}
+
+export const rackTabsNode = (
+  h: H,
+  model: AppModel,
+  procs: ReadonlyArray<Processor>,
+  proc: Processor,
+) =>
+  h.div.class("rack-tabs").children(
+    procs.map((p) =>
+      h.button
+        .class("tab", p.id === proc.id && "on")
+        .attrs({ type: "button" })
+        .on("click", () => AppMessage.SelectedRackProc({ procId: p.id }))
+        .children(p.name),
+    ),
+    h.span.class("spacer"),
+    (["Main", "Env", "All"] as const).map((pg) =>
+      h.button
+        .class("tab", model.rackPage === pg && "on")
+        .attrs({ type: "button" })
+        .on("click", () => AppMessage.SelectedRackPage({ page: pg }))
+        .children(pg),
+    ),
+  )
+
+const emptyRack = (h: H, deckId: number | null, text: string, className: string) =>
+  deckId === null
+    ? h.div.class(className).children(text)
+    : h.button
+        .class("btn")
+        .attrs({ type: "button" })
+        .on("click", () => AppMessage.ClickedDeckCardInstrument({ deckId }))
+        .children("choose instrument")
+
+export const rackNodes = (h: H, model: AppModel) => {
+  const deck = focusDeck(model)
+  if (deck === null) return [emptyRack(h, null, "Pick or create a deck", "hint")]
+  const procs = allProcessors(deck)
+  if (procs.length === 0) return [emptyRack(h, deck.id, "no instrument", "hint")]
+  const proc = selectedProcessor(model, deck) ?? procs[0]
+  if (proc === undefined) return []
+  return [rackTabsNode(h, model, procs, proc), knobRow(h, model, proc)]
+}
+
+export const rackCompact = (h: H, model: AppModel) => {
+  const deck = focusDeck(model)
+  if (deck === null) return [emptyRack(h, null, "No deck", "m-empty")]
+  const procs = allProcessors(deck)
+  if (procs.length === 0) return [emptyRack(h, deck.id, "no instrument", "m-empty")]
+  const proc = selectedProcessor(model, deck) ?? procs[0]
+  if (proc === undefined) return []
+  return [rackTabsNode(h, model, procs, proc), knobRow(h, model, proc)]
+}

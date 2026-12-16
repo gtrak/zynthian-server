@@ -11,12 +11,16 @@ src/                         Rust server crate `zynthian-webui` (MIT)
   seq_rpc.rs, seq_api.rs     zynseq bridge client and `/api/seq/*`
   snapshot_api.rs            snapshots + ZS3 orchestration over ctrldev
   vnc.rs, tls.rs             VNC RFB proxy, HTTPS listener
-web/                         strict TypeScript SPA sources (MIT)
-  app.ts                     UI, surfaces, mixer, presets, racks, mobile routing, Launchpad mirror
-  seq.ts                     sequencer editor + playhead polling
-  vnc.ts                     minimal RFB client over `/ws/vnc`
-  audio-worklet.ts           PCM player worklet
-  tsconfig.json              strict TypeScript, ES modules, emits ../../public? (see config)
+web/                         strict TypeScript Effect UI SPA sources (MIT)
+  domain/                    Effect Schema models, tagged messages/commands, history types
+  core/                      pure functional core: update([model, msg] -> [model, cmds]),
+                             sequencer, decks, launchpad, canvas, monitor, snapshots, RFB/VNC
+  services/                  Effect services/layers: API client, commands, monitor, MIDI WS, platform
+  mounts/                    canvas mounts (keyboard/pads surface, knobs, VNC RFB renderer)
+  view/                      pure Html view builders (rack, mixer, seq, sound, sheets, overlays…)
+  app.ts, main.ts            root Elm component (subscriptions + services) and mount/facade
+  tests/                     bun:test functional suite (core, update, sequencer, VNC, Story/effects)
+  tsconfig.json              strict TypeScript (`strict`, `exactOptionalPropertyTypes`, no `any`)
 public/style.css             styles (responsive desktop + compact shell)
 ops/                         provisioning/deploy/check scripts (MIT)
 addons/zynthian-bridge/      GPL-3.0-or-later companion daemon + shim + ctrldev (own LICENSE)
@@ -26,28 +30,47 @@ examples/                    curl tour, standalone note player, env template, ch
 
 ## Frontend
 
-* TypeScript strict mode (`strict: true`, no `any`). No framework, no bundler: `tsc -p
-  web/tsconfig.json` emits `public/app.js`, `public/seq.js`, `public/vnc.js`,
-  `public/audio-worklet.js`. Generated JS is git-ignored and built during deploy.
-* Build/type-check:
+The SPA is a strict TypeScript **Effect UI** application (`effect@4.2.1`: `effect/ui`,
+`effect/ui/html`, `effect/ui/testing`), organised as a pure Elm core around Effect
+services. `web/domain/model.ts` defines the domain with Effect `Schema`; untrusted server
+JSON is decoded and normalised at the API edge (`web/core/normalize.ts`,
+`web/services/api.ts`), so invalid states cannot enter the model.
+
+* **Pure core** — `web/core/update.ts` maps `(model, AppMessage) -> [model, CoreCmd[]]`
+  with no I/O. Sequencer, deck, Launchpad, canvas, monitor, snapshot and RFB/VNC logic are
+  pure modules under `web/core/`.
+* **Elm loop** — `web/app.ts` defines the root `Html.component` with `init/update/view/
+  subscriptions`. Polls (`/api/state`, `/api/lp/state`, `/api/seq/*`), WebSockets
+  (`/ws/midi`, monitor), window/global events and timers are Subscriptions.
+* **Commands & services** — `web/services/commands.ts` binds `CoreCmd` intents to Effect
+  `Command.Service`s (message / queued for sequencer edits / switch-group for knob-mixer
+  debounce / silent). `Api`, `Platform`, `Midi`, `MonitorService` and the AudioWorklet PCM
+  monitor are Effect services provided by `App`. All side effects live in services.
+* **Views & mounts** — `web/view/*` are pure Html builders shared by desktop and compact
+  layouts; `web/mounts/*` attach canvas drawing/pointer handlers (surface, knobs, VNC).
+* **Tests** — the functional suite lives in `web/tests/` and runs with `bun test
+  web/tests`: pure update/state transitions, Schema decoding/normalisation, sequencer
+  reconciliation, RFB/VNC decoder, effect layers and Effect UI `Story.make` Elm tests.
+* **Build** — `tsc -p web/tsconfig.json` type-checks (`strict`,
+  `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `noUnused*`); `esbuild`
+  bundles `web/main.ts -> public/app.js` and `web/audio-worklet.ts ->
+  public/audio-worklet.js`. Generated JS is git-ignored and built during deploy.
 
   ```bash
   npm install
-  bash ops/build-web.sh    # tsc -p web/tsconfig.json
-  # or: npm run typecheck
+  bash ops/build-web.sh    # tsc type-check + esbuild bundle
+  # or: npm run build | npm run typecheck | npm test
   ```
 
-* UI state is intentionally vanilla DOM + canvas; keep shared helpers (`rackNodes`,
-  `mixerStrips`, `buildSnapshotsBody`, device rows) reused between desktop and compact
-  layouts. The compact breakpoint is `(max-width: 899px), (max-width: 1099px) and
-  (max-height: 520px)`, mirrored in CSS and `web/app.ts`.
+* The compact breakpoint is `(max-width: 899px), (max-width: 1099px) and (max-height:
+  520px)`, mirrored in CSS and the surface/navigation selectors.
 * Routes use hash fragments (`#/play`, `#/sound/{presets,params,fx}`, `#/seq`, `#/mix`,
   `#/more`, `#/more/{snapshots,screen,devices,about}`, `#/more/device/<name>`). Sheets
   (`decks`, `monitor`, `lphelp`) are overlay state, not routes.
 * The browser pads view never drives hardware LEDs directly; it mirrors `/api/lp/state`
   and posts `/api/lp/action`. See `src/launchpad.rs` for the state machine.
-* The browser never owns sequencer timing or pattern state. `web/seq.ts` calls
-  `/api/seq/*`; the engine lives in the addon, persisted by Zynthian on the box.
+* The browser never owns sequencer timing or pattern state: `web/core/sequencer.ts` +
+  `/api/seq/*` edit and reflect the engine in the addon, persisted by Zynthian on the box.
 
 ## Rust server
 

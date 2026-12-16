@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Type-check + emit the TypeScript frontend (web/*.ts -> public/*.js).
-# Strict mode; fails the build on any type error so nothing stale is served.
+# Type-check (strict + exactOptionalPropertyTypes) and bundle the Effect UI
+# frontend: web/main.ts -> public/app.js, web/audio-worklet.ts -> public/audio-worklet.js.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-if command -v tsc >/dev/null 2>&1; then
-	tsc -p web/tsconfig.json
-elif [ -x node_modules/.bin/tsc ]; then
-	node_modules/.bin/tsc -p web/tsconfig.json
-else
-	echo "tsc not found — run: npm install (or use npx tsc)" >&2
+
+TSC="node_modules/.bin/tsc"
+ESBUILD="node_modules/.bin/esbuild"
+if [ ! -x "$TSC" ] || [ ! -x "$ESBUILD" ]; then
+	echo "frontend dependencies missing — run: npm install" >&2
 	exit 1
 fi
-echo "  web built: $(ls public/*.js | tr '\n' ' ')"
+
+"$TSC" -p web/tsconfig.json
+rm -f public/app.js public/audio-worklet.js public/seq.js public/vnc.js
+"$ESBUILD" web/main.ts --bundle --format=esm --target=es2022 --outfile=public/app.js --log-level=warning
+"$ESBUILD" web/audio-worklet.ts --bundle --format=esm --target=es2022 --outfile=public/audio-worklet.js --log-level=warning
+echo "  web built: $(ls -lh public/app.js public/audio-worklet.js | awk '{print $9" ("$5")"}' | tr '\n' ' ')"

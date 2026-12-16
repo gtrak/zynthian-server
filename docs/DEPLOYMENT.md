@@ -13,7 +13,8 @@ take backups before editing upstream files and restart only what changed.
   authentication is used after `ops/upsert-ssh-key.sh`.
 * Workstation cross-build tools:
   * Rust stable + `cargo-zigbuild` + Zig 0.14.x;
-  * `tsc` 5.9.x (`npm install` in the repo);
+  * Node.js + npm (`npm install` installs Effect 4.2.1, `typescript` 5.9.x and `esbuild`);
+  * Bun (optional, for `bun test web/tests`);
   * Python 3 with `paramiko` (bootstrap only);
   * standard `ssh`, `scp`, `tar`.
 * The Pi is **not** used to compile. It runs the prebuilt static server binary and the
@@ -86,8 +87,9 @@ bash ops/check.sh                # health report
   starts the bridge before the Zynthian UI, and restarts the UI. `--revert` restores
   `zynseq.py.orig`, removes the drop-in, disables the bridge and starts the UI with the
   local library. A backup of the original `zynseq.py` is kept as `zynseq.py.orig`.
-* **`deploy-webui.sh`** — builds the frontend (`tsc` strict), cross-compiles the Rust
-  server with `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28`, ships
+* **`deploy-webui.sh`** — builds the frontend (`tsc` strict type-check + `esbuild`
+  bundle), cross-compiles the Rust server with `cargo zigbuild --release
+  --target aarch64-unknown-linux-gnu.2.28`, ships
   the binary and `public/` to `/opt/zynthian-webui/public`, upserts the
   `zynthian-webui.service` unit (including `Environment=VNC_PASS=…`) and restarts it if
   anything changed.

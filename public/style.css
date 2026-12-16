@@ -165,7 +165,7 @@ html, body {
 .deck .meta { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 11px; color: var(--dim); }
 .deck .lvl { flex: 1; height: 3px; background: var(--line); border-radius: 2px; overflow: hidden; }
 .deck .lvl i { display: block; height: 100%; background: var(--accent); }
-.deck-actions { display: flex; gap: 4px; margin-top: 6px; }
+.deck-actions { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
 .mini {
   background: var(--panel); color: var(--text); border: 1px solid var(--line);
   border-radius: 5px; font-size: 11px; padding: 3px 6px; cursor: pointer;

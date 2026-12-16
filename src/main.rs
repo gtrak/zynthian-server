@@ -656,7 +656,12 @@ pub(crate) async fn send_ctrl_wait(
 /// clearing the busy splash.  Zynthian's own last-state restore is broken on
 /// this box (zynseq UTF-8 bug), so we own this little persistence layer.
 async fn restore_decks_once(state: &Arc<AppState>) {
-    let saved = read_json_file(DECKS_FILE);
+    // The deck file is the source of truth.  If it is unreadable/corrupt
+    // (but not an explicit empty list), fall back to the previous good copy.
+    let mut saved = read_json_file(DECKS_FILE);
+    if saved.get("decks").and_then(|d| d.as_array()).is_none() {
+        saved = read_json_file(&format!("{}.bak", DECKS_FILE));
+    }
     let decks = match saved.get("decks").and_then(|d| d.as_array()) {
         Some(d) if !d.is_empty() => d.clone(),
         _ => return,
@@ -692,7 +697,7 @@ async fn restore_decks_once(state: &Arc<AppState>) {
             continue; // restored by Zynthian or a previous pass
         }
         let engine = d.get("engine").and_then(|v| v.as_str()).unwrap_or("ZY");
-        let mut cmd = serde_json::json!({"cmd": "add_chain", "engine": engine});
+        let mut cmd = serde_json::json!({"cmd": "add_chain", "engine": engine, "restore": true});
         cmd["midi_chan"] = serde_json::json!(want);
         if let Some(t) = d.get("title").and_then(|v| v.as_str()) {
             cmd["title"] = serde_json::json!(t);
@@ -726,7 +731,11 @@ async fn restore_decks_once(state: &Arc<AppState>) {
             .unwrap_or(false);
         if !ok {
             println!("restore: deck {chain_id} has no instrument, removing it");
-            send_cmd_wait(state, serde_json::json!({"cmd": "remove_chain", "chain_id": chain_id})).await;
+            send_cmd_wait(
+                state,
+                serde_json::json!({"cmd": "remove_chain", "chain_id": chain_id, "restore": true}),
+            )
+            .await;
             continue;
         }
         // A record with a real preset name gets recalled; engines like
@@ -738,11 +747,14 @@ async fn restore_decks_once(state: &Arc<AppState>) {
             let bank = d.get("bank").and_then(|v| v.as_i64()).unwrap_or(0);
             send_cmd_wait(
                 state,
-                serde_json::json!({"cmd": "set_preset", "chain_id": chain_id, "bank": bank, "index": idx}),
+                serde_json::json!({
+                    "cmd": "set_preset", "chain_id": chain_id, "bank": bank, "index": idx,
+                    "restore": true
+                }),
             )
             .await;
         }
-        let mut mix = serde_json::json!({"cmd": "mixer", "chain_id": chain_id});
+        let mut mix = serde_json::json!({"cmd": "mixer", "chain_id": chain_id, "restore": true});
         let mut any = false;
         for k in ["level", "balance"] {
             if let Some(v) = d.get(k).and_then(|v| v.as_f64()) {

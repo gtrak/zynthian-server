@@ -1,0 +1,736 @@
+// Domain model for the Zynthian instrument UI.
+//
+// Everything the UI renders or decides from is plain, serializable data described
+// by Effect Schema. Illegal states (e.g. a closed sheet holding an edit draft, a
+// monitor that is "off" while still owning audio resources, mutually exclusive
+// dialogs) are represented by tagged unions instead of nullable flags. All
+// transitions live in `web/core` as pure functions and are tested there.
+
+import { Schema } from "effect"
+import { UiSchema } from "effect/ui"
+
+// ---------------------------------------------------------------------------
+// Primitive vocabularies
+
+export const SCALE_ORDER = [
+  "minor pentatonic",
+  "major pentatonic",
+  "minor",
+  "major",
+  "dorian",
+  "chromatic",
+] as const
+export const ScaleName = Schema.Literals(SCALE_ORDER)
+export type ScaleName = typeof ScaleName.Type
+
+export const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] as const
+
+export const PadMode = Schema.Literals(["stepper", "notes", "roll"])
+export type PadMode = typeof PadMode.Type
+export const PadModeValues = PadMode.literals
+export const MixFn = Schema.Literals(["none", "volume", "pan", "sendA", "sendB", "stop", "mute", "solo", "arm"])
+export type MixFn = typeof MixFn.Type
+export const MixFnValues = MixFn.literals
+export const Surface = Schema.Literals(["keys", "pads"])
+export type Surface = typeof Surface.Type
+export const SeqView = Schema.Literals(["steps", "roll"])
+export type SeqView = typeof SeqView.Type
+export const MTab = Schema.Literals(["play", "sound", "seq", "mix", "more"])
+export type MTab = typeof MTab.Type
+export const SoundTab = Schema.Literals(["presets", "params", "fx"])
+export type SoundTab = typeof SoundTab.Type
+export const SoundEngineMode = Schema.Literals(["presets", "engines"])
+export type SoundEngineMode = typeof SoundEngineMode.Type
+export const RackPage = Schema.Literals(["Main", "Env", "All"])
+export type RackPage = typeof RackPage.Type
+export const MonitorMode = Schema.Literals(["auto", "low", "balanced", "safe"])
+export type MonitorMode = typeof MonitorMode.Type
+export const SheetKind = Schema.Literals(["decks", "monitor", "lphelp"])
+export type SheetKind = typeof SheetKind.Type
+export const MorePage = Schema.Literals(["snapshots", "screen", "devices", "about"])
+export type MorePage = typeof MorePage.Type
+export const SnapshotBusy = Schema.Literals(["idle", "saving", "loading", "zs3_saving", "zs3_loading", "stepping"])
+export type SnapshotBusy = typeof SnapshotBusy.Type
+export const PrefKey = Schema.Literals([
+  "focusDeck",
+  "rackPage",
+  "octave",
+  "surface",
+  "seqView",
+  "followFocus",
+  "devFollow",
+  "monitorMode",
+  "monitorSink",
+])
+export type PrefKey = typeof PrefKey.Type
+
+export const StatusTone = Schema.Literals(["neutral", "ok", "err"])
+export type StatusTone = typeof StatusTone.Type
+export const StatusState = Schema.Struct({ text: Schema.String, tone: StatusTone })
+export type StatusState = typeof StatusState.Type
+export const Viewport = Schema.Struct({ width: Schema.Number, height: Schema.Number })
+export type Viewport = typeof Viewport.Type
+
+// ---------------------------------------------------------------------------
+// Zynthian / server data (canonical shape; raw API payloads are normalized)
+
+export const MixerData = Schema.Struct({
+  level: Schema.Number,
+  balance: Schema.Number,
+  mute: Schema.Boolean,
+  solo: Schema.Boolean,
+})
+export type MixerData = typeof MixerData.Type
+
+export const Controller = Schema.Struct({
+  symbol: Schema.String,
+  name: Schema.String,
+  value: Schema.Number,
+  min: Schema.Number,
+  max: Schema.Number,
+  default: Schema.NullOr(Schema.Number),
+  toggle: Schema.Boolean,
+  labels: Schema.NullOr(Schema.Array(Schema.String)),
+  group: Schema.NullOr(Schema.String),
+})
+export type Controller = typeof Controller.Type
+
+export const Processor = Schema.Struct({
+  id: Schema.Int,
+  kind: Schema.String,
+  name: Schema.String,
+  slot: Schema.NullOr(Schema.Int),
+  engCode: Schema.NullOr(Schema.String),
+  preset: Schema.NullOr(Schema.String),
+  bypassed: Schema.Boolean,
+  controllers: Schema.Array(Controller),
+})
+export type Processor = typeof Processor.Type
+
+export const Deck = Schema.Struct({
+  id: Schema.Int,
+  midiChan: Schema.NullOr(Schema.Int),
+  title: Schema.NullOr(Schema.String),
+  processors: Schema.Array(Processor),
+  mixer: MixerData,
+})
+export type Deck = typeof Deck.Type
+
+export const ZynthDevice = Schema.Struct({
+  zmip: Schema.Int,
+  name: Schema.NullOr(Schema.String),
+  uid: Schema.NullOr(Schema.String),
+})
+export type ZynthDevice = typeof ZynthDevice.Type
+
+export const ZynthianState = Schema.Struct({
+  chains: Schema.Array(Deck),
+  devices: Schema.Array(ZynthDevice),
+})
+export type ZynthianState = typeof ZynthianState.Type
+
+export const BridgeDevice = Schema.Struct({
+  index: Schema.Int,
+  name: Schema.String,
+})
+export type BridgeDevice = typeof BridgeDevice.Type
+
+export const ApiState = Schema.Struct({
+  midiSlot: Schema.NullOr(Schema.String),
+  audioListeners: Schema.Int,
+  devices: Schema.Array(BridgeDevice),
+  ports: Schema.Array(Schema.String),
+  zynthian: ZynthianState,
+})
+export type ApiState = typeof ApiState.Type
+
+export const EngineInfo = Schema.Struct({
+  code: Schema.String,
+  name: Schema.String,
+  cat: Schema.String,
+  type: Schema.String,
+})
+export type EngineInfo = typeof EngineInfo.Type
+
+export const BankInfo = Schema.Struct({ index: Schema.Int, name: Schema.String })
+export type BankInfo = typeof BankInfo.Type
+export const PresetInfo = Schema.Struct({ index: Schema.Int, name: Schema.String })
+export type PresetInfo = typeof PresetInfo.Type
+
+export const Catalog = Schema.Struct({
+  engines: Schema.Array(EngineInfo),
+  banks: Schema.Array(BankInfo),
+  presets: Schema.Array(PresetInfo),
+})
+export type Catalog = typeof Catalog.Type
+
+export const RouteRule = Schema.Struct({
+  dev: Schema.Int,
+  lo: Schema.Int,
+  hi: Schema.Int,
+  chan: Schema.Int,
+})
+export type RouteRule = typeof RouteRule.Type
+
+export const RouteDraft = Schema.Struct({
+  dev: Schema.Int,
+  lo: Schema.String,
+  hi: Schema.String,
+})
+export type RouteDraft = typeof RouteDraft.Type
+
+export const DeviceRouteMode = UiSchema.TaggedEnum({
+  Native: {},
+  Follow: {},
+  Deck: { chan: Schema.Int },
+})
+export type DeviceRouteMode = typeof DeviceRouteMode.Type
+
+// ---------------------------------------------------------------------------
+// Launchpad mirror state (`GET /api/lp/state`)
+
+export const LpLeds = Schema.Struct({
+  grid: Schema.Array(Schema.Number),
+  top: Schema.Array(Schema.Number),
+  right: Schema.Array(Schema.Number),
+})
+export type LpLeds = typeof LpLeds.Type
+
+export const LpDeviceState = Schema.Struct({
+  name: Schema.String,
+  capture: Schema.Int,
+  zmip: Schema.NullOr(Schema.Int),
+  kind: Schema.String,
+})
+export type LpDeviceState = typeof LpDeviceState.Type
+
+export const LpDeckState = Schema.Struct({
+  id: Schema.Int,
+  title: Schema.String,
+  chan: Schema.NullOr(Schema.Int),
+  level: Schema.Number,
+  balance: Schema.Number,
+  mute: Schema.Boolean,
+  solo: Schema.Boolean,
+})
+export type LpDeckState = typeof LpDeckState.Type
+
+export const LpState = Schema.Struct({
+  ok: Schema.Boolean,
+  padMode: PadMode,
+  mixFn: MixFn,
+  armedDeck: Schema.NullOr(Schema.Int),
+  armedChan: Schema.Int,
+  armedTitle: Schema.NullOr(Schema.String),
+  padPage: Schema.Int,
+  rollBase: Schema.Int,
+  octave: Schema.Int,
+  root: Schema.Int,
+  scale: ScaleName,
+  playing: Schema.Boolean,
+  step: Schema.Int,
+  devices: Schema.Array(LpDeviceState),
+  decks: Schema.Array(LpDeckState),
+  leds: LpLeds,
+  programmer: Schema.Boolean,
+})
+export type LpState = typeof LpState.Type
+
+export const EMPTY_LP: LpState = {
+  ok: false,
+  padMode: "stepper",
+  mixFn: "none",
+  armedDeck: null,
+  armedChan: 0,
+  armedTitle: null,
+  padPage: 0,
+  rollBase: 48,
+  octave: 48,
+  root: 0,
+  scale: "minor pentatonic",
+  playing: false,
+  step: 0,
+  devices: [],
+  decks: [],
+  leds: { grid: [], top: [], right: [] },
+  programmer: false,
+}
+
+// ---------------------------------------------------------------------------
+// Sequencer (engine-backed)
+
+export const SeqNote = Schema.Struct({
+  step: Schema.Int,
+  note: Schema.Int,
+  velocity: Schema.Int,
+  duration: Schema.Number,
+})
+export type SeqNote = typeof SeqNote.Type
+
+export const SeqDeckState = Schema.Struct({
+  chan: Schema.Int,
+  scene: Schema.Int,
+  phrase: Schema.Int,
+  sequence: Schema.Int,
+  track: Schema.Int,
+  pattern: Schema.NullOr(Schema.Int),
+  beats: Schema.Int,
+  steps: Schema.Int,
+  stepsPerBeat: Schema.Int,
+  clocksPerStep: Schema.Int,
+  playState: Schema.Int,
+  playStep: Schema.Int,
+  notes: Schema.Array(SeqNote),
+})
+export type SeqDeckState = typeof SeqDeckState.Type
+
+export const SeqState = Schema.Struct({
+  ok: Schema.Boolean,
+  scene: Schema.Int,
+  phrase: Schema.Int,
+  tempo: Schema.Number,
+  bpb: Schema.Int,
+  beat: Schema.Int,
+  playing: Schema.Boolean,
+  playingSequences: Schema.Int,
+  step: Schema.Int,
+  decks: Schema.Array(SeqDeckState),
+})
+export type SeqState = typeof SeqState.Type
+
+export const SeqPlayheadDeck = Schema.Struct({
+  chan: Schema.Int,
+  playState: Schema.Int,
+  playStep: Schema.Int,
+})
+export type SeqPlayheadDeck = typeof SeqPlayheadDeck.Type
+
+export const SeqPlayhead = Schema.Struct({
+  ok: Schema.Boolean,
+  beat: Schema.Int,
+  playing: Schema.Boolean,
+  playingSequences: Schema.Int,
+  step: Schema.Int,
+  decks: Schema.Array(SeqPlayheadDeck),
+})
+export type SeqPlayhead = typeof SeqPlayhead.Type
+
+export const SeqStepNotes = Schema.Struct({ step: Schema.Int, notes: Schema.Array(Schema.Int) })
+export type SeqStepNotes = typeof SeqStepNotes.Type
+export const SeqLane = Schema.Struct({
+  chan: Schema.Int,
+  note: Schema.Int,
+  vel: Schema.Int,
+  steps: Schema.Int,
+  notes: Schema.Array(SeqStepNotes),
+})
+export type SeqLane = typeof SeqLane.Type
+export const SeqPlayStep = Schema.Struct({ chan: Schema.Int, step: Schema.Int })
+export type SeqPlayStep = typeof SeqPlayStep.Type
+export const SeqNotePref = Schema.Struct({ chan: Schema.Int, note: Schema.Int })
+export type SeqNotePref = typeof SeqNotePref.Type
+
+export const SeqModel = Schema.Struct({
+  loaded: Schema.Boolean,
+  error: Schema.NullOr(Schema.String),
+  tempo: Schema.Number,
+  tempoDraft: Schema.NullOr(Schema.String),
+  bpb: Schema.Int,
+  beat: Schema.Int,
+  playing: Schema.Boolean,
+  step: Schema.Int,
+  length: Schema.Int,
+  lanes: Schema.Array(SeqLane),
+  playSteps: Schema.Array(SeqPlayStep),
+  notePrefs: Schema.Array(SeqNotePref),
+  pending: Schema.Int,
+})
+export type SeqModel = typeof SeqModel.Type
+
+export const EMPTY_SEQ: SeqModel = {
+  loaded: false,
+  error: null,
+  tempo: 120,
+  tempoDraft: null,
+  bpb: 4,
+  beat: 0,
+  playing: false,
+  step: 0,
+  length: 16,
+  lanes: [],
+  playSteps: [],
+  notePrefs: [],
+  pending: 0,
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots / ZS3
+
+export const Zs3 = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+  index: Schema.Int,
+})
+export type Zs3 = typeof Zs3.Type
+
+export const SnapshotView = Schema.Struct({
+  snapshots: Schema.Array(Schema.String),
+  current: Schema.NullOr(Schema.String),
+  zs3: Schema.Array(Zs3),
+  currentZs3: Schema.NullOr(Schema.String),
+})
+export type SnapshotView = typeof SnapshotView.Type
+
+export const SnapshotPending = UiSchema.TaggedEnum({
+  None: {},
+  Overwrite: { name: Schema.String },
+  Load: { name: Schema.String },
+})
+export type SnapshotPending = typeof SnapshotPending.Type
+
+export const SnapshotOpenState = Schema.Struct({
+  view: SnapshotView,
+  busy: SnapshotBusy,
+  error: Schema.NullOr(Schema.String),
+  notice: Schema.NullOr(Schema.String),
+  saveName: Schema.String,
+  zs3Title: Schema.String,
+  pending: SnapshotPending,
+})
+export type SnapshotOpenState = typeof SnapshotOpenState.Type
+
+export const SnapshotPanelState = UiSchema.TaggedEnum({
+  Closed: {},
+  Loading: {},
+  Failed: { message: Schema.String },
+  Open: { state: SnapshotOpenState },
+})
+export type SnapshotPanelState = typeof SnapshotPanelState.Type
+
+// ---------------------------------------------------------------------------
+// Audio monitor / outputs
+
+export const PcmStats = Schema.Struct({
+  bufferMs: Schema.Number,
+  targetMs: Schema.Number,
+  underruns: Schema.Number,
+  dropped: Schema.Number,
+  peak: Schema.Number,
+})
+export type PcmStats = typeof PcmStats.Type
+export const EMPTY_STATS: PcmStats = { bufferMs: 0, targetMs: 0, underruns: 0, dropped: 0, peak: 0 }
+
+export const MonitorState = UiSchema.TaggedEnum({
+  Off: {},
+  Starting: {},
+  On: { stats: PcmStats, baseLatencyMs: Schema.Number, deviceLatencyMs: Schema.Number },
+})
+export type MonitorState = typeof MonitorState.Type
+
+export const AudioOutput = Schema.Struct({ deviceId: Schema.String, label: Schema.String })
+export type AudioOutput = typeof AudioOutput.Type
+export const AudioOutputsState = UiSchema.TaggedEnum({
+  Hidden: {},
+  Unsupported: {},
+  Ready: { devices: Schema.Array(AudioOutput) },
+})
+export type AudioOutputsState = typeof AudioOutputsState.Type
+
+// ---------------------------------------------------------------------------
+// Routing, sheets, overlays, sound, navigation
+
+export const Route = UiSchema.TaggedEnum({
+  Play: {},
+  SoundPresets: {},
+  SoundParams: {},
+  SoundFx: {},
+  Seq: {},
+  Mix: {},
+  MoreRoot: {},
+  MoreSnapshots: {},
+  MoreScreen: {},
+  MoreDevices: {},
+  MoreDevice: { name: Schema.String },
+  MoreAbout: {},
+})
+export type Route = typeof Route.Type
+
+export const LocationState = Schema.Struct({
+  hash: Schema.String,
+  historySheet: Schema.NullOr(SheetKind),
+  from: Schema.NullOr(Schema.String),
+})
+export type LocationState = typeof LocationState.Type
+
+export const DeckEdit = UiSchema.TaggedEnum({
+  None: {},
+  Rename: { deckId: Schema.Int, value: Schema.String, error: Schema.NullOr(Schema.String) },
+  ConfirmDelete: { deckId: Schema.Int },
+})
+export type DeckEdit = typeof DeckEdit.Type
+
+export const SheetState = UiSchema.TaggedEnum({
+  Closed: {},
+  Decks: { edit: DeckEdit },
+  Monitor: {},
+  LpHelp: {},
+})
+export type SheetState = typeof SheetState.Type
+
+export const BrowserOverlay = UiSchema.TaggedEnum({
+  Closed: {},
+  Engines: { deckId: Schema.NullOr(Schema.Int), query: Schema.String },
+  Presets: {
+    deckId: Schema.Int,
+    banks: Schema.Array(BankInfo),
+    bank: Schema.Int,
+    presets: Schema.Array(PresetInfo),
+    loading: Schema.Boolean,
+    error: Schema.NullOr(Schema.String),
+  },
+  DeviceInfo: { name: Schema.String },
+  DeviceRoute: { name: Schema.String },
+  RenameDeck: { deckId: Schema.Int, value: Schema.String, error: Schema.NullOr(Schema.String) },
+  DeleteDeck: { deckId: Schema.Int },
+  LpHelp: {},
+})
+export type BrowserOverlay = typeof BrowserOverlay.Type
+
+export const EngineCatalogState = UiSchema.TaggedEnum({
+  Idle: {},
+  Loading: {},
+  Ready: { engines: Schema.Array(EngineInfo) },
+  Failed: { message: Schema.String },
+})
+export type EngineCatalogState = typeof EngineCatalogState.Type
+
+export const SoundPresetState = UiSchema.TaggedEnum({
+  Idle: {},
+  Loading: {
+    deckId: Schema.Int,
+    synthName: Schema.String,
+    banks: Schema.Array(BankInfo),
+    presets: Schema.Array(PresetInfo),
+    bank: Schema.Int,
+    query: Schema.String,
+  },
+  Ready: {
+    deckId: Schema.Int,
+    synthName: Schema.String,
+    banks: Schema.Array(BankInfo),
+    presets: Schema.Array(PresetInfo),
+    bank: Schema.Int,
+    query: Schema.String,
+  },
+  Failed: {
+    deckId: Schema.Int,
+    synthName: Schema.String,
+    message: Schema.String,
+    banks: Schema.Array(BankInfo),
+    presets: Schema.Array(PresetInfo),
+    bank: Schema.Int,
+    query: Schema.String,
+  },
+})
+export type SoundPresetState = typeof SoundPresetState.Type
+
+export const FxAddState = UiSchema.TaggedEnum({
+  Closed: {},
+  Open: { query: Schema.String },
+})
+export type FxAddState = typeof FxAddState.Type
+
+export const SoundFxState = Schema.Struct({
+  add: FxAddState,
+  busy: Schema.Boolean,
+  error: Schema.NullOr(Schema.String),
+  pendingRemove: Schema.NullOr(Schema.Int),
+})
+export type SoundFxState = typeof SoundFxState.Type
+
+export const SoundState = Schema.Struct({
+  tab: SoundTab,
+  engineMode: SoundEngineMode,
+  engineQuery: Schema.String,
+  engineError: Schema.NullOr(Schema.String),
+  presets: SoundPresetState,
+  fx: SoundFxState,
+})
+export type SoundState = typeof SoundState.Type
+
+export const RoutesState = UiSchema.TaggedEnum({
+  Idle: {},
+  Loading: {},
+  Ready: { rules: Schema.Array(RouteRule) },
+  Failed: { message: Schema.String },
+})
+export type RoutesState = typeof RoutesState.Type
+
+export const PointerTarget = UiSchema.TaggedEnum({
+  Key: { note: Schema.Int, velocity: Schema.Int },
+  Pad: { index: Schema.Int },
+})
+export type PointerTarget = typeof PointerTarget.Type
+
+export const CanvasPointer = Schema.Struct({ pointerId: Schema.Int, target: PointerTarget })
+export type CanvasPointer = typeof CanvasPointer.Type
+
+export const KeyboardModel = Schema.Struct({
+  activeUi: Schema.Array(Schema.Int),
+  activeHw: Schema.Array(Schema.Int),
+  heldKeys: Schema.Array(Schema.String),
+  pointers: Schema.Array(CanvasPointer),
+})
+export type KeyboardModel = typeof KeyboardModel.Type
+
+export const KnobDrag = Schema.Struct({
+  procId: Schema.Int,
+  symbol: Schema.String,
+  pointerId: Schema.Int,
+  startY: Schema.Number,
+  startValue: Schema.Number,
+})
+export type KnobDrag = typeof KnobDrag.Type
+
+export const VncStatus = UiSchema.TaggedEnum({
+  Closed: {},
+  Connecting: {},
+  Connected: {},
+  Failed: { message: Schema.String },
+})
+export type VncStatus = typeof VncStatus.Type
+
+export const CanvasSize = Schema.Struct({ width: Schema.Number, height: Schema.Number })
+export type CanvasSize = typeof CanvasSize.Type
+
+// ---------------------------------------------------------------------------
+// Root model
+
+export const AppModel = Schema.Struct({
+  z: ZynthianState,
+  bridgeDevices: Schema.Array(BridgeDevice),
+  status: StatusState,
+  focusDeckId: Schema.NullOr(Schema.Int),
+  selectedProcId: Schema.NullOr(Schema.Int),
+  rackPage: RackPage,
+  surface: Surface,
+  seqView: SeqView,
+  octave: Schema.Int,
+  followFocus: Schema.Boolean,
+  devFollow: Schema.Array(Schema.Int),
+  keyboard: KeyboardModel,
+  canvas: CanvasSize,
+  knobDrag: Schema.NullOr(KnobDrag),
+  location: LocationState,
+  sheet: SheetState,
+  browserOverlay: BrowserOverlay,
+  mixerOpen: Schema.Boolean,
+  desktopVncOpen: Schema.Boolean,
+  vnc: VncStatus,
+  viewport: Viewport,
+  fullscreen: Schema.Boolean,
+  engineCatalog: EngineCatalogState,
+  sound: SoundState,
+  snapshot: SnapshotPanelState,
+  routes: RoutesState,
+  routeDrafts: Schema.Array(RouteDraft),
+  lp: LpState,
+  seq: SeqModel,
+  monitorState: MonitorState,
+  monitorMode: MonitorMode,
+  monitorSink: Schema.String,
+  audioOutputs: AudioOutputsState,
+  midiConnected: Schema.Boolean,
+  seqClearArmed: Schema.Boolean,
+  seqCollapsed: Schema.Boolean,
+})
+export type AppModel = typeof AppModel.Type
+
+// ---------------------------------------------------------------------------
+// Initial props (parsed from browser storage in the entry module; pure defaults
+// for tests/stories)
+
+export const InitialProps = Schema.Struct({
+  viewport: Viewport,
+  hash: Schema.String,
+  historySheet: Schema.NullOr(SheetKind),
+  historyFrom: Schema.NullOr(Schema.String),
+  fullscreen: Schema.Boolean,
+  focusDeckId: Schema.NullOr(Schema.Int),
+  rackPage: RackPage,
+  octave: Schema.Int,
+  surface: Surface,
+  seqView: SeqView,
+  followFocus: Schema.Boolean,
+  devFollow: Schema.Array(Schema.Int),
+  monitorMode: MonitorMode,
+  monitorSink: Schema.String,
+})
+export type InitialProps = typeof InitialProps.Type
+
+export const DEFAULT_PROPS: InitialProps = {
+  viewport: { width: 1200, height: 800 },
+  hash: "#/play",
+  historySheet: null,
+  historyFrom: null,
+  fullscreen: false,
+  focusDeckId: null,
+  rackPage: "Main",
+  octave: 48,
+  surface: "keys",
+  seqView: "steps",
+  followFocus: false,
+  devFollow: [],
+  monitorMode: "auto",
+  monitorSink: "",
+}
+
+export const EMPTY_MODEL = (props: InitialProps): AppModel => ({
+  z: { chains: [], devices: [] },
+  bridgeDevices: [],
+  status: { text: "connecting…", tone: "neutral" },
+  focusDeckId: props.focusDeckId,
+  selectedProcId: null,
+  rackPage: props.rackPage,
+  surface: props.surface,
+  seqView: props.seqView,
+  octave: props.octave,
+  followFocus: props.followFocus,
+  devFollow: props.devFollow,
+  keyboard: { activeUi: [], activeHw: [], heldKeys: [], pointers: [] },
+  canvas: { width: 640, height: 240 },
+  knobDrag: null,
+  location: {
+    hash: props.hash,
+    historySheet: props.historySheet,
+    from: props.historyFrom,
+  },
+  sheet: { _tag: "Closed" },
+  browserOverlay: { _tag: "Closed" },
+  mixerOpen: false,
+  desktopVncOpen: false,
+  vnc: { _tag: "Closed" },
+  viewport: props.viewport,
+  fullscreen: props.fullscreen,
+  engineCatalog: { _tag: "Idle" },
+  sound: {
+    tab: "presets",
+    engineMode: "presets",
+    engineQuery: "",
+    engineError: null,
+    presets: { _tag: "Idle" },
+    fx: { add: { _tag: "Closed" }, busy: false, error: null, pendingRemove: null },
+  },
+  snapshot: { _tag: "Closed" },
+  routes: { _tag: "Idle" },
+  routeDrafts: [],
+  lp: EMPTY_LP,
+  seq: EMPTY_SEQ,
+  monitorState: { _tag: "Off" },
+  monitorMode: props.monitorMode,
+  monitorSink: props.monitorSink,
+  audioOutputs: { _tag: "Hidden" },
+  midiConnected: false,
+  seqClearArmed: false,
+  seqCollapsed: false,
+})

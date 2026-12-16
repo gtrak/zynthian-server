@@ -1,0 +1,2566 @@
+// Pure Elm-style update: (Model, AppMessage) -> [Model, CoreCmd[]].
+// No Effect runtime, DOM, fetch or timers are used here. Every state transition
+// is deterministic and covered by functional tests.
+
+import type {
+  AppModel,
+  InitialProps,
+  LpState,
+  PadMode,
+  Route,
+  SheetKind,
+  SheetState,
+  SnapshotOpenState,
+  ZynthianState,
+} from "../domain/model.js"
+import { EMPTY_MODEL } from "../domain/model.js"
+import { AppMessage } from "../domain/messages.js"
+import type { CoreCmd } from "../domain/commands.js"
+import { makeLpSet, makePref } from "../domain/commands.js"
+import { isCompactViewport, navTabRoute, morePageRoute, parentRoute, routeHash, routeOfHash, routeTab, soundRoute, soundTabOfRoute } from "./navigation.js"
+import { vncVisible } from "./selectors.js"
+import {
+  controllerChain,
+  decksOf,
+  findController,
+  focusDeck,
+  normalizedFocusId,
+  synthOf,
+  fxOf,
+  isLaunchpadName,
+  withControllerValue,
+  withDeckMixer,
+} from "./decks.js"
+import { clamp, deckChannel, keyboardEnd, parseNoteBound } from "./pitch.js"
+import { effectiveCanvasSize, hitSurface, knobValueDuringDrag } from "./canvas.js"
+import { monitorToggleIntent } from "./monitor.js"
+import {
+  seqClearAll as seqClearAllCore,
+  seqEditFailed,
+  seqEditSucceeded,
+  seqPollFailed,
+  seqPollPlayhead,
+  seqPollState,
+  seqSetLength,
+  seqSetNotePref,
+  seqSetTempo,
+  seqStart,
+  seqStop,
+  seqToggle,
+  seqToggleRoll,
+  applySeqState,
+} from "./sequencer.js"
+import {
+  initialSnapshotOpenState,
+  snapshotExists,
+  snapshotLoadedNotice,
+  snapshotSavedNotice,
+  validateSnapshotName,
+  zs3SavedNotice,
+  zs3Title,
+} from "./snapshots.js"
+import { encodeDevFollow } from "./prefs.js"
+
+type UpdateResult = readonly [AppModel, ReadonlyArray<CoreCmd>]
+
+const noCmd = (model: AppModel): UpdateResult => [model, []]
+
+const SETTINGS_KEY = { semitoneMap: { a: 0, w: 1, s: 2, e: 3, d: 4, f: 5, t: 6, g: 7, y: 8, h: 9, u: 10, j: 11, k: 12, o: 13, l: 14, p: 15 } as Readonly<Record<string, number>> }
+
+const withStatus = (model: AppModel, text: string, tone: AppModel["status"]["tone"]): AppModel => ({
+  ...model,
+  status: { text, tone },
+})
+
+const routeOf = (model: Pick<AppModel, "location">): Route => routeOfHash(model.location.hash)
+const isCompact = (model: Pick<AppModel, "viewport">): boolean => isCompactViewport(model.viewport)
+
+const syncVncStatus = (model: AppModel): AppModel => {
+  if (!vncVisible(model)) {
+    return model.vnc._tag === "Closed" ? model : { ...model, vnc: { _tag: "Closed" } }
+  }
+  if (model.vnc._tag === "Closed") return { ...model, vnc: { _tag: "Connecting" } }
+  return model
+}
+
+const sheetKindOf = (sheet: SheetState): SheetKind | null =>
+  sheet._tag === "Closed" ? null : sheet._tag === "Decks" ? "decks" : sheet._tag === "Monitor" ? "monitor" : "lphelp"
+
+const resetSoundForFocus = (sound: AppModel["sound"]): AppModel["sound"] => ({
+  ...sound,
+  engineMode: "presets",
+  engineError: null,
+  presets: { _tag: "Idle" },
+  fx: { ...sound.fx, add: { _tag: "Closed" }, error: null, pendingRemove: null },
+})
+
+const resetSoundAfterRestore = (sound: AppModel["sound"]): AppModel["sound"] => ({
+  ...sound,
+  engineMode: "presets",
+  presets: { _tag: "Idle" },
+  fx: { ...sound.fx, add: { _tag: "Closed" }, error: null, pendingRemove: null },
+})
+
+// ---------------------------------------------------------------------------
+// Resource-intent helpers (return commands; never touch the environment)
+
+const releaseAll = (model: AppModel): UpdateResult => {
+  if (
+    model.keyboard.activeUi.length === 0 &&
+    model.keyboard.heldKeys.length === 0 &&
+    model.keyboard.pointers.length === 0
+  ) {
+    return [model, []]
+  }
+  const chan = deckChannel(focusDeck(model))
+  const cmds: CoreCmd[] = model.keyboard.activeUi.map((note) => ({
+    _tag: "MidiSynth",
+    bytes: [0x80 | chan, note, 0],
+  }))
+  return [
+    {
+      ...model,
+      keyboard: { ...model.keyboard, activeUi: [], heldKeys: [], pointers: [] },
+    },
+    cmds,
+  ]
+}
+
+const panicAll = (model: AppModel): UpdateResult => {
+  const [relModel, relCmds] = releaseAll(model)
+  return [relModel, [{ _tag: "MidiPanic" }, ...relCmds]]
+}
+
+const focusChannel = (model: AppModel): number => deckChannel(focusDeck(model))
+
+const addUiNote = (model: AppModel, note: number, velocity: number): UpdateResult => {
+  if (model.keyboard.activeUi.includes(note)) return [model, []]
+  const chan = focusChannel(model)
+  return [
+    {
+      ...model,
+      keyboard: { ...model.keyboard, activeUi: [...model.keyboard.activeUi, note] },
+    },
+    [{ _tag: "MidiSynth", bytes: [0x90 | chan, note, clamp(velocity, 1, 127)] }],
+  ]
+}
+
+const removeUiNote = (model: AppModel, note: number): UpdateResult => {
+  if (!model.keyboard.activeUi.includes(note)) return [model, []]
+  const chan = focusChannel(model)
+  return [
+    {
+      ...model,
+      keyboard: {
+        ...model.keyboard,
+        activeUi: model.keyboard.activeUi.filter((n) => n !== note),
+      },
+    },
+    [{ _tag: "MidiSynth", bytes: [0x80 | chan, note, 0] }],
+  ]
+}
+
+const closeSheet = (model: AppModel): UpdateResult => {
+  if (model.sheet._tag === "Closed") return noCmd(model)
+  const hadHistory = model.location.historySheet !== null
+  const next: AppModel = {
+    ...model,
+    sheet: { _tag: "Closed" },
+    location: { ...model.location, historySheet: null },
+  }
+  return [next, hadHistory ? [{ _tag: "HistoryBack" }] : []]
+}
+
+const dismissSheet = (model: AppModel): UpdateResult => {
+  if (model.sheet._tag === "Closed") return noCmd(model)
+  const hadHistory = model.location.historySheet !== null
+  const next: AppModel = {
+    ...model,
+    sheet: { _tag: "Closed" },
+    location: { ...model.location, historySheet: null, from: hadHistory ? null : model.location.from },
+  }
+  return [
+    next,
+    hadHistory
+      ? [
+          {
+            _tag: "HistoryReplace",
+            hash: model.location.hash,
+            sameUrl: true,
+            historySheet: null,
+            from: null,
+          },
+        ]
+      : [],
+  ]
+}
+
+const openSheet = (model: AppModel, kind: SheetKind): UpdateResult => {
+  if (!isCompact(model)) return noCmd(model)
+  const sheet: SheetState =
+    kind === "decks"
+      ? { _tag: "Decks", edit: { _tag: "None" } }
+      : kind === "monitor"
+        ? { _tag: "Monitor" }
+        : { _tag: "LpHelp" }
+  const next: AppModel = {
+    ...model,
+    sheet,
+    location: { ...model.location, historySheet: kind, from: null },
+  }
+  return [
+    next,
+    [
+      {
+        _tag: "HistoryPush",
+        hash: model.location.hash,
+        sameUrl: true,
+        historySheet: kind,
+        from: null,
+      },
+    ],
+  ]
+}
+
+// ---------------------------------------------------------------------------
+// Sound pane loading intents
+
+const ensureEngineCatalog = (model: AppModel, force = false): UpdateResult => {
+  if (model.engineCatalog._tag === "Idle" || (force && model.engineCatalog._tag === "Failed")) {
+    return [
+      { ...model, engineCatalog: { _tag: "Loading" } },
+      [{ _tag: "LoadEngineCatalog" }],
+    ]
+  }
+  return noCmd(model)
+}
+
+const beginEnginePicker = (model: AppModel): UpdateResult => {
+  let next: AppModel = {
+    ...model,
+    sound: { ...model.sound, engineMode: "engines", engineQuery: "", engineError: null },
+  }
+  const ensured = ensureEngineCatalog(next, true)
+  next = ensured[0]
+  return [next, ensured[1]]
+}
+
+const ensureSoundPresetsPane = (model: AppModel): UpdateResult => {
+  if (!isCompact(model)) return noCmd(model)
+  const route = routeOf(model)
+  if (route._tag !== "SoundPresets") return noCmd(model)
+  const deck = focusDeck(model)
+  if (deck === null) return noCmd(model)
+  const syn = synthOf(deck)
+  if (model.sound.engineMode === "engines" || syn === null) {
+    return ensureEngineCatalog(model)
+  }
+  const current = model.sound.presets
+  const sameTarget =
+    current._tag !== "Idle" && current.deckId === deck.id && current.synthName === syn.name
+  if (sameTarget) {
+    if (current._tag === "Loading" || current._tag === "Ready" || current._tag === "Failed") return noCmd(model)
+  }
+  const base = { banks: [], presets: [], bank: 0, query: "" }
+  const next: AppModel = {
+    ...model,
+    sound: {
+      ...model.sound,
+      presets: {
+        _tag: "Loading",
+        deckId: deck.id,
+        synthName: syn.name,
+        banks: [...base.banks],
+        presets: [...base.presets],
+        bank: base.bank,
+        query: base.query,
+      },
+    },
+  }
+  return [next, [{ _tag: "LoadSoundPresets", deckId: deck.id, synthName: syn.name }]]
+}
+
+const ensureResources = (model: AppModel): UpdateResult => {
+  let next = model
+  const cmds: CoreCmd[] = []
+  const compact = isCompact(next)
+  const route = routeOf(next)
+  if (compact && route._tag === "SoundPresets") {
+    const e = ensureSoundPresetsPane(next)
+    next = e[0]
+    cmds.push(...e[1])
+  } else if (compact && route._tag === "SoundFx" && next.sound.fx.add._tag === "Open") {
+    const e = ensureEngineCatalog(next)
+    next = e[0]
+    cmds.push(...e[1])
+  }
+  if (compact && route._tag === "MoreSnapshots" && next.snapshot._tag === "Closed") {
+    next = { ...next, snapshot: { _tag: "Loading" } }
+    cmds.push({ _tag: "FetchSnapshots" })
+  }
+  if (
+    compact &&
+    route._tag === "MoreDevice" &&
+    !isLaunchpadName(route.name) &&
+    next.routes._tag === "Idle"
+  ) {
+    next = { ...next, routes: { _tag: "Loading" } }
+    cmds.push({ _tag: "FetchRoutes" })
+  }
+  if (next.browserOverlay._tag === "Engines") {
+    const e = ensureEngineCatalog(next)
+    next = e[0]
+    cmds.push(...e[1])
+  }
+  if (next.browserOverlay._tag === "DeviceRoute" && next.routes._tag === "Idle") {
+    next = { ...next, routes: { _tag: "Loading" } }
+    cmds.push({ _tag: "FetchRoutes" })
+  }
+  return [next, cmds]
+}
+
+const applyRouteChange = (
+  model: AppModel,
+  prevRoute: Route | null,
+  options: { readonly resetResources?: boolean } = {},
+): UpdateResult => {
+  let next = model
+  const cmds: CoreCmd[] = []
+  const route = routeOf(next)
+  const compact = isCompact(next)
+
+  if (prevRoute !== null && routeTab(prevRoute) === "play" && routeTab(route) !== "play") {
+    const rel = releaseAll(next)
+    next = rel[0]
+    cmds.push(...rel[1])
+  }
+  if (compact) {
+    const st = soundTabOfRoute(route)
+    if (st !== null && next.sound.tab !== st) {
+      next = { ...next, sound: { ...next.sound, tab: st } }
+    }
+    if (route._tag === "MoreSnapshots" && prevRoute?._tag !== "MoreSnapshots") {
+      next = { ...next, snapshot: { _tag: "Loading" } }
+      cmds.push({ _tag: "FetchSnapshots" })
+    } else if (route._tag === "MoreSnapshots" && options.resetResources === true) {
+      next = { ...next, snapshot: { _tag: "Loading" } }
+      cmds.push({ _tag: "FetchSnapshots" })
+    }
+    if (route._tag === "MoreDevice" && !isLaunchpadName(route.name)) {
+      const same = prevRoute !== null && prevRoute._tag === "MoreDevice" && prevRoute.name === route.name
+      if (!same || options.resetResources === true) {
+        next = { ...next, routes: { _tag: "Loading" }, routeDrafts: [] }
+        cmds.push({ _tag: "FetchRoutes" })
+      }
+    }
+  }
+  next = syncVncStatus(next)
+  const ensured = ensureResources(next)
+  next = ensured[0]
+  cmds.push(...ensured[1])
+  return [next, cmds]
+}
+
+// ---------------------------------------------------------------------------
+// Navigation helpers
+
+const navigateTo = (model: AppModel, target: Route, push: boolean, opts: { readonly from?: string | null } = {}): UpdateResult => {
+  const prevRoute = routeOf(model)
+  const prevHash = model.location.hash
+  const newHash = routeHash(target)
+  const from = opts.from === undefined ? prevHash : opts.from
+  const next: AppModel = {
+    ...model,
+    location: { hash: newHash, historySheet: null, from },
+  }
+  const cmd: CoreCmd = push
+    ? { _tag: "HistoryPush", hash: newHash, sameUrl: false, historySheet: null, from }
+    : { _tag: "HistoryReplace", hash: newHash, sameUrl: false, historySheet: null, from }
+  const changed = applyRouteChange(next, prevRoute)
+  return [changed[0], [cmd, ...changed[1]]]
+}
+
+const goParent = (model: AppModel): UpdateResult => {
+  const route = routeOf(model)
+  const parent = parentRoute(route)
+  const parentHash = routeHash(parent)
+  if (model.location.from === parentHash) {
+    return [model, [{ _tag: "HistoryBack" }]]
+  }
+  return navigateTo(model, parent, false)
+}
+
+const replaceSoundRoute = (model: AppModel, tab: "presets" | "params" | "fx"): UpdateResult => {
+  const target = soundRoute(tab)
+  const newHash = routeHash(target)
+  const prevRoute = routeOf(model)
+  if (model.location.hash === newHash && model.sound.tab === tab) {
+    return ensureResources(model)
+  }
+  // setSoundTab replaces history state with {app:true} (drops from/msheet).
+  const next: AppModel = {
+    ...model,
+    location: { hash: newHash, historySheet: null, from: null },
+    sound: { ...model.sound, tab },
+  }
+  const cmd: CoreCmd = {
+    _tag: "HistoryReplace",
+    hash: newHash,
+    sameUrl: false,
+    historySheet: null,
+    from: null,
+  }
+  const changed = applyRouteChange(next, prevRoute)
+  return [changed[0], [cmd, ...changed[1]]]
+}
+
+const navigateFromSheet = (model: AppModel, target: Route): UpdateResult => {
+  const prevRoute = routeOf(model)
+  const prevHash = model.location.hash
+  const newHash = routeHash(target)
+  const cleared: AppModel = {
+    ...model,
+    sheet: { _tag: "Closed" },
+    location: { hash: newHash, historySheet: null, from: prevHash },
+  }
+  const cmd: CoreCmd = {
+    _tag: "HistoryReplace",
+    hash: newHash,
+    sameUrl: false,
+    historySheet: null,
+    from: prevHash,
+  }
+  const changed = applyRouteChange(cleared, prevRoute)
+  return [changed[0], [cmd, ...changed[1]]]
+}
+
+// ---------------------------------------------------------------------------
+// Server state application
+
+const applyApiState = (
+  model: AppModel,
+  z: ZynthianState,
+  bridgeDevices?: AppModel["bridgeDevices"],
+): { readonly model: AppModel; readonly focusChanged: boolean } => {
+  const oldFocus = model.focusDeckId
+  const focusId = normalizedFocusId(z.chains, oldFocus)
+  const focusChanged = focusId !== oldFocus
+  let next: AppModel = {
+    ...model,
+    z,
+    focusDeckId: focusId,
+    ...(bridgeDevices === undefined ? {} : { bridgeDevices: [...bridgeDevices] }),
+  }
+  if (focusChanged) {
+    next = {
+      ...next,
+      selectedProcId: null,
+      sound: resetSoundForFocus(next.sound),
+    }
+  }
+  return { model: next, focusChanged }
+}
+
+const applyLp = (model: AppModel, lp: LpState): AppModel => ({ ...model, lp })
+
+// ---------------------------------------------------------------------------
+// Core update
+
+export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
+  switch (msg._tag) {
+    // ---- initialization / external events ---------------------------------
+    case "Bootstrapped": {
+      let next = model
+      if (msg.state !== null) {
+        const applied = applyApiState(next, msg.state.zynthian, msg.state.devices)
+        next = applied.model
+      } else {
+        next = withStatus(next, "box unreachable", "err")
+      }
+      if (msg.stateError !== null) next = withStatus(next, "box unreachable", "err")
+      if (msg.lp !== null) next = applyLp(next, msg.lp)
+      if (msg.seq !== null) next = { ...next, seq: applySeqState(next.seq, msg.seq, decksOf(next)) }
+      else if (msg.seqError !== null) next = { ...next, seq: { ...next.seq, error: msg.seqError } }
+      next = { ...next, audioOutputs: msg.audioOutputs }
+      const cmds: CoreCmd[] = [{ _tag: "ControlFollow", on: next.followFocus, zmip: null }]
+      const routed = applyRouteChange(next, null)
+      next = routed[0]
+      cmds.push(...routed[1])
+      const ensured = ensureResources(next)
+      next = ensured[0]
+      cmds.push(...ensured[1])
+      return [next, cmds]
+    }
+
+    case "StatePolled": {
+      const applied = applyApiState(model, msg.state.zynthian, msg.state.devices)
+      let next = applied.model
+      // Clear a prior unreachable status when the box answers again.
+      if (next.status.tone === "err" && next.status.text === "box unreachable") {
+        next = withStatus(next, next.midiConnected ? "ready" : "connecting…", next.midiConnected ? "ok" : "neutral")
+      }
+      const ensured = ensureResources(next)
+      return ensured
+    }
+
+    case "StatePollFailed": {
+      return noCmd(withStatus(model, "box unreachable", "err"))
+    }
+
+    case "LpPolled": {
+      return noCmd(applyLp(model, msg.lp))
+    }
+
+    case "LpRefreshFailed": {
+      return noCmd(model)
+    }
+
+    case "LpActionCompleted": {
+      const next = applyLp(model, msg.state)
+      return [next, [{ _tag: "RefreshAll", reason: "lp" }]]
+    }
+
+    case "LpActionFailed": {
+      return noCmd(model)
+    }
+
+    case "SeqStatePolled": {
+      return noCmd({ ...model, seq: seqPollState(model.seq, msg.state, decksOf(model)) })
+    }
+
+    case "SeqPlayheadPolled": {
+      return noCmd({ ...model, seq: seqPollPlayhead(model.seq, msg.playhead) })
+    }
+
+    case "SeqPollFailed": {
+      return noCmd({ ...model, seq: seqPollFailed(model.seq, msg.message) })
+    }
+
+    case "MidiConnectionChanged": {
+      const next: AppModel = { ...model, midiConnected: msg.connected }
+      return noCmd(
+        msg.connected ? withStatus(next, "ready", "ok") : withStatus(next, "midi lost — reconnecting", "err"),
+      )
+    }
+
+    case "MidiTapReceived": {
+      const bytes = msg.bytes
+      if (bytes.length < 2) return noCmd(model)
+      const status = (bytes[0] ?? 0) & 0xf0
+      if (status !== 0x90 && status !== 0x80 && status !== 0xb0) return noCmd(model)
+      const num = (bytes[1] ?? 0) & 0x7f
+      const val = (bytes[2] ?? 0) & 0x7f
+      const on = status === 0xb0 ? val >= 64 : status === 0x90 && val > 0
+      const hw = model.keyboard.activeHw
+      if (on) {
+        if (hw.includes(num)) return noCmd(model)
+        return noCmd({ ...model, keyboard: { ...model.keyboard, activeHw: [...hw, num] } })
+      }
+      if (!hw.includes(num)) return noCmd(model)
+      return noCmd({
+        ...model,
+        keyboard: { ...model.keyboard, activeHw: hw.filter((n) => n !== num) },
+      })
+    }
+
+    case "MonitorStateChanged": {
+      return noCmd({ ...model, monitorState: msg.state })
+    }
+
+    case "PlatformHistoryChanged": {
+      if (!isCompact(model)) return noCmd(model)
+      const snap = msg.snapshot
+      const prevRoute = routeOf(model)
+      const prevSheet = sheetKindOf(model.sheet)
+      const next: AppModel = {
+        ...model,
+        location: { hash: snap.hash, historySheet: snap.historySheet, from: snap.from },
+      }
+      if (prevSheet !== null && snap.historySheet !== prevSheet) {
+        // Browser back closed the sheet (old popstate handler returned here).
+        return noCmd({ ...next, sheet: { _tag: "Closed" } })
+      }
+      const prevHash = model.location.hash
+      if (snap.hash === prevHash && prevSheet === null) {
+        // Popstate from a same-route history entry (e.g. sheet back): just sync location.
+        return noCmd(syncVncStatus(next))
+      }
+      return applyRouteChange(next, prevRoute)
+    }
+
+    case "WindowResized": {
+      const wasCompact = isCompact(model)
+      const nextBase: AppModel = { ...model, viewport: { width: msg.width, height: msg.height } }
+      const nowCompact = isCompact(nextBase)
+      if (wasCompact === nowCompact) return noCmd(syncVncStatus(nextBase))
+      if (nowCompact) {
+        // entering compact: close desktop overlays and continue on the route in the URL
+        const hash = routeHash(routeOfHash(model.location.hash || "#/play"))
+        let next: AppModel = {
+          ...nextBase,
+          location: { hash, historySheet: null, from: null },
+          browserOverlay: { _tag: "Closed" },
+          mixerOpen: false,
+          desktopVncOpen: false,
+          snapshot: { _tag: "Closed" },
+          sheet: { _tag: "Closed" },
+        }
+        next = syncVncStatus(next)
+        const routed = applyRouteChange(next, null)
+        next = routed[0]
+        const cmds: CoreCmd[] = [
+          { _tag: "HistoryReplace", hash, sameUrl: false, historySheet: null, from: null },
+          ...routed[1],
+        ]
+        return [next, cmds]
+      }
+      // leaving compact: close sheet/vnc; drop snapshot overlay view so desktop
+      // does not unexpectedly show a snapshot modal
+      let next: AppModel = {
+        ...nextBase,
+        sheet: { _tag: "Closed" },
+        location: { ...nextBase.location, historySheet: null },
+        snapshot: nextBase.snapshot._tag === "Closed" ? nextBase.snapshot : { _tag: "Closed" },
+      }
+      next = syncVncStatus(next)
+      return noCmd(next)
+    }
+
+    case "FullscreenChanged": {
+      return noCmd({ ...model, fullscreen: msg.active })
+    }
+
+    case "FullscreenFailed": {
+      return noCmd(withStatus(model, msg.message, "err"))
+    }
+
+    case "AudioOutputsLoaded": {
+      return noCmd({ ...model, audioOutputs: msg.outputs })
+    }
+
+    case "AudioDevicesChanged": {
+      return [model, [{ _tag: "LoadAudioOutputs" }]]
+    }
+
+    case "VncStatusChanged": {
+      return noCmd({ ...model, vnc: msg.status })
+    }
+
+    // ---- navigation / compact shell ----------------------------------------
+    case "ClickedNavTab": {
+      const target = navTabRoute(msg.tab, model.sound.tab)
+      const current = routeOf(model)
+      if (routeHash(current) === routeHash(target)) return noCmd(model)
+      return navigateTo(model, target, true)
+    }
+
+    case "ClickedSoundSubTab": {
+      const tab = msg.tab
+      let next = model
+      if (tab === "presets" && next.sound.engineMode !== "engines") {
+        next = { ...next, sound: { ...next.sound, engineMode: "presets" } }
+      }
+      if (!isCompact(next)) {
+        return noCmd({ ...next, sound: { ...next.sound, tab } })
+      }
+      const route = routeOf(next)
+      if (routeTab(route) === "sound") {
+        const res = replaceSoundRoute(next, tab)
+        return res
+      }
+      return noCmd({ ...next, sound: { ...next.sound, tab } })
+    }
+
+    case "ClickedMoreItem": {
+      return navigateTo(model, morePageRoute(msg.page), true)
+    }
+
+    case "ClickedMoreDevice": {
+      return navigateTo(model, { _tag: "MoreDevice", name: msg.name }, true)
+    }
+
+    case "ClickedMoreBack":
+    case "ClickedVncClose": {
+      return goParent(model)
+    }
+
+    case "ClickedDesktopScreenButton": {
+      const open = !model.desktopVncOpen
+      const next: AppModel = {
+        ...model,
+        desktopVncOpen: open,
+        vnc: open ? { _tag: "Connecting" } : { _tag: "Closed" },
+      }
+      return noCmd(next)
+    }
+
+    case "ClickedDeckPill": {
+      return openSheet(model, "decks")
+    }
+
+    case "ClickedMonitorPill": {
+      return openSheet(model, "monitor")
+    }
+
+    case "ClickedLpHelp": {
+      if (isCompact(model)) return openSheet(model, "lphelp")
+      return noCmd({ ...model, browserOverlay: { _tag: "LpHelp" } })
+    }
+
+    case "ClickedSheetClose":
+    case "ClickedSheetScrim":
+    case "ShortcutCloseSheet": {
+      return closeSheet(model)
+    }
+
+    case "ClickedMonitorToggle": {
+      const intent = monitorToggleIntent(model.monitorState)
+      if (intent === "start") {
+        return [
+          { ...model, monitorState: { _tag: "Starting" } },
+          [{ _tag: "MonitorStart", mode: model.monitorMode, sinkId: model.monitorSink }],
+        ]
+      }
+      return [model, [{ _tag: "MonitorStop" }]]
+    }
+
+    case "SelectedMonitorMode": {
+      const next: AppModel = { ...model, monitorMode: msg.mode }
+      return [
+        next,
+        [
+          { _tag: "MonitorSetMode", mode: msg.mode },
+          makePref("monitorMode", msg.mode),
+        ],
+      ]
+    }
+
+    case "SelectedMonitorSink": {
+      const next: AppModel = { ...model, monitorSink: msg.sinkId }
+      return [
+        next,
+        [
+          { _tag: "MonitorSetSink", sinkId: msg.sinkId },
+          makePref("monitorSink", msg.sinkId),
+        ],
+      ]
+    }
+
+    case "ClickedMixerButton": {
+      return noCmd({ ...model, mixerOpen: !model.mixerOpen })
+    }
+
+    case "ClickedCloseMixer": {
+      return noCmd({ ...model, mixerOpen: false })
+    }
+
+    case "ClickedSeqCollapseButton": {
+      return noCmd({ ...model, seqCollapsed: !model.seqCollapsed })
+    }
+
+    case "ClickedSnapshotsButton": {
+      if (model.snapshot._tag === "Closed") {
+        return [{ ...model, snapshot: { _tag: "Loading" } }, [{ _tag: "FetchSnapshots" }]]
+      }
+      return noCmd({ ...model, snapshot: { _tag: "Closed" } })
+    }
+
+    case "ClickedFollowButton": {
+      const on = !model.followFocus
+      return [
+        { ...model, followFocus: on },
+        [
+          { _tag: "ControlFollow", on, zmip: null },
+          makePref("followFocus", on ? "1" : "0"),
+        ],
+      ]
+    }
+
+    case "ClickedPanicButton":
+    case "ShortcutPanic": {
+      return panicAll(model)
+    }
+
+    case "ClickedFullscreenButton": {
+      return [model, [{ _tag: "ToggleFullscreen" }]]
+    }
+
+    case "ClickedCloseBrowserOverlay": {
+      return noCmd({ ...model, browserOverlay: { _tag: "Closed" } })
+    }
+
+    // ---- surface / pads / canvas pointers ---------------------------------
+    case "ClickedSurface": {
+      if (model.surface === msg.surface) return noCmd(model)
+      const [relModel, relCmds] = releaseAll(model)
+      let next: AppModel = {
+        ...relModel,
+        surface: msg.surface,
+      }
+      const cmds: CoreCmd[] = [...relCmds, makePref("surface", msg.surface)]
+      if (msg.surface === "pads") cmds.push({ _tag: "FetchLp" })
+      return [next, cmds]
+    }
+
+    case "ClickedOctaveShift":
+    case "ShortcutOctaveShift": {
+      const [relModel, relCmds] = releaseAll(model)
+      const octave = clamp(relModel.octave + msg.delta, 12, 96)
+      const next: AppModel = { ...relModel, octave }
+      return [next, [...relCmds, makePref("octave", String(octave))]]
+    }
+
+    case "SelectedPadMode": {
+      let next = model
+      const cmds: CoreCmd[] = []
+      if (next.surface !== "pads") {
+        const surfaceRes = update(next, AppMessage.ClickedSurface({ surface: "pads" }))
+        next = surfaceRes[0]
+        cmds.push(...surfaceRes[1])
+      }
+      cmds.push({ _tag: "LpAction", action: makeLpSet({ padMode: msg.padMode }) })
+      return [next, cmds]
+    }
+
+    case "SelectedPadMixFn": {
+      return [model, [{ _tag: "LpAction", action: makeLpSet({ mixFn: msg.mixFn }) }]]
+    }
+
+    case "SelectedPadRoot": {
+      return [model, [{ _tag: "LpAction", action: makeLpSet({ root: msg.root }) }]]
+    }
+
+    case "SelectedPadScale": {
+      return [model, [{ _tag: "LpAction", action: makeLpSet({ scale: msg.scale }) }]]
+    }
+
+    case "ClickedPadNav": {
+      return [model, [{ _tag: "LpAction", action: { _tag: "Top", t: clamp(Math.round(msg.top), 0, 7) } }]]
+    }
+
+    case "RequestedLpAction": {
+      return [model, [{ _tag: "LpAction", action: msg.action }]]
+    }
+
+    case "ShortcutTogglePadMode": {
+      if (model.surface !== "pads") return noCmd(model)
+      const padMode: PadMode = model.lp.padMode === "roll" ? "notes" : "roll"
+      return [model, [{ _tag: "LpAction", action: makeLpSet({ padMode }) }]]
+    }
+
+    case "CanvasResized": {
+      const size = effectiveCanvasSize(msg.width, msg.height)
+      if (size.width === model.canvas.width && size.height === model.canvas.height) return noCmd(model)
+      return noCmd({ ...model, canvas: size })
+    }
+
+    case "CanvasPointerDown": {
+      const hit = hitSurface(model.surface, model.octave, model.canvas, msg.x, msg.y)
+      if (hit._tag === "None") return noCmd(model)
+      if (hit._tag === "Top") {
+        return [model, [{ _tag: "LpAction", action: { _tag: "Top", t: hit.t } }]]
+      }
+      if (hit._tag === "Right") {
+        return [model, [{ _tag: "LpAction", action: { _tag: "Right", q: hit.q } }]]
+      }
+      if (hit._tag === "Pad") {
+        const pointers = [
+          ...model.keyboard.pointers.filter((p) => p.pointerId !== msg.pointerId),
+          { pointerId: msg.pointerId, target: { _tag: "Pad" as const, index: hit.index } },
+        ]
+        return [
+          { ...model, keyboard: { ...model.keyboard, pointers } },
+          [{ _tag: "LpAction", action: { _tag: "Pad", i: hit.index, on: true, vel: 100 } }],
+        ]
+      }
+      // Key
+      const pointers = [
+        ...model.keyboard.pointers.filter((p) => p.pointerId !== msg.pointerId),
+        { pointerId: msg.pointerId, target: { _tag: "Key" as const, note: hit.note, velocity: hit.velocity } },
+      ]
+      let next: AppModel = { ...model, keyboard: { ...model.keyboard, pointers } }
+      const cmds: CoreCmd[] = []
+      const noted = addUiNote(next, hit.note, hit.velocity)
+      next = noted[0]
+      cmds.push(...noted[1])
+      return [next, cmds]
+    }
+
+    case "CanvasPointerMove": {
+      if (model.surface !== "keys") return noCmd(model)
+      const pointer = model.keyboard.pointers.find((p) => p.pointerId === msg.pointerId)
+      if (pointer === undefined || pointer.target._tag !== "Key") return noCmd(model)
+      const hit = hitSurface(model.surface, model.octave, model.canvas, msg.x, msg.y)
+      if (hit._tag === "Key" && hit.note === pointer.target.note) return noCmd(model)
+      // release previous
+      const rel = removeUiNote(model, pointer.target.note)
+      let next = rel[0]
+      const cmds: CoreCmd[] = [...rel[1]]
+      if (hit._tag === "Key") {
+        const pointers = next.keyboard.pointers.map((p) =>
+          p.pointerId === msg.pointerId
+            ? { pointerId: p.pointerId, target: { _tag: "Key" as const, note: hit.note, velocity: hit.velocity } }
+            : p,
+        )
+        next = { ...next, keyboard: { ...next.keyboard, pointers } }
+        const noted = addUiNote(next, hit.note, hit.velocity)
+        next = noted[0]
+        cmds.push(...noted[1])
+      } else {
+        next = {
+          ...next,
+          keyboard: {
+            ...next.keyboard,
+            pointers: next.keyboard.pointers.filter((p) => p.pointerId !== msg.pointerId),
+          },
+        }
+      }
+      return [next, cmds]
+    }
+
+    case "CanvasPointerUp":
+    case "CanvasPointerCancel": {
+      const pointer = model.keyboard.pointers.find((p) => p.pointerId === msg.pointerId)
+      if (pointer === undefined) return noCmd(model)
+      const pointers = model.keyboard.pointers.filter((p) => p.pointerId !== msg.pointerId)
+      let next: AppModel = { ...model, keyboard: { ...model.keyboard, pointers } }
+      const cmds: CoreCmd[] = []
+      if (pointer.target._tag === "Pad") {
+        cmds.push({ _tag: "LpAction", action: { _tag: "Pad", i: pointer.target.index, on: false, vel: 0 } })
+      } else {
+        const rel = removeUiNote(next, pointer.target.note)
+        next = rel[0]
+        cmds.push(...rel[1])
+      }
+      return [next, cmds]
+    }
+
+    case "ShortcutKeyDown": {
+      const key = msg.key.toLowerCase()
+      if (model.keyboard.heldKeys.includes(key)) return noCmd(model)
+      const next: AppModel = {
+        ...model,
+        keyboard: { ...model.keyboard, heldKeys: [...model.keyboard.heldKeys, key] },
+      }
+      const note = next.octave + msg.semitone
+      if (note > keyboardEnd(next.octave)) return noCmd(next)
+      return addUiNote(next, note, 100)
+    }
+
+    case "ShortcutKeyUp": {
+      const key = msg.key.toLowerCase()
+      if (!model.keyboard.heldKeys.includes(key)) return noCmd(model)
+      const cleared: AppModel = {
+        ...model,
+        keyboard: { ...model.keyboard, heldKeys: model.keyboard.heldKeys.filter((k) => k !== key) },
+      }
+      const semitone = SETTINGS_KEY.semitoneMap[key]
+      if (semitone === undefined) return noCmd(cleared)
+      return removeUiNote(cleared, cleared.octave + semitone)
+    }
+
+    case "WindowBlurred": {
+      return releaseAll(model)
+    }
+
+    // ---- decks / rack ------------------------------------------------------
+    case "ClickedDeckCard": {
+      const [relModel, relCmds] = releaseAll(model)
+      const deck = decksOf(relModel).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return [relModel, relCmds]
+      const next: AppModel = {
+        ...relModel,
+        focusDeckId: deck.id,
+        selectedProcId: null,
+        sound: resetSoundForFocus(relModel.sound),
+      }
+      const cmds: CoreCmd[] = [
+        ...relCmds,
+        makePref("focusDeck", String(deck.id)),
+        { _tag: "ControlFocus", deckId: deck.id },
+      ]
+      const ensured = ensureResources(next)
+      return [ensured[0], [...cmds, ...ensured[1]]]
+    }
+
+    case "ClickedDeckSheetRow": {
+      const [relModel, relCmds] = releaseAll(model)
+      const deck = decksOf(relModel).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return [relModel, relCmds]
+      const closed = dismissSheet(relModel)
+      const next: AppModel = {
+        ...closed[0],
+        focusDeckId: deck.id,
+        selectedProcId: null,
+        sound: resetSoundForFocus(closed[0].sound),
+      }
+      const cmds: CoreCmd[] = [
+        ...relCmds,
+        ...closed[1],
+        makePref("focusDeck", String(deck.id)),
+        { _tag: "ControlFocus", deckId: deck.id },
+      ]
+      const ensured = ensureResources(next)
+      return [ensured[0], [...cmds, ...ensured[1]]]
+    }
+
+    case "ClickedDeckSheetPresets": {
+      const deck = decksOf(model).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return noCmd(model)
+      const [relModel, relCmds] = releaseAll(model)
+      let next: AppModel = {
+        ...relModel,
+        focusDeckId: deck.id,
+        selectedProcId: null,
+        sound: resetSoundForFocus(relModel.sound),
+      }
+      const nav = navigateFromSheet(next, { _tag: "SoundPresets" })
+      next = nav[0]
+      const cmds: CoreCmd[] = [
+        ...relCmds,
+        makePref("focusDeck", String(deck.id)),
+        { _tag: "ControlFocus", deckId: deck.id },
+        ...nav[1],
+      ]
+      return [next, cmds]
+    }
+
+    case "ClickedDeckSheetInstrument": {
+      const deck = decksOf(model).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return noCmd(model)
+      const [relModel, relCmds] = releaseAll(model)
+      const next: AppModel = {
+        ...relModel,
+        focusDeckId: deck.id,
+        selectedProcId: null,
+        sound: {
+          ...resetSoundForFocus(relModel.sound),
+          engineMode: "engines",
+          engineQuery: "",
+          engineError: null,
+        },
+      }
+      const nav = navigateFromSheet(next, { _tag: "SoundPresets" })
+      const cmds: CoreCmd[] = [
+        ...relCmds,
+        makePref("focusDeck", String(deck.id)),
+        { _tag: "ControlFocus", deckId: deck.id },
+        ...nav[1],
+      ]
+      return [nav[0], cmds]
+    }
+
+    case "ClickedDeckSheetFx": {
+      const deck = decksOf(model).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return noCmd(model)
+      const [relModel, relCmds] = releaseAll(model)
+      const clearedSound = resetSoundForFocus(relModel.sound)
+      const nextBase: AppModel = {
+        ...relModel,
+        focusDeckId: deck.id,
+        selectedProcId: null,
+        sound: { ...clearedSound, tab: "fx" },
+      }
+      const nav = navigateFromSheet(nextBase, { _tag: "SoundFx" })
+      return [
+        nav[0],
+        [
+          ...relCmds,
+          makePref("focusDeck", String(deck.id)),
+          { _tag: "ControlFocus", deckId: deck.id },
+          ...nav[1],
+        ],
+      ]
+    }
+
+    case "ClickedDeckSheetRename": {
+      const deck = decksOf(model).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return noCmd(model)
+      if (model.sheet._tag !== "Decks") return noCmd(model)
+      return noCmd({
+        ...model,
+        sheet: {
+          _tag: "Decks",
+          edit: { _tag: "Rename", deckId: deck.id, value: deck.title ?? "", error: null },
+        },
+      })
+    }
+
+    case "UpdatedDeckSheetRename": {
+      if (model.sheet._tag !== "Decks" || model.sheet.edit._tag !== "Rename") return noCmd(model)
+      return noCmd({
+        ...model,
+        sheet: {
+          _tag: "Decks",
+          edit: { ...model.sheet.edit, value: msg.value, error: null },
+        },
+      })
+    }
+
+    case "ClickedDeckSheetRenameSave":
+    case "SubmittedDeckSheetRename": {
+      if (model.sheet._tag !== "Decks" || model.sheet.edit._tag !== "Rename") return noCmd(model)
+      const edit = model.sheet.edit
+      const title = edit.value.trim().slice(0, 64)
+      if (title === "") {
+        return noCmd({
+          ...model,
+          sheet: {
+            _tag: "Decks",
+            edit: { ...edit, error: "Enter a name" },
+          },
+        })
+      }
+      return [
+        model,
+        [{ _tag: "RenameDeck", deckId: edit.deckId, title }],
+      ]
+    }
+
+    case "ClickedDeckSheetRenameCancel":
+    case "CancelledDeckSheetRename": {
+      if (model.sheet._tag !== "Decks") return noCmd(model)
+      return noCmd({ ...model, sheet: { _tag: "Decks", edit: { _tag: "None" } } })
+    }
+
+    case "ClickedDeckSheetDelete": {
+      if (model.sheet._tag !== "Decks") return noCmd(model)
+      return noCmd({
+        ...model,
+        sheet: { _tag: "Decks", edit: { _tag: "ConfirmDelete", deckId: msg.deckId } },
+      })
+    }
+
+    case "ClickedDeckSheetDeleteCancel": {
+      if (model.sheet._tag !== "Decks") return noCmd(model)
+      return noCmd({ ...model, sheet: { _tag: "Decks", edit: { _tag: "None" } } })
+    }
+
+    case "ClickedDeckSheetDeleteConfirm": {
+      return [model, [{ _tag: "DeleteDeck", deckId: msg.deckId }]]
+    }
+
+    case "ClickedDeckCardRename": {
+      const deck = decksOf(model).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return noCmd(model)
+      return noCmd({
+        ...model,
+        browserOverlay: {
+          _tag: "RenameDeck",
+          deckId: deck.id,
+          value: deck.title ?? "",
+          error: null,
+        },
+      })
+    }
+
+    case "UpdatedRenameDialogValue": {
+      if (model.browserOverlay._tag !== "RenameDeck") return noCmd(model)
+      return noCmd({
+        ...model,
+        browserOverlay: { ...model.browserOverlay, value: msg.value, error: null },
+      })
+    }
+
+    case "ClickedSaveRenameDialog":
+    case "SubmittedRenameDialog": {
+      if (model.browserOverlay._tag !== "RenameDeck") return noCmd(model)
+      const ov = model.browserOverlay
+      const title = ov.value.trim().slice(0, 64)
+      if (title === "") {
+        return noCmd({
+          ...model,
+          browserOverlay: { ...ov, error: "Enter a name" },
+        })
+      }
+      return [model, [{ _tag: "RenameDeck", deckId: ov.deckId, title }]]
+    }
+
+    case "CancelledRenameDialog": {
+      if (model.browserOverlay._tag !== "RenameDeck") return noCmd(model)
+      return noCmd({ ...model, browserOverlay: { _tag: "Closed" } })
+    }
+
+    case "ClickedDeckCardDelete": {
+      return noCmd({
+        ...model,
+        browserOverlay: { _tag: "DeleteDeck", deckId: msg.deckId },
+      })
+    }
+
+    case "ClickedConfirmDeleteDialog": {
+      return [model, [{ _tag: "DeleteDeck", deckId: msg.deckId }]]
+    }
+
+    case "ClickedAddDeckButton": {
+      let next = model
+      const cmds: CoreCmd[] = []
+      if (isCompact(next) && next.sheet._tag !== "Closed") {
+        const dismissed = dismissSheet(next)
+        next = dismissed[0]
+        cmds.push(...dismissed[1])
+      }
+      next = {
+        ...next,
+        browserOverlay: { _tag: "Engines", deckId: null, query: "" },
+      }
+      const ensured = ensureEngineCatalog(next, true)
+      next = ensured[0]
+      cmds.push(...ensured[1])
+      return [next, cmds]
+    }
+
+    case "ClickedDeckCardInstrument": {
+      const next: AppModel = {
+        ...model,
+        browserOverlay: { _tag: "Engines", deckId: msg.deckId, query: "" },
+      }
+      const ensured = ensureEngineCatalog(next, true)
+      return [ensured[0], ensured[1]]
+    }
+
+    case "ClickedDeckCardPresets": {
+      const deck = decksOf(model).find((d) => d.id === msg.deckId)
+      if (deck === undefined || synthOf(deck) === null) {
+        const next: AppModel = {
+          ...model,
+          browserOverlay: { _tag: "Engines", deckId: msg.deckId, query: "" },
+        }
+        const ensured = ensureEngineCatalog(next, true)
+        return [ensured[0], ensured[1]]
+      }
+      return [
+        {
+          ...model,
+          browserOverlay: {
+            _tag: "Presets",
+            deckId: msg.deckId,
+            banks: [],
+            bank: 0,
+            presets: [],
+            loading: true,
+            error: null,
+          },
+        },
+        [{ _tag: "LoadOverlayPresetBanks", deckId: msg.deckId }],
+      ]
+    }
+
+    case "UpdatedOverlayEngineQuery": {
+      if (model.browserOverlay._tag !== "Engines") return noCmd(model)
+      return noCmd({
+        ...model,
+        browserOverlay: { ...model.browserOverlay, query: msg.query },
+      })
+    }
+
+    case "ClickedOverlayEngine": {
+      if (model.browserOverlay._tag !== "Engines") return noCmd(model)
+      const deckId = model.browserOverlay.deckId
+      if (deckId === null) {
+        return [model, [{ _tag: "AddDeck", engineCode: msg.engineCode }]]
+      }
+      return [model, [{ _tag: "SetDeckEngine", deckId, engineCode: msg.engineCode }]]
+    }
+
+    case "SelectedOverlayBank": {
+      if (model.browserOverlay._tag !== "Presets") return noCmd(model)
+      return [
+        {
+          ...model,
+          browserOverlay: {
+            ...model.browserOverlay,
+            bank: msg.bank,
+            loading: true,
+            error: null,
+          },
+        },
+        [{ _tag: "LoadOverlayPresetBank", deckId: model.browserOverlay.deckId, bank: msg.bank }],
+      ]
+    }
+
+    case "ClickedOverlayPreset": {
+      if (model.browserOverlay._tag !== "Presets") return noCmd(model)
+      return [
+        model,
+        [
+          {
+            _tag: "ChooseOverlayPreset",
+            deckId: model.browserOverlay.deckId,
+            bank: model.browserOverlay.bank,
+            index: msg.index,
+          },
+        ],
+      ]
+    }
+
+    case "OverlayPresetBanksLoaded": {
+      if (model.browserOverlay._tag !== "Presets" || model.browserOverlay.deckId !== msg.deckId) {
+        return noCmd(model)
+      }
+      return noCmd({
+        ...model,
+        browserOverlay: {
+          ...model.browserOverlay,
+          banks: [...msg.banks],
+          bank: msg.bank,
+          presets: [...msg.presets],
+          loading: false,
+          error: null,
+        },
+      })
+    }
+
+    case "OverlayPresetBankLoaded": {
+      if (model.browserOverlay._tag !== "Presets" || model.browserOverlay.deckId !== msg.deckId) {
+        return noCmd(model)
+      }
+      return noCmd({
+        ...model,
+        browserOverlay: {
+          ...model.browserOverlay,
+          bank: msg.bank,
+          presets: [...msg.presets],
+          loading: false,
+          error: null,
+        },
+      })
+    }
+
+    case "OverlayPresetsFailed": {
+      if (model.browserOverlay._tag !== "Presets" || model.browserOverlay.deckId !== msg.deckId) {
+        return noCmd(model)
+      }
+      return noCmd({
+        ...model,
+        browserOverlay: {
+          ...model.browserOverlay,
+          loading: false,
+          error: msg.message,
+        },
+      })
+    }
+
+    case "OverlayPresetChosen": {
+      const applied = applyApiState(model, msg.state)
+      const next: AppModel = { ...applied.model, browserOverlay: { _tag: "Closed" } }
+      const ensured = ensureResources(next)
+      return ensured
+    }
+
+    // ---- deck operation results -------------------------------------------
+    case "DeckRenamed": {
+      const applied = applyApiState(model, msg.state)
+      let next: AppModel = applied.model
+      const cmds: CoreCmd[] = []
+      if (next.browserOverlay._tag === "RenameDeck" && next.browserOverlay.deckId === msg.deckId) {
+        next = { ...next, browserOverlay: { _tag: "Closed" } }
+      }
+      if (next.sheet._tag === "Decks" && next.sheet.edit._tag === "Rename" && next.sheet.edit.deckId === msg.deckId) {
+        next = { ...next, sheet: { _tag: "Decks", edit: { _tag: "None" } } }
+      }
+      const ensured = ensureResources(next)
+      return [ensured[0], [...cmds, ...ensured[1]]]
+    }
+
+    case "DeckDeleted": {
+      const oldFocus = model.focusDeckId
+      const applied = applyApiState(model, msg.state)
+      let next: AppModel = applied.model
+      const cmds: CoreCmd[] = []
+      const stillExists = decksOf(next).some((d) => d.id === msg.deckId)
+      if (model.browserOverlay._tag === "DeleteDeck" && model.browserOverlay.deckId === msg.deckId) {
+        next = { ...next, browserOverlay: { _tag: "Closed" } }
+      }
+      if (next.sheet._tag === "Decks" && next.sheet.edit._tag === "ConfirmDelete" && next.sheet.edit.deckId === msg.deckId) {
+        next = { ...next, sheet: { _tag: "Decks", edit: { _tag: "None" } } }
+      }
+      // Old deleteDeck explicitly re-focused/persisted after refresh.
+      const focusNow = focusDeck(next)
+      if (!stillExists && focusNow !== null) {
+        if (oldFocus === msg.deckId) {
+          next = {
+            ...next,
+            focusDeckId: focusNow.id,
+            selectedProcId: null,
+            sound: resetSoundForFocus(next.sound),
+          }
+        }
+        cmds.push(makePref("focusDeck", String(focusNow.id)), { _tag: "ControlFocus", deckId: focusNow.id })
+      }
+      const ensured = ensureResources(next)
+      return [ensured[0], [...cmds, ...ensured[1]]]
+    }
+
+    case "DeckAdded": {
+      const applied = applyApiState(model, msg.state)
+      let next: AppModel = { ...applied.model, browserOverlay: { _tag: "Closed" } }
+      if (next.sound.engineMode === "engines") {
+        next = { ...next, sound: { ...next.sound, engineMode: "presets" } }
+      }
+      const ensured = ensureResources(next)
+      return ensured
+    }
+
+    case "DeckEngineSet": {
+      const applied = applyApiState(model, msg.state)
+      let next: AppModel = {
+        ...applied.model,
+        browserOverlay: { _tag: "Closed" },
+        selectedProcId: null,
+        sound: resetSoundForFocus(applied.model.sound),
+      }
+      next = { ...next, sound: { ...next.sound, engineError: null } }
+      const ensured = ensureResources(next)
+      return ensured
+    }
+
+    case "DeckActionFailed": {
+      let next = model
+      if (msg.operation === "rename") {
+        if (next.browserOverlay._tag === "RenameDeck" && next.browserOverlay.deckId === msg.deckId) {
+          next = {
+            ...next,
+            browserOverlay: { ...next.browserOverlay, error: msg.message },
+          }
+        }
+        if (next.sheet._tag === "Decks" && next.sheet.edit._tag === "Rename" && next.sheet.edit.deckId === msg.deckId) {
+          next = {
+            ...next,
+            sheet: {
+              _tag: "Decks",
+              edit: { ...next.sheet.edit, error: msg.message },
+            },
+          }
+        }
+      }
+      if (msg.operation === "delete") {
+        next = withStatus(next, msg.message, "err")
+      }
+      if (msg.operation === "engine" || msg.operation === "add") {
+        next = withStatus(next, msg.message, "err")
+      }
+      return noCmd(next)
+    }
+
+    case "SelectedRackProc": {
+      return noCmd({ ...model, selectedProcId: msg.procId })
+    }
+
+    case "SelectedRackPage": {
+      return [
+        { ...model, rackPage: msg.page },
+        [makePref("rackPage", msg.page)],
+      ]
+    }
+
+    case "KnobPointerDown": {
+      const found = findController(model, msg.procId, msg.symbol)
+      if (found === null) return noCmd(model)
+      return noCmd({
+        ...model,
+        knobDrag: {
+          procId: msg.procId,
+          symbol: msg.symbol,
+          pointerId: msg.pointerId,
+          startY: msg.y,
+          startValue: found.value,
+        },
+      })
+    }
+
+    case "KnobPointerMove": {
+      const drag = model.knobDrag
+      if (drag === null || drag.pointerId !== msg.pointerId) return noCmd(model)
+      const found = controllerChain(model, drag.procId, drag.symbol)
+      if (found === null) return noCmd({ ...model, knobDrag: null })
+      const value = knobValueDuringDrag(
+        drag.startValue,
+        found.ctrl.min,
+        found.ctrl.max,
+        found.ctrl.toggle,
+        drag.startY,
+        msg.y,
+        msg.shift,
+      )
+      if (value === found.ctrl.value) return noCmd(model)
+      return [
+        withControllerValue(model, drag.procId, drag.symbol, value),
+        [
+          {
+            _tag: "SetParam",
+            chainId: found.chainId,
+            procId: drag.procId,
+            symbol: drag.symbol,
+            value,
+          },
+        ],
+      ]
+    }
+
+    case "KnobPointerUp": {
+      if (model.knobDrag === null || model.knobDrag.pointerId !== msg.pointerId) return noCmd(model)
+      return noCmd({ ...model, knobDrag: null })
+    }
+
+    case "KnobClicked": {
+      const found = controllerChain(model, msg.procId, msg.symbol)
+      if (found === null || !found.ctrl.toggle) return noCmd(model)
+      const value = found.ctrl.value ? 0 : 1
+      return [
+        withControllerValue(model, msg.procId, msg.symbol, value),
+        [
+          {
+            _tag: "SetParam",
+            chainId: found.chainId,
+            procId: msg.procId,
+            symbol: msg.symbol,
+            value,
+          },
+        ],
+      ]
+    }
+
+    case "KnobDoubleClicked": {
+      const found = controllerChain(model, msg.procId, msg.symbol)
+      if (found === null || found.ctrl.default === null) return noCmd(model)
+      const value = clamp(found.ctrl.default, found.ctrl.min, found.ctrl.max)
+      return [
+        withControllerValue(model, msg.procId, msg.symbol, value),
+        [
+          {
+            _tag: "SetParam",
+            chainId: found.chainId,
+            procId: msg.procId,
+            symbol: msg.symbol,
+            value,
+          },
+        ],
+      ]
+    }
+
+    // ---- mixer -------------------------------------------------------------
+    case "UpdatedMixerLevel": {
+      const level = clamp(msg.level, 0, 1)
+      return [
+        withDeckMixer(model, msg.chainId, { level }),
+        [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Level", value: level } }],
+      ]
+    }
+
+    case "UpdatedMixerBalance": {
+      const balance = clamp(msg.balance, -1, 1)
+      return [
+        withDeckMixer(model, msg.chainId, { balance }),
+        [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Balance", value: balance } }],
+      ]
+    }
+
+    case "ResetMixerLevel": {
+      return [
+        withDeckMixer(model, msg.chainId, { level: 0.8 }),
+        [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Level", value: 0.8 } }],
+      ]
+    }
+
+    case "ResetMixerBalance": {
+      return [
+        withDeckMixer(model, msg.chainId, { balance: 0 }),
+        [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Balance", value: 0 } }],
+      ]
+    }
+
+    case "ClickedMixerMute": {
+      const deck = decksOf(model).find((d) => d.id === msg.chainId)
+      if (deck === undefined) return noCmd(model)
+      const mute = !deck.mixer.mute
+      return [
+        withDeckMixer(model, msg.chainId, { mute }),
+        [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Mute", value: mute } }],
+      ]
+    }
+
+    case "ClickedMixerSolo": {
+      const deck = decksOf(model).find((d) => d.id === msg.chainId)
+      if (deck === undefined) return noCmd(model)
+      const solo = !deck.mixer.solo
+      return [
+        withDeckMixer(model, msg.chainId, { solo }),
+        [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Solo", value: solo } }],
+      ]
+    }
+
+    // ---- sequencer ---------------------------------------------------------
+    case "ClickedSeqPlay": {
+      const tr = model.seq.playing ? seqStop(model.seq) : seqStart(model.seq)
+      return [ { ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request })) ]
+    }
+
+    case "UpdatedSeqTempoDraft": {
+      // The tempo field is editable while polled state refreshes; keep the
+      // in-progress text as a draft so a 2 s poll cannot overwrite the user's
+      // keystrokes before the change/blur commits them.
+      return noCmd({ ...model, seq: { ...model.seq, tempoDraft: msg.value.slice(0, 12) } })
+    }
+
+    case "UpdatedSeqTempo": {
+      const n = Number(msg.value)
+      const tr = seqSetTempo({ ...model.seq, tempoDraft: null }, n)
+      return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+    }
+
+    case "UpdatedSeqLength": {
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      const tr = seqSetLength(model.seq, decksOf(model), deck.id, msg.steps)
+      return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+    }
+
+    case "ClickedSeqClear": {
+      if (isCompact(model)) {
+        if (!model.seqClearArmed) return noCmd({ ...model, seqClearArmed: true })
+        const cleared = seqClearAllCore({ ...model.seq, pending: model.seq.pending })
+        return [
+          { ...model, seq: cleared.seq, seqClearArmed: false },
+          cleared.requests.map((request) => ({ _tag: "SeqEdit", request })),
+        ]
+      }
+      const cleared = seqClearAllCore(model.seq)
+      return [
+        { ...model, seq: cleared.seq },
+        cleared.requests.map((request) => ({ _tag: "SeqEdit", request })),
+      ]
+    }
+
+    case "SeqClearTimerElapsed": {
+      return noCmd(model.seqClearArmed ? { ...model, seqClearArmed: false } : model)
+    }
+
+    case "ClickedSeqView": {
+      return [{ ...model, seqView: msg.view }, [makePref("seqView", msg.view)]]
+    }
+
+    case "ClickedSeqCell": {
+      const tr = seqToggle(model.seq, decksOf(model), msg.deckId, msg.step)
+      return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+    }
+
+    case "ClickedSeqRollCell": {
+      const tr = seqToggleRoll(model.seq, decksOf(model), msg.deckId, msg.step, msg.note)
+      return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+    }
+
+    case "UpdatedSeqRowNote": {
+      return noCmd({ ...model, seq: seqSetNotePref(model.seq, decksOf(model), msg.deckId, Number(msg.value)) })
+    }
+
+    case "SeqEditCompleted": {
+      const seq = seqEditSucceeded(model.seq, msg.state, decksOf(model))
+      return noCmd({ ...model, seq })
+    }
+
+    case "SeqEditFailed": {
+      return noCmd({ ...model, seq: seqEditFailed(model.seq, msg.message) })
+    }
+
+    // ---- sound: presets ----------------------------------------------------
+    case "ClickedSoundPresetPrev":
+    case "ClickedSoundPresetNext": {
+      const deck = focusDeck(model)
+      const syn = synthOf(deck)
+      if (deck === null || syn === null) return noCmd(model)
+      const step = msg._tag === "ClickedSoundPresetPrev" ? -1 : 1
+      return [
+        model,
+        [{ _tag: "PresetStep", deckId: deck.id, synthName: syn.name, step }],
+      ]
+    }
+
+    case "ClickedSoundPreset": {
+      const deck = focusDeck(model)
+      const syn = synthOf(deck)
+      if (deck === null || syn === null) return noCmd(model)
+      const st = model.sound.presets
+      const bank =
+        st._tag !== "Idle" && st.deckId === deck.id && st.synthName === syn.name ? st.bank : 0
+      return [
+        model,
+        [
+          {
+            _tag: "ChooseSoundPreset",
+            deckId: deck.id,
+            synthName: syn.name,
+            bank,
+            index: msg.index,
+          },
+        ],
+      ]
+    }
+
+    case "ClickedSoundPresetRetry": {
+      const deck = focusDeck(model)
+      const syn = synthOf(deck)
+      if (deck === null || syn === null) return noCmd(model)
+      const st = model.sound.presets
+      const base =
+        st._tag !== "Idle" && st.deckId === deck.id && st.synthName === syn.name
+          ? { banks: [...st.banks], presets: [...st.presets], bank: st.bank, query: st.query }
+          : { banks: [], presets: [], bank: 0, query: "" }
+      const next: AppModel = {
+        ...model,
+        sound: {
+          ...model.sound,
+          presets: { _tag: "Loading", deckId: deck.id, synthName: syn.name, ...base },
+        },
+      }
+      return [next, [{ _tag: "LoadSoundPresets", deckId: deck.id, synthName: syn.name }]]
+    }
+
+    case "SelectedSoundBank": {
+      const deck = focusDeck(model)
+      const syn = synthOf(deck)
+      if (deck === null || syn === null) return noCmd(model)
+      const st = model.sound.presets
+      if (st._tag === "Idle" || st.deckId !== deck.id || st.synthName !== syn.name) return noCmd(model)
+      const next: AppModel = {
+        ...model,
+        sound: {
+          ...model.sound,
+          presets: {
+            _tag: "Loading",
+            deckId: deck.id,
+            synthName: syn.name,
+            banks: [...st.banks],
+            presets: [...st.presets],
+            bank: msg.bank,
+            query: st.query,
+          },
+        },
+      }
+      return [
+        next,
+        [{ _tag: "LoadSoundBank", deckId: deck.id, synthName: syn.name, bank: msg.bank }],
+      ]
+    }
+
+    case "UpdatedSoundPresetQuery": {
+      const st = model.sound.presets
+      if (st._tag === "Idle") return noCmd(model)
+      return noCmd({
+        ...model,
+        sound: { ...model.sound, presets: { ...st, query: msg.query } },
+      })
+    }
+
+    case "SoundPresetsLoaded": {
+      const deck = focusDeck(model)
+      const syn = synthOf(deck)
+      if (deck === null || syn === null) return noCmd(model)
+      if (deck.id !== msg.deckId || syn.name !== msg.synthName) return noCmd(model)
+      const st = model.sound.presets
+      const query =
+        st._tag !== "Idle" && st.deckId === msg.deckId && st.synthName === msg.synthName ? st.query : ""
+      return noCmd({
+        ...model,
+        sound: {
+          ...model.sound,
+          presets: {
+            _tag: "Ready",
+            deckId: msg.deckId,
+            synthName: msg.synthName,
+            banks: [...msg.banks],
+            presets: [...msg.presets],
+            bank: msg.bank,
+            query,
+          },
+        },
+      })
+    }
+
+    case "SoundPresetsFailed": {
+      const deck = focusDeck(model)
+      const syn = synthOf(deck)
+      if (deck === null || syn === null) return noCmd(model)
+      if (deck.id !== msg.deckId || syn.name !== msg.synthName) return noCmd(model)
+      const st = model.sound.presets
+      const base =
+        st._tag !== "Idle" && st.deckId === msg.deckId && st.synthName === msg.synthName
+          ? { banks: [...st.banks], presets: [...st.presets], bank: st.bank, query: st.query }
+          : { banks: [], presets: [], bank: 0, query: "" }
+      return noCmd({
+        ...model,
+        sound: {
+          ...model.sound,
+          presets: {
+            _tag: "Failed",
+            deckId: msg.deckId,
+            synthName: msg.synthName,
+            message: msg.message,
+            ...base,
+          },
+        },
+      })
+    }
+
+    case "SoundBankLoaded": {
+      const deck = focusDeck(model)
+      const syn = synthOf(deck)
+      if (deck === null || syn === null) return noCmd(model)
+      if (deck.id !== msg.deckId || syn.name !== msg.synthName) return noCmd(model)
+      const st = model.sound.presets
+      if (st._tag === "Idle") return noCmd(model)
+      const same = st.deckId === msg.deckId && st.synthName === msg.synthName
+      return noCmd({
+        ...model,
+        sound: {
+          ...model.sound,
+          presets: {
+            _tag: "Ready",
+            deckId: msg.deckId,
+            synthName: msg.synthName,
+            banks: same ? [...st.banks] : [],
+            presets: [...msg.presets],
+            bank: msg.bank,
+            query: same ? st.query : "",
+          },
+        },
+      })
+    }
+
+    case "SoundPresetChosen": {
+      const applied = applyApiState(model, msg.state)
+      const ensured = ensureResources(applied.model)
+      return ensured
+    }
+
+    case "PresetStepped": {
+      const applied = applyApiState(model, msg.state)
+      const ensured = ensureResources(applied.model)
+      return ensured
+    }
+
+    case "SoundPresetActionFailed": {
+      const deck = focusDeck(model)
+      const syn = synthOf(deck)
+      const st = model.sound.presets
+      if (st._tag === "Idle") return noCmd(withStatus(model, msg.message, "err"))
+      const matchesTarget =
+        st.deckId === msg.deckId &&
+        st.synthName === msg.synthName &&
+        (deck === null || (deck.id === msg.deckId && syn?.name === msg.synthName))
+      if (!matchesTarget) return noCmd(withStatus(model, msg.message, "err"))
+      return noCmd({
+        ...withStatus(model, "ready", "ok"),
+        sound: {
+          ...model.sound,
+          presets: {
+            _tag: "Failed",
+            deckId: msg.deckId,
+            synthName: msg.synthName,
+            message: msg.message,
+            banks: [...st.banks],
+            presets: [...st.presets],
+            bank: st.bank,
+            query: st.query,
+          },
+        },
+      })
+    }
+
+    // ---- sound: engine picker ---------------------------------------------
+    case "ClickedSoundChangeInstrument": {
+      return beginEnginePicker(model)
+    }
+
+    case "ClickedSoundBackToPresets": {
+      const next: AppModel = { ...model, sound: { ...model.sound, engineMode: "presets" } }
+      return ensureResources(next)
+    }
+
+    case "UpdatedSoundEngineQuery": {
+      return noCmd({ ...model, sound: { ...model.sound, engineQuery: msg.query } })
+    }
+
+    case "ClickedSoundEngine": {
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      return [
+        { ...model, sound: { ...model.sound, engineError: null } },
+        [{ _tag: "ChooseSoundEngine", deckId: deck.id, engineCode: msg.engineCode }],
+      ]
+    }
+
+    case "ClickedRetrySoundEngines": {
+      let next: AppModel = { ...model, sound: { ...model.sound, engineError: null } }
+      const ensured = ensureEngineCatalog(next, true)
+      return [ensured[0], ensured[1]]
+    }
+
+    case "SoundEngineChosen": {
+      const applied = applyApiState(model, msg.state)
+      let next: AppModel = {
+        ...applied.model,
+        selectedProcId: null,
+        sound: {
+          ...applied.model.sound,
+          engineMode: "presets",
+          engineError: null,
+          presets: { _tag: "Idle" },
+        },
+      }
+      const ensured = ensureResources(next)
+      return ensured
+    }
+
+    case "SoundEngineActionFailed": {
+      return noCmd({
+        ...model,
+        sound: { ...model.sound, engineError: msg.message },
+      })
+    }
+
+    case "EngineCatalogLoaded": {
+      return noCmd({
+        ...model,
+        engineCatalog: { _tag: "Ready", engines: [...msg.engines] },
+      })
+    }
+
+    case "EngineCatalogFailed": {
+      return noCmd({ ...model, engineCatalog: { _tag: "Failed", message: msg.message } })
+    }
+
+    case "ClickedRetryEngineCatalog": {
+      return ensureEngineCatalog(model, true)
+    }
+
+    // ---- sound: FX ---------------------------------------------------------
+    case "ClickedFxAdd": {
+      let next: AppModel = {
+        ...model,
+        sound: {
+          ...model.sound,
+          fx: { ...model.sound.fx, add: { _tag: "Open", query: "" }, error: null },
+        },
+      }
+      const ensured = ensureEngineCatalog(next)
+      next = ensured[0]
+      return [next, ensured[1]]
+    }
+
+    case "ClickedFxAddCancel": {
+      if (model.sound.fx.add._tag === "Closed") return noCmd(model)
+      return noCmd({
+        ...model,
+        sound: {
+          ...model.sound,
+          fx: { ...model.sound.fx, add: { _tag: "Closed" } },
+        },
+      })
+    }
+
+    case "UpdatedFxQuery": {
+      if (model.sound.fx.add._tag === "Closed") return noCmd(model)
+      return noCmd({
+        ...model,
+        sound: {
+          ...model.sound,
+          fx: { ...model.sound.fx, add: { _tag: "Open", query: msg.query } },
+        },
+      })
+    }
+
+    case "ClickedFxAddEngine": {
+      const deck = decksOf(model).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return noCmd(model)
+      const before = fxOf(deck).length
+      return [
+        {
+          ...model,
+          sound: {
+            ...model.sound,
+            fx: { ...model.sound.fx, busy: true, error: null },
+          },
+        },
+        [
+          {
+            _tag: "AddFx",
+            deckId: msg.deckId,
+            engineCode: msg.engineCode,
+            engineName: msg.engineName,
+            before,
+          },
+        ],
+      ]
+    }
+
+    case "FxAdded": {
+      const applied = applyApiState(model, msg.state)
+      let next: AppModel = applied.model
+      const deck = decksOf(next).find((d) => d.id === msg.deckId)
+      const success = deck !== undefined && fxOf(deck).length > msg.before
+      const sound = next.sound
+      next = {
+        ...next,
+        sound: {
+          ...sound,
+          fx: {
+            ...sound.fx,
+            busy: false,
+            error: success ? null : `could not add ${msg.engineName} — see the Zynthian journal`,
+            add: success ? { _tag: "Closed" } : sound.fx.add,
+          },
+        },
+      }
+      return noCmd(next)
+    }
+
+    case "ClickedFxRemove": {
+      const fx = model.sound.fx
+      const pendingRemove = fx.pendingRemove === msg.procId ? null : msg.procId
+      return noCmd({
+        ...model,
+        sound: { ...model.sound, fx: { ...fx, pendingRemove } },
+      })
+    }
+
+    case "ClickedFxRemoveCancel": {
+      return noCmd({
+        ...model,
+        sound: { ...model.sound, fx: { ...model.sound.fx, pendingRemove: null } },
+      })
+    }
+
+    case "ClickedFxRemoveConfirm": {
+      const deck = decksOf(model).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return noCmd(model)
+      const before = fxOf(deck).length
+      return [
+        {
+          ...model,
+          sound: {
+            ...model.sound,
+            fx: { ...model.sound.fx, busy: true, error: null, pendingRemove: null },
+          },
+        },
+        [{ _tag: "RemoveFx", deckId: msg.deckId, procId: msg.procId, before }],
+      ]
+    }
+
+    case "FxRemoved": {
+      const applied = applyApiState(model, msg.state)
+      let next: AppModel = applied.model
+      const deck = decksOf(next).find((d) => d.id === msg.deckId)
+      const failed = deck !== undefined && fxOf(deck).length >= msg.before
+      next = {
+        ...next,
+        sound: {
+          ...next.sound,
+          fx: {
+            ...next.sound.fx,
+            busy: false,
+            error: failed ? "could not remove the effect — see the Zynthian journal" : null,
+            pendingRemove: null,
+          },
+        },
+      }
+      return noCmd(next)
+    }
+
+    case "FxActionFailed": {
+      return noCmd({
+        ...model,
+        sound: {
+          ...model.sound,
+          fx: { ...model.sound.fx, busy: false, error: msg.message, pendingRemove: null },
+        },
+      })
+    }
+
+    case "ClickedFxParams": {
+      let next: AppModel = {
+        ...model,
+        selectedProcId: msg.procId,
+        sound: { ...model.sound, tab: "params" },
+      }
+      if (isCompact(next)) {
+        return replaceSoundRoute(next, "params")
+      }
+      return noCmd(next)
+    }
+
+    // ---- device routing ----------------------------------------------------
+    case "ClickedDeviceChip": {
+      if (isLaunchpadName(msg.name)) {
+        return noCmd({ ...model, browserOverlay: { _tag: "DeviceInfo", name: msg.name } })
+      }
+      let next: AppModel = {
+        ...model,
+        browserOverlay: { _tag: "DeviceRoute", name: msg.name },
+        routes: { _tag: "Loading" },
+        routeDrafts: [],
+      }
+      return [next, [{ _tag: "FetchRoutes" }]]
+    }
+
+    case "UpdatedRouteLo":
+    case "UpdatedRouteHi": {
+      const dev = msg.dev
+      const rules = model.routes._tag === "Ready" ? model.routes.rules : []
+      const existing = model.routeDrafts.find((d) => d.dev === dev)
+      const rule = rules.find((r) => r.dev === dev)
+      const prevLo = existing?.lo ?? String(rule?.lo ?? 0)
+      const prevHi = existing?.hi ?? String(rule?.hi ?? 127)
+      const draft =
+        msg._tag === "UpdatedRouteLo"
+          ? { dev, lo: msg.value, hi: prevHi }
+          : { dev, lo: prevLo, hi: msg.value }
+      const routeDrafts = [...model.routeDrafts.filter((d) => d.dev !== dev), draft]
+      return noCmd({ ...model, routeDrafts })
+    }
+
+    case "SelectedDeviceRouteMode": {
+      const rules = model.routes._tag === "Ready" ? model.routes.rules : []
+      const existing = model.routeDrafts.find((d) => d.dev === msg.capture)
+      const rule = rules.find((r) => r.dev === msg.capture)
+      const lo = parseNoteBound(existing?.lo ?? String(rule?.lo ?? 0), 0)
+      const hi = parseNoteBound(existing?.hi ?? String(rule?.hi ?? 127), 127)
+      const context = isCompact(model) && routeOf(model)._tag === "MoreDevice" ? "page" : "overlay"
+      return [
+        model,
+        [
+          {
+            _tag: "ConfigureDevice",
+            deviceName: msg.deviceName,
+            capture: msg.capture,
+            zmip: msg.zmip,
+            mode: msg.mode,
+            lo,
+            hi,
+            context,
+          },
+        ],
+      ]
+    }
+
+    case "RoutesLoaded": {
+      return noCmd({ ...model, routes: { _tag: "Ready", rules: [...msg.rules] } })
+    }
+
+    case "RoutesLoadFailed": {
+      return noCmd({ ...model, routes: { _tag: "Failed", message: msg.message } })
+    }
+
+    case "ClickedRetryRoutes": {
+      return [
+        { ...model, routes: { _tag: "Loading" } },
+        [{ _tag: "FetchRoutes" }],
+      ]
+    }
+
+    case "DeviceConfigured": {
+      let next: AppModel = {
+        ...model,
+        routes: { _tag: "Ready", rules: [...msg.rules] },
+        routeDrafts: model.routeDrafts.filter((d) => d.dev !== msg.capture),
+        browserOverlay: msg.context === "overlay" ? { _tag: "Closed" } : model.browserOverlay,
+      }
+      if (msg.mode._tag === "Follow") {
+        if (!next.devFollow.includes(msg.zmip)) {
+          next = { ...next, devFollow: [...next.devFollow, msg.zmip] }
+        }
+      } else {
+        next = { ...next, devFollow: next.devFollow.filter((z) => z !== msg.zmip) }
+      }
+      const cmds: CoreCmd[] = [makePref("devFollow", encodeDevFollow(next.devFollow))]
+      if (msg.state !== null) {
+        const applied = applyApiState(next, msg.state.zynthian, msg.state.devices)
+        next = applied.model
+      }
+      return [next, cmds]
+    }
+
+    case "DeviceConfigureFailed": {
+      return noCmd({
+        ...withStatus(model, msg.message, "err"),
+        routes: { _tag: "Failed", message: msg.message },
+      })
+    }
+
+    // ---- snapshots / ZS3 ---------------------------------------------------
+    case "ClickedCloseSnapshots": {
+      return noCmd({ ...model, snapshot: { _tag: "Closed" } })
+    }
+
+    case "ClickedRetrySnapshots": {
+      return [{ ...model, snapshot: { _tag: "Loading" } }, [{ _tag: "FetchSnapshots" }]]
+    }
+
+    case "SnapshotsFetched": {
+      if (model.snapshot._tag !== "Loading") return noCmd(model)
+      return noCmd({ ...model, snapshot: { _tag: "Open", state: initialSnapshotOpenState(msg.view) } })
+    }
+
+    case "SnapshotsFetchFailed": {
+      if (model.snapshot._tag === "Loading") {
+        return noCmd({ ...model, snapshot: { _tag: "Failed", message: msg.message } })
+      }
+      return noCmd(model)
+    }
+
+    case "UpdatedSnapshotSaveName": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      return noCmd({
+        ...model,
+        snapshot: {
+          _tag: "Open",
+          state: { ...model.snapshot.state, saveName: msg.value },
+        },
+      })
+    }
+
+    case "ClickedSnapshotSave": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      const validated = validateSnapshotName(state.saveName)
+      if (!validated.ok) {
+        return noCmd({
+          ...model,
+          snapshot: {
+            _tag: "Open",
+            state: { ...state, error: validated.error, notice: null },
+          },
+        })
+      }
+      const name = validated.name
+      if (snapshotExists(state.view, name)) {
+        return noCmd({
+          ...model,
+          snapshot: {
+            _tag: "Open",
+            state: {
+              ...state,
+              saveName: name,
+              pending: { _tag: "Overwrite", name },
+              error: null,
+              notice: null,
+            },
+          },
+        })
+      }
+      return [
+        {
+          ...model,
+          snapshot: {
+            _tag: "Open",
+            state: {
+              ...state,
+              saveName: name,
+              pending: { _tag: "None" },
+              busy: "saving",
+              error: null,
+              notice: null,
+            },
+          },
+        },
+        [{ _tag: "SaveSnapshot", name, overwrite: false }],
+      ]
+    }
+
+    case "ClickedSnapshotOverwriteConfirm": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      if (state.pending._tag !== "Overwrite") return noCmd(model)
+      const name = state.pending.name
+      return [
+        {
+          ...model,
+          snapshot: {
+            _tag: "Open",
+            state: { ...state, pending: { _tag: "None" }, busy: "saving", error: null, notice: null },
+          },
+        },
+        [{ _tag: "SaveSnapshot", name, overwrite: true }],
+      ]
+    }
+
+    case "ClickedSnapshotCancelOverwrite": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      if (state.pending._tag !== "Overwrite") return noCmd(model)
+      return noCmd({
+        ...model,
+        snapshot: {
+          _tag: "Open",
+          state: { ...state, pending: { _tag: "None" } },
+        },
+      })
+    }
+
+    case "ClickedSnapshotLoad": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      return noCmd({
+        ...model,
+        snapshot: {
+          _tag: "Open",
+          state: {
+            ...state,
+            pending: { _tag: "Load", name: msg.name },
+            error: null,
+            notice: null,
+          },
+        },
+      })
+    }
+
+    case "ClickedSnapshotLoadCancel": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      if (state.pending._tag !== "Load") return noCmd(model)
+      return noCmd({
+        ...model,
+        snapshot: { _tag: "Open", state: { ...state, pending: { _tag: "None" } } },
+      })
+    }
+
+    case "ClickedSnapshotLoadConfirm": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      return [
+        {
+          ...model,
+          snapshot: {
+            _tag: "Open",
+            state: {
+              ...state,
+              pending: { _tag: "None" },
+              busy: "loading",
+              error: null,
+              notice: null,
+            },
+          },
+        },
+        [{ _tag: "LoadSnapshot", name: msg.name }],
+      ]
+    }
+
+    case "UpdatedZs3Title": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      return noCmd({
+        ...model,
+        snapshot: {
+          _tag: "Open",
+          state: { ...model.snapshot.state, zs3Title: msg.value },
+        },
+      })
+    }
+
+    case "ClickedZs3Save": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      const title = state.zs3Title.trim()
+      return [
+        {
+          ...model,
+          snapshot: {
+            _tag: "Open",
+            state: { ...state, busy: "zs3_saving", error: null, notice: null },
+          },
+        },
+        [{ _tag: "SaveZs3", title: title === "" ? null : title }],
+      ]
+    }
+
+    case "ClickedZs3Load": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      return [
+        {
+          ...model,
+          snapshot: {
+            _tag: "Open",
+            state: {
+              ...model.snapshot.state,
+              busy: "zs3_loading",
+              error: null,
+              notice: null,
+            },
+          },
+        },
+        [{ _tag: "LoadZs3", id: msg.id }],
+      ]
+    }
+
+    case "ClickedZs3Step": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      return [
+        {
+          ...model,
+          snapshot: {
+            _tag: "Open",
+            state: {
+              ...model.snapshot.state,
+              busy: "stepping",
+              error: null,
+              notice: null,
+            },
+          },
+        },
+        [{ _tag: "StepZs3", forward: msg.forward }],
+      ]
+    }
+
+    case "SnapshotSaved": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      return noCmd({
+        ...model,
+        snapshot: {
+          _tag: "Open",
+          state: {
+            ...state,
+            view: msg.view,
+            busy: "idle",
+            error: null,
+            notice: snapshotSavedNotice(msg.saved, state.saveName),
+            saveName: "",
+            pending: { _tag: "None" },
+          },
+        },
+      })
+    }
+
+    case "SnapshotLoaded": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      const cleared = resetSoundAfterRestore(model.sound)
+      const next: AppModel = {
+        ...model,
+        selectedProcId: null,
+        sound: cleared,
+        snapshot: {
+          _tag: "Open",
+          state: {
+            ...state,
+            view: msg.view,
+            busy: "idle",
+            error: null,
+            notice: snapshotLoadedNotice(msg.loaded, msg.loaded),
+            pending: { _tag: "None" },
+          },
+        },
+      }
+      return [next, [{ _tag: "RefreshAll", reason: "restore" }]]
+    }
+
+    case "Zs3Saved": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      return noCmd({
+        ...model,
+        snapshot: {
+          _tag: "Open",
+          state: {
+            ...state,
+            view: msg.view,
+            busy: "idle",
+            error: null,
+            notice: zs3SavedNotice(msg.savedZs3, msg.title),
+            zs3Title: "",
+            pending: { _tag: "None" },
+          },
+        },
+      })
+    }
+
+    case "Zs3Loaded": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      const title = zs3Title(msg.view, msg.requestedId)
+      const cleared = resetSoundAfterRestore(model.sound)
+      const next: AppModel = {
+        ...model,
+        selectedProcId: null,
+        sound: cleared,
+        snapshot: {
+          _tag: "Open",
+          state: {
+            ...state,
+            view: msg.view,
+            busy: "idle",
+            error: null,
+            notice: `loaded ZS3 ${title}`,
+            pending: { _tag: "None" },
+          },
+        },
+      }
+      return [next, [{ _tag: "RefreshAll", reason: "restore" }]]
+    }
+
+    case "Zs3Stepped": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      const resolvedNotice = msg.changed
+        ? `loaded ZS3 ${zs3Title(msg.view, msg.loadedZs3 ?? msg.view.currentZs3 ?? "")}`
+        : (msg.message ?? (msg.forward ? "no next ZS3" : "no previous ZS3"))
+      const nextState: SnapshotOpenState = {
+        ...state,
+        view: msg.view,
+        busy: "idle",
+        error: null,
+        notice: resolvedNotice,
+        pending: { _tag: "None" },
+      }
+      let next: AppModel = { ...model, snapshot: { _tag: "Open", state: nextState } }
+      if (msg.changed) {
+        next = {
+          ...next,
+          selectedProcId: null,
+          sound: resetSoundAfterRestore(next.sound),
+        }
+        return [next, [{ _tag: "RefreshAll", reason: "restore" }]]
+      }
+      return noCmd(next)
+    }
+
+    case "SnapshotActionFailed": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      return noCmd({
+        ...model,
+        snapshot: {
+          _tag: "Open",
+          state: {
+            ...state,
+            busy: "idle",
+            error: msg.message,
+            notice: null,
+            pending: { _tag: "None" },
+          },
+        },
+      })
+    }
+
+    case "BackendRefreshed": {
+      let next = model
+      if (msg.state !== null) {
+        const applied = applyApiState(next, msg.state.zynthian, msg.state.devices)
+        next = applied.model
+      }
+      if (msg.seq !== null) {
+        next = { ...next, seq: seqPollState(next.seq, msg.seq, decksOf(next)) }
+      }
+      if (msg.lp !== null) next = applyLp(next, msg.lp)
+      const ensured = ensureResources(next)
+      return ensured
+    }
+  }
+}
+
+export const initialUpdate = (props: InitialProps): { readonly model: AppModel; readonly commands: ReadonlyArray<CoreCmd> } => {
+  const model = EMPTY_MODEL(props)
+  return {
+    model,
+    commands: [{ _tag: "Bootstrap" }, { _tag: "ControlFollow", on: model.followFocus, zmip: null }],
+  }
+}

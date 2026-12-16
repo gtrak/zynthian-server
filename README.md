@@ -134,7 +134,7 @@ Deeper reading: [Architecture](docs/ARCHITECTURE.md),
 
 ```text
 Cargo.toml, src/                 MIT Rust server (HTTP/WS, JACK, MIDI, Launchpad, seq/snapshots)
-web/, public/style.css           strict TypeScript SPA sources; tsc emits public/*.js
+web/, public/style.css           Effect UI SPA sources (strict TypeScript); tsc type-checks, esbuild bundles
 addons/zynthian-bridge/          GPL-3.0-or-later addon: engine daemon, shim, ctrldev driver
 ops/                             idempotent provisioning/deploy scripts + justfile recipes
 docs/                            architecture, API, deployment, UX, Launchpad and screenshots
@@ -154,8 +154,9 @@ is built on the Pi.
   Zig 0.14.x for the `aarch64-unknown-linux-gnu.2.28` target.
 * Python 3 with `paramiko` (only for the initial password bootstrap of
   `ops/upsert-ssh-key.sh`).
-* Node.js and TypeScript (`npm install` installs `typescript`; `bash ops/build-web.sh`
-  type-checks and emits `public/*.js`). The compiled JS is git-ignored.
+* Node.js + npm (`npm install` installs Effect 4.2.1, TypeScript 5.9 and esbuild;
+  `bash ops/build-web.sh` type-checks and bundles `public/app.js` + `public/audio-worklet.js`).
+  The compiled JS is git-ignored. Bun is optional, for the frontend tests.
 * The aarch64 link-time vendor libraries copied from the box (see below). They are not
   committed: `libzynseq.so` is GPL upstream code and `libjack` is fetched from the target
   system.
@@ -231,8 +232,15 @@ troubleshooting.
 
 * Addon tests run on the box against the live socket; see
   [`addons/zynthian-bridge/README.md`](addons/zynthian-bridge/README.md).
-* Frontend type-checking is enforced by `bash ops/build-web.sh` (`tsc --noEmit`-strict
-  build; any type error fails deployment).
+* Frontend (Effect UI functional suite, no browser required):
+
+  ```bash
+  bun test web/tests          # pure update/core, schemas, sequencer, RFB/VNC, Elm Story tests
+  npm run typecheck           # strict tsc --noEmit
+  ```
+
+* Frontend type-checking is enforced by `bash ops/build-web.sh` (`tsc` strict +
+  `esbuild` bundle; any type error fails deployment).
 
 ## Licence
 

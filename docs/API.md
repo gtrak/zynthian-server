@@ -20,7 +20,7 @@ Returns the current box state:
 
 ```json
 {
-  "midi_slot": 3,
+  "midi_slot": "ZynMidiRouter:dev3_in",
   "audio_listeners": 0,
   "devices": [
     {
@@ -36,9 +36,10 @@ Returns the current box state:
 }
 ```
 
-`zynthian` mirrors the ctrldev state snapshot: chains/decks, engines, presets, controllers,
-effects, mixer values and snapshot metadata. Some fields are optional; treat unknown fields
-as additive.
+`midi_slot` is the JACK port name of the router input our virtual MIDI device is wired
+to (`null` if not found). `zynthian` mirrors the ctrldev state snapshot: chains/decks,
+engines, presets, controllers, effects, mixer values and snapshot metadata. Some fields
+are optional; treat unknown fields as additive.
 
 ### `POST /api/cmd`
 
@@ -70,8 +71,10 @@ bounded timeouts).
 ### `GET /api/catalog/{kind}`
 
 Returns a catalog JSON file refreshed by the ctrldev driver. `kind` is `engines`, `banks`,
-or `presets`. Unknown kinds return `null`. Requesting a catalog refreshes it via
-`/api/cmd` or the browser's actions; inspect the live response for exact contents.
+or `presets`. Unknown kinds return `null`; `banks`/`presets` can also be `null` until a
+deck has selected an engine/bank (the SPA treats that as an empty catalogue). Requesting a
+catalog refreshes it via `/api/cmd` or the browser's actions; inspect the live response
+for exact contents.
 
 ## Device routing
 
