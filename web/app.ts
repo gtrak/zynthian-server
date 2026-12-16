@@ -288,9 +288,13 @@ class Monitor {
   ws: WebSocket | null = null;
   stats: Stats = { ...EMPTY_STATS };
   onStats: ((s: Stats) => void) | null = null;
+  /** Notified whenever the on/off state changes, including failures/drops. */
+  onChange: (() => void) | null = null;
   sinkId: string;
   private pcm: ((i16: Int16Array) => void) | null = null;
   private setTarget: ((f: number, floor: number, auto: boolean) => void) | null = null;
+  /** Monotonic id; stale async start() continuations must not touch new state. */
+  private generation = 0;
 
   constructor() {
     const saved = localStorage.getItem("monitorMode") as MonitorMode | null;
@@ -310,77 +314,132 @@ class Monitor {
 
   async start(): Promise<void> {
     if (this.on) return;
-    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 0.01 });
-    this.ctx = ctx;
-    // AudioWorklet needs a secure context (https or localhost).  On plain
-    // HTTP we fall back to a ScriptProcessorNode, which works everywhere and
-    // is plenty for a 512-frame jitter buffer.
-    if (ctx.audioWorklet) {
-      await ctx.audioWorklet.addModule("/audio-worklet.js");
-      const node = new AudioWorkletNode(ctx, "pcm-player", {
-        numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
-        processorOptions: {
-          targetFrames: this.targetFrames(),
-          floorFrames: this.floorFrames(),
-          auto: this.isAuto(),
-        },
-      });
-      node.port.onmessage = (e: MessageEvent<unknown>) => {
-        const d = e.data as { type?: string } & Stats;
-        if (d.type === "stats") {
-          this.stats = d;
-          this.onStats?.(this.stats);
-        }
-      };
-      node.connect(ctx.destination);
-      this.pcm = (i16: Int16Array) => node.port.postMessage({ type: "pcm", data: i16 }, [i16.buffer]);
-      this.setTarget = (f: number, floor: number, auto: boolean) =>
-        node.port.postMessage({ type: "target", frames: f, floorFrames: floor, auto });
-      this.node = node;
-    } else {
-      const sp = ctx.createScriptProcessor(1024, 0, 2);
-      const ring = new PcmRing(ctx.sampleRate, this.targetFrames(), this.floorFrames(), this.isAuto(), (st) => {
-        this.stats = st;
-        this.onStats?.(st);
-      });
-      sp.onaudioprocess = (e: AudioProcessingEvent) =>
-        ring.pull(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1));
-      sp.connect(ctx.destination);
-      this.node = sp;
-      this.pcm = (i16: Int16Array) => ring.push(i16);
-      this.setTarget = (f: number, floor: number, auto: boolean) => ring.setTarget(f, floor, auto);
-    }
-    await ctx.resume();
-    // Route the monitor to a chosen output device (Chromium supports
-    // AudioContext.setSinkId; other browsers just use the default device).
-    const sinkable = ctx as AudioContext & { setSinkId?: (id: string) => Promise<void> };
-    if (this.sinkId && sinkable.setSinkId) {
-      try { await sinkable.setSinkId(this.sinkId); } catch (e) { console.warn("setSinkId", e); }
-    }
-
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws/audio`);
-    this.ws = ws;
-    ws.binaryType = "arraybuffer";
-    ws.onmessage = (ev: MessageEvent) => {
-      if (!(ev.data instanceof ArrayBuffer)) return;
-      const dv = new DataView(ev.data);
-      const frames = dv.getUint16(4, true);
-      if (!frames) return;
-      this.pcm?.(new Int16Array(ev.data.slice(8, 8 + frames * 4)));
-    };
-    ws.onclose = () => { if (this.on) this.stop(); };
+    // Flip intent synchronously, before any await.  A second click (or an
+    // impatient double-tap while addModule/resume is pending) must toggle OFF
+    // instead of starting a second AudioContext + WebSocket that stop() can
+    // never close.
     this.on = true;
+    this.stats = { ...EMPTY_STATS };
+    const gen = ++this.generation;
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = new AudioContext({ sampleRate: 48000, latencyHint: 0.01 });
+      this.ctx = ctx;
+      this.onChange?.();
+      const current = (): boolean => gen === this.generation && this.ctx === ctx && this.on;
+
+      // AudioWorklet needs a secure context (https or localhost).  On plain
+      // HTTP we fall back to a ScriptProcessorNode, which works everywhere and
+      // is plenty for a 512-frame jitter buffer.
+      if (ctx.audioWorklet) {
+        await ctx.audioWorklet.addModule("/audio-worklet.js");
+        if (!current()) return;
+        const node = new AudioWorkletNode(ctx, "pcm-player", {
+          numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
+          processorOptions: {
+            targetFrames: this.targetFrames(),
+            floorFrames: this.floorFrames(),
+            auto: this.isAuto(),
+          },
+        });
+        node.port.onmessage = (e: MessageEvent<unknown>) => {
+          if (this.node !== node || gen !== this.generation) return;
+          const d = e.data as { type?: string } & Stats;
+          if (d.type === "stats") {
+            this.stats = d;
+            this.onStats?.(this.stats);
+          }
+        };
+        node.connect(ctx.destination);
+        this.pcm = (i16: Int16Array) => {
+          if (this.node === node) node.port.postMessage({ type: "pcm", data: i16 }, [i16.buffer]);
+        };
+        this.setTarget = (f: number, floor: number, auto: boolean) => {
+          if (this.node === node) node.port.postMessage({ type: "target", frames: f, floorFrames: floor, auto });
+        };
+        this.node = node;
+      } else {
+        const sp = ctx.createScriptProcessor(1024, 0, 2);
+        const ring = new PcmRing(ctx.sampleRate, this.targetFrames(), this.floorFrames(), this.isAuto(), (st) => {
+          if (this.node !== sp || gen !== this.generation) return;
+          this.stats = st;
+          this.onStats?.(st);
+        });
+        sp.onaudioprocess = (e: AudioProcessingEvent) =>
+          ring.pull(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1));
+        sp.connect(ctx.destination);
+        this.node = sp;
+        this.pcm = (i16: Int16Array) => {
+          if (this.node === sp) ring.push(i16);
+        };
+        this.setTarget = (f: number, floor: number, auto: boolean) => {
+          if (this.node === sp) ring.setTarget(f, floor, auto);
+        };
+      }
+      await ctx.resume();
+      if (!current()) return;
+      // Route the monitor to a chosen output device (Chromium supports
+      // AudioContext.setSinkId; other browsers just use the default device).
+      const sinkable = ctx as AudioContext & { setSinkId?: (id: string) => Promise<void> };
+      if (this.sinkId && sinkable.setSinkId) {
+        try { await sinkable.setSinkId(this.sinkId); } catch (e) { console.warn("setSinkId", e); }
+        if (!current()) return;
+      }
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/ws/audio`);
+      this.ws = ws;
+      ws.binaryType = "arraybuffer";
+      ws.onmessage = (ev: MessageEvent) => {
+        if (this.ws !== ws || gen !== this.generation) return;
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        const dv = new DataView(ev.data);
+        const frames = dv.getUint16(4, true);
+        if (!frames) return;
+        this.pcm?.(new Int16Array(ev.data.slice(8, 8 + frames * 4)));
+      };
+      ws.onclose = () => {
+        if (this.ws !== ws || gen !== this.generation) return;
+        // The server closed the stream: release the context/worklet too and
+        // let the UI reflect that monitoring stopped.
+        this.stop();
+      };
+      ws.onerror = () => {
+        if (this.ws === ws && gen === this.generation) console.warn("monitor socket error");
+      };
+    } catch (e) {
+      console.warn("monitor start failed", e);
+      if (gen === this.generation) {
+        this.stop();
+      } else if (ctx && this.ctx !== ctx) {
+        // stop() already ran for this attempt; make sure a detached context is closed.
+        try { void ctx.close().catch(() => { /* already closed */ }); } catch { /* already closed */ }
+      }
+    }
   }
 
   stop(): void {
+    const had = this.on || this.ws !== null || this.ctx !== null || this.node !== null;
     this.on = false;
-    if (this.ws) { try { this.ws.close(); } catch { /* already closed */ } this.ws = null; }
-    if (this.ctx) { try { void this.ctx.close(); } catch { /* already closed */ } this.ctx = null; }
+    this.generation++;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      try { ws.close(); } catch { /* already closed */ }
+    }
+    const node = this.node;
     this.node = null;
+    if (node) { try { node.disconnect(); } catch { /* already disconnected */ } }
+    const ctx = this.ctx;
+    this.ctx = null;
+    if (ctx) { try { void ctx.close().catch(() => { /* already closed */ }); } catch { /* already closed */ } }
     this.pcm = null;
     this.setTarget = null;
     this.stats = { ...EMPTY_STATS };
+    if (had) this.onChange?.();
   }
   async toggle(): Promise<boolean> {
     if (this.on) this.stop(); else await this.start();
@@ -3791,6 +3850,7 @@ function boot(): void {
     keyboard.draw();
   };
   app.monitor.onStats = () => renderScreenBar();
+  app.monitor.onChange = () => renderScreenBar();
   const bm = $opt("#bufmode") as HTMLSelectElement | null;
   if (bm) {
     bm.value = app.monitor.mode;
