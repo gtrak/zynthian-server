@@ -47,6 +47,7 @@ class PcmPlayer extends AudioWorkletProcessor {
   private stableTicks = 0
   private downPause = 0
   private underruns = 0
+  private inUnderrun = false
   private dropped = 0
   private peak = 0
   private sinceReport = 0
@@ -72,6 +73,7 @@ class PcmPlayer extends AudioWorkletProcessor {
         this.avail = 0
         this.rd = this.wr = 0
         this.running = false
+        this.inUnderrun = false
       }
     }
   }
@@ -123,14 +125,21 @@ class PcmPlayer extends AudioWorkletProcessor {
     }
 
     if (this.avail < n) {
-      this.underruns++
-      this.target = jitterUnderrunTarget(this.target, sampleRate)
-      this.downPause = JITTER_DOWN_PAUSE_TICKS
-      this.stableTicks = 0
+      // Count a dropout once per episode, not once per 128-frame quantum:
+      // one 200 ms network hiccup used to add ~75 "underruns" and over-grow
+      // the target on every quantum.
+      if (!this.inUnderrun) {
+        this.inUnderrun = true
+        this.underruns++
+        this.target = jitterUnderrunTarget(this.target, sampleRate)
+        this.downPause = JITTER_DOWN_PAUSE_TICKS
+        this.stableTicks = 0
+      }
       left.fill(0)
       right.fill(0)
       return true
     }
+    this.inUnderrun = false
 
     for (let i = 0; i < n; i++) {
       const src = ((this.rd + i) % this.cap) * 2

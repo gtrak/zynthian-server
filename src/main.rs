@@ -97,12 +97,28 @@ fn reconcile_route_devices(rules: &mut [RouteRule], devices: &[midi::MidiDevice]
     changed
 }
 
+fn rt_route_table(rules: &[RouteRule]) -> jack::RtRouteTable {
+    let mut table = jack::RtRouteTable::default();
+    for r in rules {
+        if r.chan >= 0 && r.chan <= 15 {
+            table.set(r.dev, r.chan as u8, r.lo, r.hi);
+        }
+    }
+    table
+}
+
 fn reconcile_routes_now(state: &Arc<AppState>) -> bool {
+    // No routes => nothing to follow; avoid touching libjack's client socket
+    // from the periodic pump task when the native router owns everything.
+    if state.routes.lock().unwrap().is_empty() {
+        return false;
+    }
     let devices = midi::devices(&state.bridge);
     let mut rules = state.routes.lock().unwrap();
     let changed = reconcile_route_devices(&mut rules, &devices);
     if changed {
         save_routes(&rules);
+        state.bridge.set_rt_routes(rt_route_table(&rules));
     }
     changed
 }
@@ -120,6 +136,7 @@ pub(crate) async fn reapply_device_routes(state: &Arc<AppState>) {
         if changed {
             save_routes(&rules);
         }
+        state.bridge.set_rt_routes(rt_route_table(&out));
         out
     };
     if rules.is_empty() {
@@ -163,51 +180,6 @@ pub(crate) async fn reapply_device_routes(state: &Arc<AppState>) {
         )
         .await;
     }
-}
-
-/// Apply routing to one tapped event: if a rule matches, translate its channel
-/// and push it into the synth router (the device itself is unrouted from
-/// Zynthian so it does not double-trigger).
-fn apply_route(state: &Arc<AppState>, ev: jack::TapEvent) {
-    // Launchpad devices are owned by the Launchpad surface: their pad notes
-    // are transformed for the armed deck in the RT callback (`jack.rs`) and
-    // their controls drive `launchpad.rs`.  Generic `/api/routes` rules only
-    // apply to the other devices (preserving existing semantics).
-    if state.bridge.device_kind(ev.dev) != jack::DeviceKind::None {
-        return;
-    }
-    let bytes = ev.pkt.as_slice();
-    if bytes.is_empty() {
-        return;
-    }
-    let status = bytes[0];
-    let kind = status & 0xF0;
-    if kind < 0x80 || kind > 0xE0 {
-        return; // system / sysex
-    }
-    let note = if bytes.len() > 1 { bytes[1] } else { 0 };
-    let chan = {
-        let rules = state.routes.lock().unwrap();
-        let mut target = None;
-        for r in rules.iter() {
-            if r.dev != ev.dev || r.chan < 0 {
-                continue;
-            }
-            // note messages respect the range; CC/pitch-bend go straight through
-            if kind == 0x80 || kind == 0x90 {
-                if note < r.lo || note > r.hi {
-                    continue;
-                }
-            }
-            target = Some(r.chan as u8);
-            break;
-        }
-        target
-    };
-    let Some(chan) = chan else { return };
-    let mut out = bytes.to_vec();
-    out[0] = (kind) | (chan & 0x0F);
-    state.bridge.send_synth(&out);
 }
 
 impl AppState {
@@ -254,6 +226,8 @@ async fn main() {
 
     let (audio_tx, _) = tokio::sync::broadcast::channel::<Arc<jack::AudioBlock>>(64);
     let (tap_tx, _) = tokio::sync::broadcast::channel::<jack::TapEvent>(256);
+    let initial_routes = load_routes();
+    bridge.set_rt_routes(rt_route_table(&initial_routes));
     // The driver echoes the request id back in state.json; after a restart the
     // counter must not reuse ids the stale file still carries.
     let last_id = read_zynthian_state()
@@ -271,7 +245,7 @@ async fn main() {
         audio_tx: audio_tx.clone(),
         audio_listeners: AtomicUsize::new(0),
         tap_tx: tap_tx.clone(),
-        routes: std::sync::Mutex::new(load_routes()),
+        routes: std::sync::Mutex::new(initial_routes),
     });
 
     // Pump captured audio from the RT queue into the broadcast channel.
@@ -336,7 +310,6 @@ async fn main() {
                     any = true;
                     let _ = state.tap_tx.send(ev);
                     state.lp.on_tap(ev);
-                    apply_route(&state, ev);
                 }
                 if !any {
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -378,33 +351,38 @@ async fn main() {
     // Re-assert saved device routes once the driver is answering after boot:
     // the native router resets `route_chains` on UI start, and a deck rule
     // must own the input exclusively (our RT callback translates the channel).
-    tokio::spawn({
-        let state = state.clone();
-        async move {
-            // A stale state.json can exist after a webui-only restart; only
-            // proceed once the driver actually answers a tagged `state`
-            // command (on a cold boot that means waiting for the Zynthian UI).
-            let mut ready = false;
-            for _ in 0..30 {
-                let z = send_cmd_wait(&state, serde_json::json!({"cmd": "state"})).await;
-                if !z.is_null() {
+    // Only runs when rules exist: don't send SysEx to the driver during an
+    // unrelated Zynthian start-up.
+    if !state.routes.lock().unwrap().is_empty() {
+        tokio::spawn({
+            let state = state.clone();
+            async move {
+                let mut ready = false;
+                for _ in 0..45 {
+                    // Wait for a populated state snapshot before probing (a
+                    // stale file after a webui-only restart still needs the
+                    // tagged reply to prove the driver is alive).
+                    let z = read_zynthian_state();
                     let has_devs = z
                         .get("devices")
                         .and_then(|d| d.as_array())
                         .map(|a| !a.is_empty())
                         .unwrap_or(false);
-                    if has_devs {
-                        ready = true;
-                        break;
+                    if has_devs && z.get("zmip").is_some() {
+                        let z2 = send_cmd_wait(&state, serde_json::json!({"cmd": "state"})).await;
+                        if !z2.is_null() {
+                            ready = true;
+                            break;
+                        }
                     }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if ready {
+                    reapply_device_routes(&state).await;
+                }
             }
-            if ready {
-                reapply_device_routes(&state).await;
-            }
-        }
-    });
+        });
+    }
 
     // Graceful shutdown: hand the Launchpad back to Live mode and let the RT
     // callback flush the SysEx before exiting (systemd sends SIGTERM).
@@ -425,6 +403,13 @@ async fn main() {
                 _ = term => {}
             }
             eprintln!("launchpad: shutdown signal received");
+            // Hard exit bound: if the runtime or a libjack call wedges during
+            // teardown, systemd would otherwise SIGKILL us after 90 s (which
+            // can leave jackd wedged).  Give the Live-mode SysEx 600 ms.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                std::process::exit(0);
+            });
             lp.shutdown().await;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             eprintln!("launchpad: exit (Live mode sent)");
@@ -1016,26 +1001,31 @@ async fn api_routes_set(
     topcoat::router::content::Json(req): topcoat::router::content::Json<RouteReq>,
 ) -> Result<topcoat::router::content::Json<serde_json::Value>> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
-    let mut rules = state.routes.lock().unwrap();
-    if req.clear {
-        rules.retain(|r| r.dev != req.dev);
-    } else if let Some(chan) = req.chan {
-        rules.retain(|r| r.dev != req.dev);
-        let devices = midi::devices(&state.bridge);
-        let device = devices
-            .iter()
-            .find(|d| d.index == u32::from(req.dev))
-            .map(|d| d.name.clone());
-        rules.push(RouteRule {
-            dev: req.dev,
-            lo: req.lo.unwrap_or(0),
-            hi: req.hi.unwrap_or(127),
-            chan,
-            device,
-        });
-    }
-    save_routes(&rules);
-    Ok(topcoat::router::content::Json(serde_json::json!({ "routes": *rules })))
+    let out = {
+        let mut rules = state.routes.lock().unwrap();
+        if req.clear {
+            rules.retain(|r| r.dev != req.dev);
+        } else if let Some(chan) = req.chan {
+            rules.retain(|r| r.dev != req.dev);
+            let devices = midi::devices(&state.bridge);
+            let device = devices
+                .iter()
+                .find(|d| d.index == u32::from(req.dev))
+                .map(|d| d.name.clone());
+            rules.push(RouteRule {
+                dev: req.dev,
+                lo: req.lo.unwrap_or(0),
+                hi: req.hi.unwrap_or(127),
+                chan,
+                device,
+            });
+        }
+        save_routes(&rules);
+        state.bridge.set_rt_routes(rt_route_table(&rules));
+        rules.clone()
+    };
+    reapply_device_routes(&state).await;
+    Ok(topcoat::router::content::Json(serde_json::json!({ "routes": out })))
 }
 
 // ---------------------------------------------------------------------------

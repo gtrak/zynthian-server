@@ -1,16 +1,16 @@
 // Pure policy for the monitor jitter buffer (shared by the AudioWorklet and
 // the ScriptProcessor fallback). Keeps the fill at `target`:
 //   * too high -> drop excess frames (drift correction)
-//   * too low  -> grow target by 3 ms (cap 40 ms) and pause lowering ~8 s
-//   * auto     -> walk target down 1 ms every ~4 s of healthy stream
+//   * too low  -> grow target by 6 ms (cap 100 ms) and pause lowering ~16 s
+//   * auto     -> walk target down 1 ms every ~8 s of healthy stream
 
 export const JITTER_KEEP_MS = 500
-export const JITTER_MAX_MS = 40
-export const JITTER_UNDERRUN_GROW_MS = 3
+export const JITTER_MAX_MS = 100
+export const JITTER_UNDERRUN_GROW_MS = 6
 export const JITTER_TARGET_STEP_MS = 1
 export const JITTER_TRIM_SLACK_MS = 12
-export const JITTER_DOWN_PAUSE_TICKS = 64
-export const JITTER_STABLE_TICKS_FOR_STEP = 32
+export const JITTER_DOWN_PAUSE_TICKS = 128
+export const JITTER_STABLE_TICKS_FOR_STEP = 64
 export const JITTER_STATS_PER_SECOND = 8
 
 export const jitterCapFrames = (sampleRate: number): number =>

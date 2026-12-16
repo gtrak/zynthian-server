@@ -4,25 +4,28 @@
 
 import type { MonitorMode, MonitorState, PcmStats } from "../domain/model.js"
 
+// The stream arrives in 10 ms JACK blocks over WebSocket, so the playable
+// margin is roughly `target - 10 ms`; the auto floor leaves ~20 ms of network
+// jitter headroom instead of dropping to a single period.
 export const MONITOR_TARGET_MS: Readonly<Record<MonitorMode, number>> = {
-  auto: 20,
+  auto: 35,
   low: 20,
-  balanced: 40,
+  balanced: 45,
   safe: 80,
 }
 
 export const MONITOR_FLOOR_MS: Readonly<Record<MonitorMode, number>> = {
-  auto: 10.5,
-  low: 13,
-  balanced: 30,
+  auto: 30,
+  low: 15,
+  balanced: 35,
   safe: 60,
 }
 
 export const monitorTargetFrames = (mode: MonitorMode, sampleRate = 48000): number =>
-  Math.round(((MONITOR_TARGET_MS[mode] ?? 20) / 1000) * sampleRate)
+  Math.round(((MONITOR_TARGET_MS[mode] ?? 35) / 1000) * sampleRate)
 
 export const monitorFloorFrames = (mode: MonitorMode, sampleRate = 48000): number =>
-  Math.round(((MONITOR_FLOOR_MS[mode] ?? 10.5) / 1000) * sampleRate)
+  Math.round(((MONITOR_FLOOR_MS[mode] ?? 30) / 1000) * sampleRate)
 
 export const monitorActive = (state: MonitorState): boolean =>
   state._tag === "On" || state._tag === "Starting"

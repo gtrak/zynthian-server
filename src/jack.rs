@@ -74,6 +74,74 @@ pub enum DeviceKind {
 /// Sentinel in the note maps meaning "this incoming note is not a pad".
 pub const UNMAPPED: u8 = 0xFF;
 
+/// One per-device route rule compiled for the realtime callback.
+#[derive(Clone, Copy, Debug)]
+pub struct RtRoute {
+    pub enabled: bool,
+    pub chan: u8,
+    pub lo: u8,
+    pub hi: u8,
+}
+
+impl RtRoute {
+    pub const OFF: RtRoute = RtRoute { enabled: false, chan: 0, lo: 0, hi: 127 };
+}
+
+/// Lock-free per-capture-index routing table.  `main.rs` republishes it from
+/// the persisted `RouteRule`s; the JACK callback transforms matching tap
+/// events (channel rewrite + optional note range) in the same cycle, with no
+/// async queue in the note path.
+#[derive(Clone, Debug)]
+pub struct RtRouteTable {
+    pub by_capture: [RtRoute; 256],
+}
+
+impl Default for RtRouteTable {
+    fn default() -> Self {
+        Self { by_capture: [RtRoute::OFF; 256] }
+    }
+}
+
+impl RtRouteTable {
+    pub fn set(&mut self, capture: u8, chan: u8, lo: u8, hi: u8) {
+        self.by_capture[capture as usize] = RtRoute {
+            enabled: true,
+            chan: chan & 0x0F,
+            lo,
+            hi,
+        };
+    }
+
+    /// Rewrite the channel of a channel-voice message for a routed capture.
+    /// Returns the bytes (padded to 3, with the true length) or `None` when
+    /// the capture has no rule / the note is outside its split range.
+    pub fn transform(&self, capture: u8, bytes: &[u8]) -> Option<([u8; 3], u8)> {
+        let r = self.by_capture[capture as usize];
+        if !r.enabled || bytes.is_empty() {
+            return None;
+        }
+        let status = bytes[0];
+        let kind = status & 0xF0;
+        if !(0x80..=0xE0).contains(&kind) {
+            return None;
+        }
+        let len: usize = if kind == 0xC0 || kind == 0xD0 { 2 } else { 3 };
+        if bytes.len() < len {
+            return None;
+        }
+        if kind == 0x80 || kind == 0x90 {
+            let note = bytes[1] & 0x7F;
+            if note < r.lo || note > r.hi {
+                return None;
+            }
+        }
+        let mut out = [0u8; 3];
+        out[..len].copy_from_slice(&bytes[..len]);
+        out[0] = kind | r.chan;
+        Some((out, len as u8))
+    }
+}
+
 /// Lock-free note transform applied in the realtime callback.
 ///
 /// `launchpad.rs` rebuilds and publishes this table whenever the pad mode,
@@ -276,6 +344,8 @@ unsafe extern "C" {
     fn jack_port_get_buffer(port: *mut JackPort, nframes: c_uint) -> *mut c_void;
     fn jack_port_name(port: *const JackPort) -> *const c_char;
     fn jack_port_set_alias(port: *mut JackPort, alias: *const c_char) -> c_int;
+    fn jack_port_get_aliases(port: *const JackPort, aliases: *mut *mut c_char) -> c_int;
+    fn jack_port_name_size() -> c_int;
     fn jack_port_by_name(client: *mut JackClient, port_name: *const c_char) -> *mut JackPort;
     fn jack_port_flags(port: *const JackPort) -> c_int;
     fn jack_connect(
@@ -331,6 +401,8 @@ struct Shared {
     tx_dev: ArrayQueue<MidiPacket>,
     /// Lock-free transform table read by the realtime callback.
     transform: ArcSwap<TransformTable>,
+    /// Lock-free generic device route table (capture -> deck channel/range).
+    routes: ArcSwap<RtRouteTable>,
     rx: ArrayQueue<TapEvent>,
     audio_q: ArrayQueue<AudioBlock>,
     audio_seq: std::sync::atomic::AtomicU32,
@@ -438,6 +510,7 @@ impl JackBridge {
             tx_dev_sysex: ArrayQueue::new(32),
             tx_dev: ArrayQueue::new(1024),
             transform: ArcSwap::from_pointee(TransformTable::default()),
+            routes: ArcSwap::from_pointee(RtRouteTable::default()),
             rx: ArrayQueue::new(1024),
             audio_q: ArrayQueue::new(64),
             audio_seq: std::sync::atomic::AtomicU32::new(0),
@@ -553,6 +626,11 @@ impl JackBridge {
         self.shared.transform.store(Arc::new(table));
     }
 
+    /// Publish the generic per-device route rules for the realtime callback.
+    pub fn set_rt_routes(&self, table: RtRouteTable) {
+        self.shared.routes.store(Arc::new(table));
+    }
+
     /// Device family for a tapped event's capture index
     /// (`system:midi_capture_N`); `None` for non-Launchpad devices.
     pub fn device_kind(&self, capture: u8) -> DeviceKind {
@@ -651,6 +729,44 @@ impl JackBridge {
         let s = CString::new(src).unwrap();
         let d = CString::new(dst).unwrap();
         unsafe { jack_disconnect(self.client, s.as_ptr(), d.as_ptr()) == 0 }
+    }
+
+    /// Up to two JACK port aliases (e.g. ALSA rawmidi's hardware path plus
+    /// card/product name: `USB:1.1.4/LPK25 IN 1`, `LPK25`).  This is the only
+    /// reliable way to match a capture port index to a physical device: the
+    /// `amidi -l` order does not always correspond to JACK's capture numbering.
+    pub fn port_aliases(&self, port_name: &str) -> Vec<String> {
+        let _guard = self.lock();
+        let mut out = Vec::new();
+        let cname = match CString::new(port_name) {
+            Ok(c) => c,
+            Err(_) => return out,
+        };
+        unsafe {
+            let port = jack_port_by_name(self.client, cname.as_ptr());
+            if port.is_null() {
+                return out;
+            }
+            let size = jack_port_name_size().max(1) as usize + 1;
+            let mut buf0 = vec![0u8; size];
+            let mut buf1 = vec![0u8; size];
+            let mut ptrs: [*mut c_char; 2] = [
+                buf0.as_mut_ptr() as *mut c_char,
+                buf1.as_mut_ptr() as *mut c_char,
+            ];
+            let n = jack_port_get_aliases(port, ptrs.as_mut_ptr()).clamp(0, 2) as usize;
+            let bufs = [&buf0, &buf1];
+            for buf in bufs.iter().take(n) {
+                let s = CStr::from_ptr(buf.as_ptr() as *const c_char)
+                    .to_string_lossy()
+                    .trim()
+                    .to_string();
+                if !s.is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+        out
     }
 
     /// All MIDI ports known to the server, with direction flags.
@@ -808,7 +924,8 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
     // browser's input visualisation.  The async side never re-emits a
     // Launchpad note (`apply_route` skips Launchpad devices).
     let table = shared.transform.load();
-    let mut rt_out: [([u8; 3], u32); 32] = [([0; 3], 0); 32];
+    let routes = shared.routes.load();
+    let mut rt_out: [([u8; 3], u8, u32); 32] = [([0; 3], 0, 0); 32];
     let mut rt_count = 0usize;
     unsafe {
         for (di, port) in shared.taps.iter().enumerate() {
@@ -840,8 +957,13 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
                     if let Some(pkt) = MidiPacket::new(slice) {
                         if rt_count < rt_out.len() {
                             if let Some(note) = table.rt_note(tap, pkt.as_slice()) {
-                                rt_out[rt_count] = (note, ev.time);
+                                rt_out[rt_count] = (note, 3, ev.time);
                                 rt_count += 1;
+                            } else if table.kind_of_capture(capture) == DeviceKind::None {
+                                if let Some((note, len)) = routes.transform(capture, pkt.as_slice()) {
+                                    rt_out[rt_count] = (note, len, ev.time);
+                                    rt_count += 1;
+                                }
                             }
                         }
                         let _ = shared.rx.push(TapEvent { dev: capture, pkt });
@@ -854,17 +976,17 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
             // event list in ascending frame order (insertion sort, no alloc).
             for i in 1..rt_count {
                 let mut j = i;
-                while j > 0 && rt_out[j - 1].1 > rt_out[j].1 {
+                while j > 0 && rt_out[j - 1].2 > rt_out[j].2 {
                     rt_out.swap(j - 1, j);
                     j -= 1;
                 }
             }
             let buf = jack_port_get_buffer(shared.midi_out, nframes);
             if !buf.is_null() {
-                for (note, time) in &rt_out[..rt_count] {
+                for (note, len, time) in &rt_out[..rt_count] {
                     // jack_midi_event_write appends (never overwrites earlier
                     // events) and fails when the port buffer is full: stop.
-                    if jack_midi_event_write(buf, *time, note.as_ptr(), 3) != 0 {
+                    if jack_midi_event_write(buf, *time, note.as_ptr(), *len as usize) != 0 {
                         break;
                     }
                 }
@@ -971,5 +1093,25 @@ mod tests {
         empty.kind[0] = DeviceKind::LaunchpadX;
         empty.map_x[25] = 89;
         assert_eq!(empty.rt_note(1, &[0x90, 25, 100]), None);
+    }
+}
+
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn rt_route_rewrites_channel_and_respects_note_range() {
+        let mut table = RtRouteTable::default();
+        table.set(3, 0, 48, 60);
+        assert_eq!(table.transform(3, &[0x90, 60, 100]), Some(([0x90, 60, 100], 3)));
+        assert_eq!(table.transform(3, &[0x91, 61, 0]), Some(([0x80, 61, 0], 3)));
+        assert_eq!(table.transform(3, &[0x80, 48, 0]), Some(([0x80, 48, 0], 3)));
+        assert_eq!(table.transform(3, &[0x90, 47, 100]), None);
+        assert_eq!(table.transform(3, &[0xB0, 7, 100]), Some(([0xB0, 7, 100], 3)));
+        assert_eq!(table.transform(3, &[0xC0, 5]), Some(([0xC0, 5, 0], 2)));
+        assert_eq!(table.transform(2, &[0x90, 60, 100]), None);
+        assert_eq!(table.transform(3, &[0xF0, 1, 2]), None);
     }
 }

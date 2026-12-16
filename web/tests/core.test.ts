@@ -407,9 +407,9 @@ describe("monitor policy", () => {
   const stats = { bufferMs: 20, targetMs: 20, underruns: 0, dropped: 0, peak: 0 }
   const on = { _tag: "On" as const, stats, baseLatencyMs: 10, deviceLatencyMs: 32 }
   test("mode frames and labels", () => {
-    expect(monitorTargetFrames("auto")).toBe(960)
+    expect(monitorTargetFrames("auto")).toBe(1680)
     expect(monitorTargetFrames("safe")).toBe(3840)
-    expect(monitorFloorFrames("low")).toBe(624)
+    expect(monitorFloorFrames("low")).toBe(720)
     expect(monitorActive(on)).toBe(true)
     expect(monitorButtonText(on)).toBe("🔊 monitor")
     expect(monitorButtonText({ _tag: "Off" })).toBe("🔇 monitor")
@@ -456,23 +456,23 @@ describe("snapshots validation", () => {
 
 describe("jitter policy", () => {
   test("trim/underrun/healthy tick", () => {
-    expect(jitterMaxFrames(48000)).toBe(1920)
+    expect(jitterMaxFrames(48000)).toBe(4800)
     expect(jitterSlackFrames(48000)).toBe(576)
     expect(jitterTrimFrames(2000, 960, 48000)).toBe(1040)
     expect(jitterTrimFrames(1500, 960, 48000)).toBe(0)
-    expect(jitterUnderrunTarget(960, 48000)).toBe(1104)
-    expect(jitterUnderrunTarget(1900, 48000)).toBe(1920)
-    let state = { auto: true, downPause: 0, stableTicks: 31, target: 960, targetMin: 504, sampleRate: 48000 }
+    expect(jitterUnderrunTarget(960, 48000)).toBe(1248)
+    expect(jitterUnderrunTarget(1900, 48000)).toBe(2188)
+    let state = { auto: true, downPause: 0, stableTicks: 63, target: 960, targetMin: 504, sampleRate: 48000 }
     let next = jitterHealthyTick(state)
     expect(next.target).toBe(912)
     expect(next.stableTicks).toBe(0)
     next = jitterHealthyTick({ ...state, target: 510 })
     expect(next.target).toBe(510)
     next = jitterHealthyTick({ ...state, downPause: 3, target: 960 })
-    expect(next).toEqual({ downPause: 2, stableTicks: 31, target: 960 })
+    expect(next).toEqual({ downPause: 2, stableTicks: 63, target: 960 })
     next = jitterHealthyTick({ ...state, auto: false })
     expect(next.target).toBe(960)
-    expect(next.stableTicks).toBe(31)
+    expect(next.stableTicks).toBe(63)
   })
 })
 

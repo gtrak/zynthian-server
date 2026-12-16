@@ -104,6 +104,7 @@ class PcmRing {
   private stableTicks = 0
   private downPause = 0
   private underruns = 0
+  private inUnderrun = false
   private dropped = 0
   private peak = 0
   private sent = 0
@@ -161,13 +162,17 @@ class PcmRing {
       }
     }
     if (this.avail < n) {
-      this.underruns++
-      this.target = jitterUnderrunTarget(this.target, this.sr)
-      this.downPause = JITTER_DOWN_PAUSE_TICKS
-      this.stableTicks = 0
+      if (!this.inUnderrun) {
+        this.inUnderrun = true
+        this.underruns++
+        this.target = jitterUnderrunTarget(this.target, this.sr)
+        this.downPause = JITTER_DOWN_PAUSE_TICKS
+        this.stableTicks = 0
+      }
       left.fill(0)
       right.fill(0)
     } else {
+      this.inUnderrun = false
       for (let i = 0; i < n; i++) {
         const src = ((this.rd + i) % this.cap) * 2
         const l = this.buf[src] ?? 0
