@@ -81,10 +81,13 @@ for exact contents.
 ### `GET /api/routes`
 
 ```json
-{ "routes": [{ "dev": 1, "lo": 36, "hi": 60, "chan": 2 }] }
+{ "routes": [{ "dev": 1, "lo": 36, "hi": 60, "chan": 2, "device": "LPK25" }] }
 ```
 
-`dev` is the JACK MIDI capture device index.
+`dev` is the current JACK MIDI capture device index. The server also stores the
+stable `device` label (JACK alias/card name) and re-resolves `dev` when a replug or
+reboot changes rawmidi capture numbering. `/api/state` exposes each device's `aliases`
+so clients can pair them deterministically.
 
 ### `POST /api/routes`
 

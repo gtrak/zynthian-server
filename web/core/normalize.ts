@@ -94,6 +94,7 @@ export type RawZynthianState = typeof RawZynthianState.Type
 export const RawBridgeDevice = Schema.Struct({
   index: Schema.Number,
   name: Opt(Null(Schema.String)),
+  aliases: Opt(Schema.Array(Schema.String)),
 })
 export type RawBridgeDevice = typeof RawBridgeDevice.Type
 
@@ -327,7 +328,11 @@ export const normalizeZynthian = (raw: RawZynthianState | null | undefined): Zyn
 
 export const normalizeBridgeDevice = (raw: RawBridgeDevice, i = 0): BridgeDevice => {
   const index = Number.isFinite(raw.index) ? Math.round(raw.index) : i + 1
-  return { index, name: raw.name ?? `midi device ${index}` }
+  return {
+    index,
+    name: raw.name ?? `midi device ${index}`,
+    aliases: [...(raw.aliases ?? [])],
+  }
 }
 
 export const normalizeApiState = (raw: RawApiState): ApiState => ({

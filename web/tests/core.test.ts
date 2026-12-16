@@ -85,6 +85,8 @@ import {
   jitterUnderrunTarget,
 } from "../core/jitter.js"
 import { KEY_SEMITONES, keyDownMessage, keyUpMessage } from "../core/shortcuts.js"
+import { physicalDevices } from "../core/decks.js"
+import { baseModel } from "./fixtures.js"
 
 describe("pitch and scales", () => {
   test("padNote ascends through the scale and clamps to MIDI", () => {
@@ -263,7 +265,7 @@ describe("server normalization", () => {
   test("raw api state decodes and normalizes snake case", () => {
     const raw = Schema.decodeUnknownSync(RawApiState)({
       midi_slot: "ZynMidiRouter:dev3_in",
-      devices: [{ index: 1, name: "LPK25 MIDI 1" }],
+      devices: [{ index: 1, name: "LPK25", aliases: ["USB:1.1.4/LPK25 IN 1", "LPK25"] }],
       zynthian: {
         chains: [
           {
@@ -295,12 +297,33 @@ describe("server normalization", () => {
     const state = normalizeApiState(raw)
     expect(state.midiSlot).toBe("ZynMidiRouter:dev3_in")
     expect(state.audioListeners).toBe(0)
-    expect(state.devices).toEqual([{ index: 1, name: "LPK25 MIDI 1" }])
+    expect(state.devices).toEqual([{ index: 1, name: "LPK25", aliases: ["USB:1.1.4/LPK25 IN 1", "LPK25"] }])
     expect(state.zynthian.chains[1]?.mixer).toEqual({ level: 0.5, balance: 0, mute: true, solo: false })
     expect(state.zynthian.chains[1]?.processors[0]?.controllers[0]).toMatchObject({ symbol: "volume", value: 96, min: 0, max: 1 })
     expect(state.zynthian.chains[1]?.processors[0]?.controllers[1]).toMatchObject({ toggle: true, labels: ["off", "on"] })
     expect(() => Schema.decodeUnknownSync(RawApiState)({ zynthian: { chains: "nope" } })).toThrow()
   })
+  test("physical devices pair a capture by exact JACK alias before name fallback", () => {
+    // Real shape from the box where amidi -l order had swapped names:
+    // capture 2 is f_midi and capture 3 is the LPK25.
+    const m = baseModel()
+    const model = {
+      ...m,
+      z: {
+        ...m.z,
+        devices: [{ zmip: 0, name: "LPK25", uid: "USB:1.1.4/LPK25 IN 1" }],
+      },
+      bridgeDevices: [
+        { index: 2, name: "USB HOST", aliases: ["USB:f_midi OUT 1 IN 1", "USB HOST"] },
+        { index: 3, name: "LPK25", aliases: ["USB:1.1.4/LPK25 IN 1", "LPK25"] },
+      ],
+    }
+    const devices = physicalDevices(model)
+    expect(devices).toHaveLength(1)
+    expect(devices[0]?.zmips).toEqual([0])
+    expect(devices[0]?.caps).toEqual([3])
+  })
+
   test("mixer and controller defaults bridge malformed/partial data", () => {
     expect(normalizeMixer({})).toEqual({ level: 0.8, balance: 0, mute: false, solo: false })
     const c = normalizeController({ symbol: "x" })

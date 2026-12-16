@@ -34,6 +34,10 @@ pub struct RouteRule {
     pub hi: u8,
     /// Target MIDI channel 0..15, or -1 to pass the device through untouched.
     pub chan: i32,
+    /// Stable device label (JACK alias/card name, e.g. `LPK25`) so a rule can
+    /// follow the device when a replug/reboot changes rawmidi capture indices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 pub struct AppState {
@@ -63,6 +67,101 @@ fn load_routes() -> Vec<RouteRule> {
 fn save_routes(routes: &[RouteRule]) {
     if let Ok(s) = serde_json::to_string_pretty(routes) {
         let _ = std::fs::write(ROUTES_FILE, s);
+    }
+}
+
+/// Keep persisted route rules attached to the same physical device when JACK's
+/// rawmidi capture index changes (hotplug/reboot).  Older rule files have no
+/// `device` label; adopt the current device at `dev` once, then follow it by
+/// name/alias.
+fn reconcile_route_devices(rules: &mut [RouteRule], devices: &[midi::MidiDevice]) -> bool {
+    let mut changed = false;
+    for r in rules.iter_mut() {
+        if r.device.is_none() {
+            if let Some(d) = devices.iter().find(|d| d.index == u32::from(r.dev)) {
+                r.device = Some(d.name.clone());
+                changed = true;
+            }
+        }
+        let Some(name) = r.device.clone() else { continue };
+        if let Some(d) = devices.iter().find(|d| {
+            d.name.eq_ignore_ascii_case(&name) || d.aliases.iter().any(|a| a.eq_ignore_ascii_case(&name))
+        }) {
+            let idx = d.index.min(255) as u8;
+            if idx != 0 && r.dev != idx {
+                r.dev = idx;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn reconcile_routes_now(state: &Arc<AppState>) -> bool {
+    let devices = midi::devices(&state.bridge);
+    let mut rules = state.routes.lock().unwrap();
+    let changed = reconcile_route_devices(&mut rules, &devices);
+    if changed {
+        save_routes(&rules);
+    }
+    changed
+}
+
+/// Re-assert server-owned input routing with the ctrldev driver: a persisted
+/// deck/follow rule means the realtime callback owns that input, so the native
+/// Zynthian router must not also forward it (double notes / wrong deck after a
+/// Zynthian UI restart or snapshot restore resets `route_chains`).
+pub(crate) async fn reapply_device_routes(state: &Arc<AppState>) {
+    let devices = midi::devices(&state.bridge);
+    let rules = {
+        let mut rules = state.routes.lock().unwrap();
+        let changed = reconcile_route_devices(&mut rules, &devices);
+        let out = rules.clone();
+        if changed {
+            save_routes(&rules);
+        }
+        out
+    };
+    if rules.is_empty() {
+        return;
+    }
+    let z = read_zynthian_state();
+    let zdevs = z
+        .get("devices")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut seen: Vec<u64> = Vec::new();
+    for r in rules.iter().filter(|r| r.chan >= 0) {
+        let Some(bd) = devices.iter().find(|d| d.index == u32::from(r.dev)) else {
+            continue;
+        };
+        if midi::launchpad_kind(&bd.name) != jack::DeviceKind::None {
+            continue;
+        }
+        let mut zmip: Option<u64> = None;
+        for zd in &zdevs {
+            let uid = zd.get("uid").and_then(|v| v.as_str()).unwrap_or("");
+            let name = zd.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let alias_match = !uid.is_empty() && bd.aliases.iter().any(|a| a == uid);
+            if alias_match || name.eq_ignore_ascii_case(&bd.name) {
+                zmip = zd.get("zmip").and_then(|v| v.as_u64());
+                if zmip.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(zmip) = zmip else { continue };
+        if seen.contains(&zmip) {
+            continue;
+        }
+        seen.push(zmip);
+        let _ = send_ctrl_wait(
+            &state.bridge,
+            &state.cmd_seq,
+            serde_json::json!({"cmd": "unroute", "zmip": zmip, "route": false}),
+        )
+        .await;
     }
 }
 
@@ -179,6 +278,7 @@ async fn main() {
     tokio::spawn({
         let bridge = bridge.clone();
         let tx = audio_tx.clone();
+        let state = state.clone();
         async move {
             let mut taps_check = tokio::time::interval(std::time::Duration::from_secs(2));
             // nudge the driver once it has had time to come up (restores decks)
@@ -201,6 +301,10 @@ async fn main() {
                         let z = read_zynthian_state();
                         if let Some(zmip) = z.get("zmip").and_then(|v| v.as_u64()) {
                             midi::ensure_router_slot(&bridge, zmip as u32);
+                        }
+                        if reconcile_routes_now(&state) {
+                            let s = state.clone();
+                            tokio::spawn(async move { reapply_device_routes(&s).await; });
                         }
                         continue;
                     }
@@ -267,6 +371,37 @@ async fn main() {
                     restore_decks_once(&state).await;
                     empty_since = None;
                 }
+            }
+        }
+    });
+
+    // Re-assert saved device routes once the driver is answering after boot:
+    // the native router resets `route_chains` on UI start, and a deck rule
+    // must own the input exclusively (our RT callback translates the channel).
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            // A stale state.json can exist after a webui-only restart; only
+            // proceed once the driver actually answers a tagged `state`
+            // command (on a cold boot that means waiting for the Zynthian UI).
+            let mut ready = false;
+            for _ in 0..30 {
+                let z = send_cmd_wait(&state, serde_json::json!({"cmd": "state"})).await;
+                if !z.is_null() {
+                    let has_devs = z
+                        .get("devices")
+                        .and_then(|d| d.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                    if has_devs {
+                        ready = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            if ready {
+                reapply_device_routes(&state).await;
             }
         }
     });
@@ -886,11 +1021,17 @@ async fn api_routes_set(
         rules.retain(|r| r.dev != req.dev);
     } else if let Some(chan) = req.chan {
         rules.retain(|r| r.dev != req.dev);
+        let devices = midi::devices(&state.bridge);
+        let device = devices
+            .iter()
+            .find(|d| d.index == u32::from(req.dev))
+            .map(|d| d.name.clone());
         rules.push(RouteRule {
             dev: req.dev,
             lo: req.lo.unwrap_or(0),
             hi: req.hi.unwrap_or(127),
             chan,
+            device,
         });
     }
     save_routes(&rules);

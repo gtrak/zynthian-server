@@ -102,8 +102,21 @@ export const physicalDevices = (
     }
     g.zmips.push(d.zmip)
     g.uids.push(d.uid)
+    // Zynthian's device uid is the ALSA hardware id, which JACK also exposes
+    // as the first port alias (`USB:1.1.4/LPK25 IN 1`).  Prefer this exact
+    // match: capture indices are not stable across replugs, and two devices
+    // can share a product-name substring (the bug that once mapped the
+    // LPK25 route onto f_midi).
+    if (d.uid !== null && d.uid !== "") {
+      for (const bd of model.bridgeDevices) {
+        if (bd.aliases.includes(d.uid) && !g.caps.includes(bd.index)) g.caps.push(bd.index)
+      }
+    }
   }
   for (const g of by.values()) {
+    // Name matching is only the fallback for devices without an alias match
+    // (e.g. ttymidi/DIN-5, whose uid is not an ALSA rawmidi alias).
+    if (g.caps.length > 0) continue
     for (const bd of model.bridgeDevices) {
       const b = shortDevName(bd.name)
       const a = shortDevName(g.name)

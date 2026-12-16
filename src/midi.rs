@@ -7,10 +7,10 @@
 //! and **changes N on every replug** (rawmidi capture indices only grow).  Tap
 //! slots are therefore assigned densely per detected device (tap 1..8), and
 //! the slot->capture mapping is published in the realtime `TransformTable`.
-//! Human names come from `amidi -l` (same devices, same order as JACK's
-//! rawmidi captures once sorted numerically).
+//! Human names come from JACK port aliases attached to each capture port
+//! (not `amidi -l` positional order: after a replug or with several USB
+//! devices, that order can differ from JACK's playback/capture numbering).
 
-use std::process::Command;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -22,44 +22,53 @@ pub struct MidiDevice {
     /// N in `system:midi_capture_N` / `system:midi_playback_N`.
     pub index: u32,
     pub name: String,
+    /// JACK/ALSA aliases for this capture port (`[USB hardware id, card/product]`).
+    pub aliases: Vec<String>,
     pub capture_port: String,
     pub playback_port: String,
     /// Ports a MIDI device is *currently* connected to (for the device panel).
     pub connected_to: Vec<String>,
 }
 
-/// `amidi -l` in order: each line is `IO  hw:c,d,s  <name>`.
-fn alsa_rawmidi_names() -> Vec<String> {
-    let out = match Command::new("amidi").arg("-l").output() {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .skip(1) // header line
-        .filter_map(|line| {
-            // "IO  hw:5,0,0  Launchpad X LPX DAW Out"
-            let mut it = line.split_whitespace();
-            let _dir = it.next()?;
-            let hw = it.next()?;
-            if !hw.starts_with("hw:") {
-                return None;
-            }
-            let name: Vec<&str> = it.collect();
-            if name.is_empty() {
-                None
-            } else {
-                Some(name.join(" "))
-            }
-        })
-        .collect()
+/// Turn JACK's two aliases for an ALSA rawmidi port into one short label.
+///
+/// Typical values:
+///   `["USB:1.1.4/LPK25 IN 1", "LPK25"]`        -> `LPK25`
+///   `["USB:f_midi OUT 1 IN 1", "USB HOST"]`    -> `USB HOST`
+///   `["USB:1.1.4/Launchpad X LPX DAW Out", "Launchpad X"]` -> `Launchpad X`
+///
+/// The first alias is the ALSA client:port identifier (contains `/` or an
+/// ` IN `/` OUT ` direction marker); the second is the card/product name.
+/// If only the identifier is present, strip it down to the device token.
+pub fn name_from_aliases(aliases: &[String], index: u32) -> String {
+    if let Some(pretty) = aliases.iter().map(|s| s.trim()).find(|s| {
+        !s.is_empty()
+            && !s.contains('/')
+            && !s.contains(" IN ")
+            && !s.contains(" OUT ")
+            && !s.starts_with("USB:")
+    }) {
+        return pretty.to_string();
+    }
+    if let Some(first) = aliases.first() {
+        let s = first.trim();
+        let s = s.strip_prefix("USB:").unwrap_or(s);
+        let s = s.split(" IN ").next().unwrap_or(s);
+        let s = s.split(" OUT ").next().unwrap_or(s);
+        let s = s.rsplit('/').next().unwrap_or(s).trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    format!("midi device {index}")
 }
 
 /// The devices JACK exposes, sorted numerically by capture index.
 ///
 /// `system:midi_capture_N` ports are sorted numerically (never lexicographically:
-/// after hotplugs indices are 1, 2, 11, 12, ...) before pairing them with the
-/// `amidi -l` names, which enumerate in ALSA device order.
+/// after hotplugs indices are 1, 2, 11, 12, ...).  Names come from each
+/// port's JACK/ALSA aliases so a capture index can never be paired with the
+/// wrong physical device.
 pub fn devices(bridge: &JackBridge) -> Vec<MidiDevice> {
     let ports = bridge.list_midi_ports();
     let mut captures: Vec<(u32, String)> = ports
@@ -73,19 +82,15 @@ pub fn devices(bridge: &JackBridge) -> Vec<MidiDevice> {
         })
         .collect();
     captures.sort_by_key(|(index, _)| *index);
-    let names = alsa_rawmidi_names();
 
     captures
         .iter()
-        .enumerate()
-        .map(|(pos, (index, port_name))| {
-            let name = names
-                .get(pos)
-                .cloned()
-                .unwrap_or_else(|| format!("midi device {index}"));
+        .map(|(index, port_name)| {
+            let aliases = bridge.port_aliases(port_name);
             MidiDevice {
                 index: *index,
-                name: name.trim_end_matches(" Out").to_string(),
+                name: name_from_aliases(&aliases, *index),
+                aliases,
                 capture_port: port_name.clone(),
                 playback_port: format!("system:midi_playback_{index}"),
                 connected_to: bridge.connections(port_name),
@@ -225,6 +230,7 @@ mod tests {
         MidiDevice {
             index,
             name: name.to_string(),
+            aliases: Vec::new(),
             capture_port: format!("system:midi_capture_{index}"),
             playback_port: format!("system:midi_playback_{index}"),
             connected_to: Vec::new(),
@@ -262,5 +268,30 @@ mod tests {
         assert_eq!(launchpad_kind("Launchpad X LPX DAW"), DeviceKind::LaunchpadX);
         assert_eq!(launchpad_kind("Launchpad"), DeviceKind::LaunchpadMk1);
         assert_eq!(launchpad_kind("LPK25 MIDI 1"), DeviceKind::None);
+    }
+
+    #[test]
+    fn device_names_come_from_jack_aliases_not_capture_order() {
+        let lpk = vec![
+            "USB:1.1.4/LPK25 IN 1".to_string(),
+            "LPK25".to_string(),
+        ];
+        assert_eq!(name_from_aliases(&lpk, 3), "LPK25");
+        let fmidi = vec![
+            "USB:f_midi OUT 1 IN 1".to_string(),
+            "USB HOST".to_string(),
+        ];
+        assert_eq!(name_from_aliases(&fmidi, 2), "USB HOST");
+        // Only an ALSA identifier: strip USB:/path/direction markers.
+        assert_eq!(
+            name_from_aliases(&["USB:1.1.4/LPK25 IN 1".to_string()], 3),
+            "LPK25"
+        );
+        assert_eq!(
+            name_from_aliases(&["USB:1.1.4/Launchpad X LPX DAW Out".to_string()], 5),
+            "Launchpad X LPX DAW"
+        );
+        // No aliases at all -> deterministic fallback.
+        assert_eq!(name_from_aliases(&[], 11), "midi device 11");
     }
 }

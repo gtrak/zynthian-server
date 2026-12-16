@@ -251,6 +251,7 @@ pub async fn load(state: &Arc<AppState>, body: Value) -> Result<Value, SnapshotA
         LOAD_TIMEOUT,
     )
     .await?;
+    crate::reapply_device_routes(state).await;
     Ok(with_ok(data))
 }
 
@@ -283,11 +284,15 @@ pub async fn zs3_load(state: &Arc<AppState>, body: Value) -> Result<Value, Snaps
     // `id` is overwritten with the request tag by `send_response_wait`, so the
     // ZS3 id travels under `zs3_id` (same convention as `preset_id`).
     let data = send_response_wait(state, "zs3_load", json!({"zs3_id": id}), ZS3_LOAD_TIMEOUT).await?;
+    crate::reapply_device_routes(state).await;
     Ok(with_ok(data))
 }
 
 pub async fn zs3_step(state: &Arc<AppState>, forward: bool) -> Result<Value, SnapshotApiError> {
     let command = if forward { "zs3_next" } else { "zs3_prev" };
     let data = send_response_wait(state, command, Value::Null, ZS3_LOAD_TIMEOUT).await?;
+    if data.get("changed").and_then(Value::as_bool) != Some(false) {
+        crate::reapply_device_routes(state).await;
+    }
     Ok(with_ok(data))
 }

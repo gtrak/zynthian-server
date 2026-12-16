@@ -132,6 +132,7 @@ export type ZynthianState = typeof ZynthianState.Type
 export const BridgeDevice = Schema.Struct({
   index: Schema.Int,
   name: Schema.String,
+  aliases: Schema.Array(Schema.String),
 })
 export type BridgeDevice = typeof BridgeDevice.Type
 

@@ -53,13 +53,13 @@ export const baseModel = (): AppModel => {
         deck(4, "Surge XT", 2, "Surge XT", "Init"),
       ],
       devices: [
-        { zmip: 0, name: "LPK25 MIDI 1", uid: "LPK25" },
+        { zmip: 0, name: "LPK25 MIDI 1", uid: "USB:1.1.4/LPK25 IN 1" },
         { zmip: 1, name: "Launchpad X LPX DAW", uid: "LPX DAW" },
       ],
     },
     bridgeDevices: [
-      { index: 1, name: "LPK25 MIDI 1" },
-      { index: 3, name: "Launchpad X LPX DAW" },
+      { index: 1, name: "LPK25 MIDI 1", aliases: ["USB:1.1.4/LPK25 IN 1", "LPK25"] },
+      { index: 3, name: "Launchpad X LPX DAW", aliases: [] },
     ],
     focusDeckId: 2,
     lp: {
