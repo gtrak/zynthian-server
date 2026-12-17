@@ -3,6 +3,7 @@ import { DEFAULT_PROPS, EMPTY_MODEL, EMPTY_STATS, type AppModel, type MonitorSta
 import { AppMessage } from "../domain/messages.js"
 import { makeLpSet, type CoreCmd } from "../domain/commands.js"
 import { update } from "../core/update.js"
+import { keyDownMessage } from "../core/shortcuts.js"
 import { hitSurface, padCenter, padGeom, topCenter } from "../core/canvas.js"
 import { mtabOfModel } from "../core/selectors.js"
 import { baseModel, bootstrappedMsg, deck, seqStateFixture } from "./fixtures.js"
@@ -1113,5 +1114,33 @@ describe("desktop overlays and presets", () => {
     expect(fs.focusDeckId).toBe(2)
     expect(step(m, AppMessage.ClickedCloseBrowserOverlay())[0].browserOverlay._tag).toBe("Closed")
     expect(step(m, AppMessage.SelectedRackProc({ procId: 202 }))[0].selectedProcId).toBe(202)
+  })
+
+  test("Escape closes each overlay kind and is a no-op when nothing is open", () => {
+    const press = (overrides: Partial<AppModel> = {}) => {
+      const m: AppModel = { ...baseModel(), ...overrides }
+      const msg = keyDownMessage(m, {
+        key: "Escape",
+        code: "Escape",
+        editable: false,
+        repeat: false,
+      })
+      return msg === undefined ? m : step(m, msg)[0]
+    }
+    expect(press({ browserOverlay: { _tag: "LpHelp" } }).browserOverlay._tag).toBe("Closed")
+    expect(press({ mixerOpen: true }).mixerOpen).toBe(false)
+    expect(press({ snapshot: { _tag: "Loading" } }).snapshot._tag).toBe("Closed")
+    expect(
+      press({ seqSceneDialog: { _tag: "Rename", index: 1, value: "Verse", error: null } })
+        .seqSceneDialog,
+    ).toEqual({ _tag: "None" })
+    expect(press({ seqSceneDialog: { _tag: "ConfirmRemove", index: 1 } }).seqSceneDialog).toEqual({
+      _tag: "None",
+    })
+    expect(press({ healthOpen: true }).healthOpen).toBe(false)
+    expect(press({ setlistOpen: true }).setlistOpen).toBe(false)
+    expect(press({ sheet: { _tag: "Monitor" } }).sheet).toEqual({ _tag: "Closed" })
+    const idle = baseModel()
+    expect(press()).toEqual(idle)
   })
 })

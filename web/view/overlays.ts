@@ -33,6 +33,7 @@ import { backupConfirmText, backupStatusText } from "../core/backup.js"
 import { lpHelpBody } from "./sheets.js"
 import { setlistPanelBody } from "./setlist.js"
 import { snapshotPanelBody } from "./snapshots.js"
+import { FocusInputMount, ModalFocusMount } from "../mounts/focus.js"
 
 type H = Html.H<AppMessage>
 
@@ -70,7 +71,7 @@ const engineList = (h: H, model: AppModel, query: string, onPick: (engineCode: s
 const enginesOverlay = (h: H, model: AppModel, deckId: number | null, query: string) => {
   const deck = deckId === null ? null : decksOf(model).find((d) => d.id === deckId) ?? null
   const head = h.div.class("modal-head").children(
-    h.b().children(deck === null ? "New deck — pick an instrument" : `Instrument for ${deckTitle(deck)}`),
+    h.b.id("browser-overlay-title").children(deck === null ? "New deck — pick an instrument" : `Instrument for ${deckTitle(deck)}`),
     h.span.class("spacer"),
     h.button
       .class("btn")
@@ -78,11 +79,16 @@ const enginesOverlay = (h: H, model: AppModel, deckId: number | null, query: str
       .on("click", () => AppMessage.ClickedCloseBrowserOverlay())
       .children("close"),
   )
-  return h.div.class("modal").children(
+  return h.div.class("modal").attrs({ tabindex: "-1" }).children(
     head,
     h.input
       .class("search")
-      .attrs({ type: "search", placeholder: "search instruments…", autocomplete: "off" })
+      .attrs({
+        type: "search",
+        placeholder: "search instruments…",
+        "aria-label": "search instruments",
+        autocomplete: "off",
+      })
       .value(query)
       .on("input", ({ value }) => AppMessage.UpdatedOverlayEngineQuery({ query: value })),
     h.div.class("browser-list").children(
@@ -102,7 +108,7 @@ const presetsOverlay = (h: H, model: AppModel) => {
   const engineFavs = favoritesForEngine(favs.favorites, engineName)
   const engineRecents = favoritesForEngine(favs.recents, engineName)
   const head = h.div.class("modal-head").children(
-    h.b().children(`Presets — ${syn?.name ?? "instrument"}`),
+    h.b.id("browser-overlay-title").children(`Presets — ${syn?.name ?? "instrument"}`),
     h.span.class("spacer"),
     h.button
       .id("browser-fav-toggle")
@@ -236,11 +242,16 @@ const presetsOverlay = (h: H, model: AppModel) => {
     }
   }
   const list = h.div.class("browser-list").children(...(listChildren as never[]))
-  return h.div.class("modal split").children(
+  return h.div.class("modal split").attrs({ tabindex: "-1" }).children(
     head,
     h.input
       .class("search")
-      .attrs({ type: "search", placeholder: "search presets…", autocomplete: "off" })
+      .attrs({
+        type: "search",
+        placeholder: "search presets…",
+        "aria-label": "search presets",
+        autocomplete: "off",
+      })
       .value(overlay.query)
       .on("input", ({ value }) => AppMessage.UpdatedOverlayPresetQuery({ query: value })),
     favNodes.length > 0 ? h.div.class("fav-bar").children(...(favNodes as never[])) : null,
@@ -423,9 +434,9 @@ const deviceRouteOverlay = (h: H, model: AppModel, name: string) => {
     dev === null
       ? [h.div.class("hint").children("Device not found — it may have been unplugged")]
       : deviceRoutingContent(h, model, dev, "overlay")
-  return h.div.class("modal").children(
+  return h.div.class("modal").attrs({ tabindex: "-1" }).children(
     h.div.class("modal-head").children(
-      h.b().children(name),
+      h.b.id("browser-overlay-title").children(name),
       h.span.class("spacer"),
       h.button
         .class("btn")
@@ -444,9 +455,9 @@ const deviceRouteOverlay = (h: H, model: AppModel, name: string) => {
 }
 
 const deviceInfoOverlay = (h: H, name: string) =>
-  h.div.class("modal").children(
+  h.div.class("modal").attrs({ tabindex: "-1" }).children(
     h.div.class("modal-head").children(
-      h.b().children(name),
+      h.b.id("browser-overlay-title").children(name),
       h.span.class("spacer"),
       h.button
         .class("btn")
@@ -465,9 +476,9 @@ const deviceInfoOverlay = (h: H, name: string) =>
 const renameDeckOverlay = (h: H, model: AppModel) => {
   const ov = model.browserOverlay
   if (ov._tag !== "RenameDeck") return null
-  return h.div.class("modal").children(
+  return h.div.class("modal").attrs({ tabindex: "-1" }).children(
     h.div.class("modal-head").children(
-      h.b().children("Rename deck"),
+      h.b.id("browser-overlay-title").children("Rename deck"),
       h.span.class("spacer"),
       h.button
         .class("btn")
@@ -477,7 +488,15 @@ const renameDeckOverlay = (h: H, model: AppModel) => {
     ),
     h.input
       .class("search")
-      .attrs({ type: "text", placeholder: "deck name", autocomplete: "off", maxlength: "64" })
+      .attrs({
+        type: "text",
+        placeholder: "deck name",
+        "aria-label": "deck name",
+        autofocus: "",
+        autocomplete: "off",
+        maxlength: "64",
+      })
+      .onMount(FocusInputMount({}))
       .value(ov.value)
       .on("input", ({ value }) => AppMessage.UpdatedRenameDialogValue({ value }))
       .on(
@@ -506,9 +525,9 @@ const deleteDeckOverlay = (h: H, model: AppModel) => {
   if (ov._tag !== "DeleteDeck") return null
   const deck = decksOf(model).find((d) => d.id === ov.deckId)
   const title = deck === undefined ? `Deck ${ov.deckId}` : deckTitle(deck)
-  return h.div.class("modal").children(
+  return h.div.class("modal").attrs({ tabindex: "-1" }).children(
     h.div.class("modal-head").children(
-      h.b().children("Remove deck?"),
+      h.b.id("browser-overlay-title").children("Remove deck?"),
       h.span.class("spacer"),
       h.button
         .class("btn")
@@ -528,9 +547,9 @@ const deleteDeckOverlay = (h: H, model: AppModel) => {
 }
 
 const lpHelpOverlay = (h: H, model: AppModel) =>
-  h.div.class("modal").children(
+  h.div.class("modal").attrs({ tabindex: "-1" }).children(
     h.div.class("modal-head").children(
-      h.b().children("Launchpad help"),
+      h.b.id("browser-overlay-title").children("Launchpad help"),
       h.span.class("spacer"),
       h.button
         .class("btn")
@@ -570,25 +589,39 @@ export const browserOverlayNode = (h: H, model: AppModel) => {
       content = lpHelpOverlay(h, model)
       break
   }
-  return h
+  const open = ov._tag !== "Closed"
+  const node = h
     .div()
     .id("browser-overlay")
-    .class("overlay", ov._tag === "Closed" && "hidden")
+    .class("overlay", !open && "hidden")
+    .attrs({
+      role: open ? "dialog" : undefined,
+      "aria-modal": open ? "true" : undefined,
+      "aria-labelledby": open ? "browser-overlay-title" : undefined,
+      tabindex: open ? "-1" : undefined,
+    })
     .children(content as never)
+  return open ? node.onMount(ModalFocusMount({})) : node
 }
 
 export const snapshotOverlayNode = (h: H, model: AppModel) => {
   const hidden = model.snapshot._tag === "Closed" || isCompactViewport(model.viewport)
-  return h
+  const node = h
     .div()
     .id("snap-overlay")
     .class("overlay", hidden && "hidden")
+    .attrs({
+      role: hidden ? undefined : "dialog",
+      "aria-modal": hidden ? undefined : "true",
+      "aria-labelledby": hidden ? undefined : "snap-overlay-title",
+      tabindex: hidden ? undefined : "-1",
+    })
     .children(
       hidden
         ? null
-        : h.div.class("modal snap-modal").children(
+        : h.div.class("modal snap-modal").attrs({ tabindex: "-1" }).children(
             h.div.class("modal-head").children(
-              h.b().children("Snapshots"),
+              h.b.id("snap-overlay-title").children("Snapshots"),
               h.span.class("spacer"),
               h.button
                 .class("btn")
@@ -599,14 +632,21 @@ export const snapshotOverlayNode = (h: H, model: AppModel) => {
             snapshotPanelBody(h, model),
           ),
     )
+  return hidden ? node : node.onMount(ModalFocusMount({}))
 }
 
 export const setlistOverlayNode = (h: H, model: AppModel) => {
   const hidden = !model.setlistOpen || isCompactViewport(model.viewport)
-  return h
+  const node = h
     .div()
     .id("setlist-overlay")
     .class("overlay", hidden && "hidden")
+    .attrs({
+      role: hidden ? undefined : "dialog",
+      "aria-modal": hidden ? undefined : "true",
+      "aria-labelledby": hidden ? undefined : "setlist-overlay-title",
+      tabindex: hidden ? undefined : "-1",
+    })
     .children(
       hidden
         ? null
@@ -616,9 +656,9 @@ export const setlistOverlayNode = (h: H, model: AppModel) => {
               .id("setlist-backdrop")
               .class("setlist-backdrop")
               .on("click", () => AppMessage.ClickedCloseSetlist()),
-            h.div.class("modal setlist-modal").children(
+            h.div.class("modal setlist-modal").attrs({ tabindex: "-1" }).children(
               h.div.class("modal-head").children(
-                h.b().children("Setlist"),
+                h.b.id("setlist-overlay-title").children("Setlist"),
                 h.span.class("spacer"),
                 h.button
                   .id("setlist-close")
@@ -631,6 +671,7 @@ export const setlistOverlayNode = (h: H, model: AppModel) => {
             ),
           ],
     )
+  return hidden ? node : node.onMount(ModalFocusMount({}))
 }
 
 /**
@@ -752,10 +793,16 @@ export const healthPanelBody = (h: H, model: AppModel, showPanic: boolean): unkn
 
 export const healthOverlayNode = (h: H, model: AppModel) => {
   const hidden = !model.healthOpen || isCompactViewport(model.viewport)
-  return h
+  const node = h
     .div()
     .id("health-overlay")
     .class("overlay", hidden && "hidden")
+    .attrs({
+      role: hidden ? undefined : "dialog",
+      "aria-modal": hidden ? undefined : "true",
+      "aria-labelledby": hidden ? undefined : "health-overlay-title",
+      tabindex: hidden ? undefined : "-1",
+    })
     .children(
       hidden
         ? null
@@ -765,9 +812,9 @@ export const healthOverlayNode = (h: H, model: AppModel) => {
               .id("health-backdrop")
               .class("health-backdrop")
               .on("click", () => AppMessage.ClickedCloseHealth()),
-            h.div.class("modal health-modal").children(
+            h.div.class("modal health-modal").attrs({ tabindex: "-1" }).children(
               h.div.class("modal-head").children(
-                h.b().children("System health"),
+                h.b.id("health-overlay-title").children("System health"),
                 h.span.class("spacer"),
                 h.button
                   .id("health-close")
@@ -780,6 +827,7 @@ export const healthOverlayNode = (h: H, model: AppModel) => {
             ),
           ],
     )
+  return hidden ? node : node.onMount(ModalFocusMount({}))
 }
 
 export const isLaunchpad = isLaunchpadName

@@ -50,6 +50,7 @@ const openBody = (h: H, state: SnapshotOpenState) => {
               .attrs({
                 type: "text",
                 placeholder: "name.zss",
+                "aria-label": "snapshot name",
                 autocomplete: "off",
                 spellcheck: "false",
               })
@@ -137,7 +138,12 @@ const openBody = (h: H, state: SnapshotOpenState) => {
           .children("next ▶"),
         h.input
           .id("zs3-title")
-          .attrs({ type: "text", placeholder: "title (optional)", autocomplete: "off" })
+          .attrs({
+            type: "text",
+            placeholder: "title (optional)",
+            "aria-label": "ZS3 title",
+            autocomplete: "off",
+          })
           .value(state.zs3Title)
           .on("input", ({ value }) => AppMessage.UpdatedZs3Title({ value })),
         h.button

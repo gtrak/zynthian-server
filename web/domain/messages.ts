@@ -78,7 +78,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   LpActionFailed: { message: Schema.String },
   SeqStatePolled: { state: SeqState },
   SeqPlayheadPolled: { phrase: Schema.Int, playhead: SeqPlayhead },
-  SeqPollFailed: { message: Schema.String },
+  SeqPollFailed: { message: Schema.String, phrase: Schema.optional(Schema.Int) },
   MidiConnectionChanged: { connected: Schema.Boolean },
   MidiTapReceived: { dev: Schema.Int, bytes: Schema.Array(Schema.Int) },
   MonitorStateChanged: { state: MonitorState },

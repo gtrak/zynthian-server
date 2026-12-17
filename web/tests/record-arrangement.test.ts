@@ -699,6 +699,82 @@ describe("arrangement update transitions", () => {
     })
   })
 
+  test("rapid loop toggles before replies keep the final value through queued saves", () => {
+    const start = withArrangement([{ phrase: 0, repeats: 1 }], { loop: false })
+    const [on, onCmds] = step(start, AppMessage.UpdatedSeqArrLoop({ loop: true }))
+    expect(on.seq.arrangement.loop).toBe(true)
+    expect(on.seq.arrangement.pending).toBe(1)
+    expect(onCmds).toEqual([
+      { _tag: "SeqArrangementSave", items: [{ phrase: 0, repeats: 1 }], loop: true },
+    ])
+
+    // The second click lands while the first save is still pending.
+    const [off, offCmds] = step(on, AppMessage.UpdatedSeqArrLoop({ loop: false }))
+    expect(off.seq.arrangement.loop).toBe(false)
+    expect(off.seq.arrangement.pending).toBe(2)
+    expect(offCmds).toEqual([
+      { _tag: "SeqArrangementSave", items: [{ phrase: 0, repeats: 1 }], loop: false },
+    ])
+
+    // The older reply keeps the newer optimistic state; the final reply applies it.
+    const [afterFirst] = step(
+      off,
+      AppMessage.SeqArrangementSaved({
+        view: seqArrangementViewFixture({ items: [{ phrase: 0, repeats: 1 }], loop: true }),
+      }),
+    )
+    expect(afterFirst.seq.arrangement.pending).toBe(1)
+    expect(afterFirst.seq.arrangement.loop).toBe(false)
+    const [afterSecond] = step(
+      afterFirst,
+      AppMessage.SeqArrangementSaved({
+        view: seqArrangementViewFixture({ items: [{ phrase: 0, repeats: 1 }], loop: false }),
+      }),
+    )
+    expect(afterSecond.seq.arrangement.pending).toBe(0)
+    expect(afterSecond.seq.arrangement.loop).toBe(false)
+
+    // A pending save failure leaves the queued final save to reconcile the value.
+    const [failedFirst, failCmds] = step(
+      off,
+      AppMessage.SeqArrangementActionFailed({ operation: "save", message: "timeout" }),
+    )
+    expect(failedFirst.seq.arrangement.pending).toBe(1)
+    expect(failedFirst.seq.arrangement.error).toBe("timeout")
+    expect(failCmds).toEqual([])
+    const [recovered] = step(
+      failedFirst,
+      AppMessage.SeqArrangementSaved({
+        view: seqArrangementViewFixture({ items: [{ phrase: 0, repeats: 1 }], loop: false }),
+      }),
+    )
+    expect(recovered.seq.arrangement.pending).toBe(0)
+    expect(recovered.seq.arrangement.loop).toBe(false)
+    expect(recovered.seq.arrangement.error).toBeNull()
+
+    // Starting from on, two rapid toggles end off, then a third ends on again.
+    const onStart = withArrangement([{ phrase: 0, repeats: 1 }], { loop: true })
+    const [paused] = step(onStart, AppMessage.UpdatedSeqArrLoop({ loop: false }))
+    const [resumed] = step(paused, AppMessage.UpdatedSeqArrLoop({ loop: true }))
+    expect(resumed.seq.arrangement.loop).toBe(true)
+    expect(resumed.seq.arrangement.pending).toBe(2)
+    const [resumedFirst] = step(
+      resumed,
+      AppMessage.SeqArrangementSaved({
+        view: seqArrangementViewFixture({ items: [{ phrase: 0, repeats: 1 }], loop: false }),
+      }),
+    )
+    expect(resumedFirst.seq.arrangement.loop).toBe(true)
+    const [resumedFinal] = step(
+      resumedFirst,
+      AppMessage.SeqArrangementSaved({
+        view: seqArrangementViewFixture({ items: [{ phrase: 0, repeats: 1 }], loop: true }),
+      }),
+    )
+    expect(resumedFinal.seq.arrangement.loop).toBe(true)
+    expect(resumedFinal.seq.arrangement.pending).toBe(0)
+  })
+
   test("editing is disabled while arrangement plays and add stops at 32 items", () => {
     const playing = withArrangement([{ phrase: 0, repeats: 1 }], { playing: true, loop: true })
     for (const msg of [

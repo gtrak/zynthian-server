@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { Schema } from "effect"
 import {
   DEFAULT_PROPS,
@@ -418,6 +419,132 @@ describe("sequencer v2 update transitions", () => {
     const [failed] = step(pending, AppMessage.SeqSceneLoadFailed({ index: 1, message: "no such scene" }))
     expect(failed.seq.scenesBusy).toBe(false)
     expect(failed.seq.sceneError).toBe("no such scene")
+  })
+
+  test("rapid scene selections queue the latest request and drain after the load settles", () => {
+    const eight: SeqSceneSummary[] = Array.from({ length: 8 }, (_, index) => ({
+      index,
+      name: `Scene ${index + 1}`,
+      playing: false,
+    }))
+    const m: AppModel = {
+      ...loadedModel(),
+      seqScene: 0,
+      seq: applySeqScenes(loadedModel().seq, eight),
+    }
+    const [at7, cmds7] = step(m, AppMessage.ClickedSeqScene({ index: 7 }))
+    expect(at7.seqScene).toBe(7)
+    expect(at7.seq.scenesBusy).toBe(true)
+    expect(at7.seq.sceneLoading).toBe(true)
+    expect(at7.seq.queuedScene).toBeNull()
+    expect(cmds7).toEqual([{ _tag: "SeqSceneLoad", index: 7 }])
+
+    const [at3, cmds3] = step(at7, AppMessage.ClickedSeqScene({ index: 3 }))
+    expect(at3.seqScene).toBe(7)
+    expect(at3.seq.queuedScene).toBe(3)
+    expect(cmds3).toEqual([])
+    const [at5, cmds5] = step(at3, AppMessage.ClickedSeqScene({ index: 5 }))
+    expect(at5.seq.queuedScene).toBe(5)
+    expect(cmds5).toEqual([])
+    const [at1, cmds1] = step(at5, AppMessage.ClickedSeqScene({ index: 1 }))
+    expect(at1.seq.queuedScene).toBe(1)
+    expect(at1.seqScene).toBe(7)
+    expect(cmds1).toEqual([])
+
+    // Scene 7 settles; the queued Scene 1 is requested next.
+    const [after7, cmdsAfter7] = step(
+      at1,
+      AppMessage.SeqSceneLoaded({ state: seqStateFixture({ phrase: 7 }) }),
+    )
+    expect(after7.seqScene).toBe(1)
+    expect(after7.seq.scenesBusy).toBe(true)
+    expect(after7.seq.sceneLoading).toBe(true)
+    expect(after7.seq.queuedScene).toBeNull()
+    expect(cmdsAfter7).toEqual([{ _tag: "SeqSceneLoad", index: 1 }])
+
+    // Scene 1 settles: final selection is the last requested scene.
+    const [after1, cmdsAfter1] = step(
+      after7,
+      AppMessage.SeqSceneLoaded({ state: seqStateFixture({ phrase: 1 }) }),
+    )
+    expect(after1.seqScene).toBe(1)
+    expect(after1.seq.phrase).toBe(1)
+    expect(after1.seq.scenesBusy).toBe(false)
+    expect(after1.seq.sceneLoading).toBe(false)
+    expect(after1.seq.queuedScene).toBeNull()
+    expect(cmdsAfter1).toEqual([])
+  })
+
+  test("queued scene request clears on load failure and when other scene flows take over", () => {
+    const eight: SeqSceneSummary[] = Array.from({ length: 8 }, (_, index) => ({
+      index,
+      name: `Scene ${index + 1}`,
+      playing: false,
+    }))
+    const m: AppModel = {
+      ...loadedModel(),
+      seqScene: 0,
+      seq: applySeqScenes(loadedModel().seq, eight),
+    }
+    const [at7] = step(m, AppMessage.ClickedSeqScene({ index: 7 }))
+    const [queued] = step(at7, AppMessage.ClickedSeqScene({ index: 1 }))
+    expect(queued.seq.queuedScene).toBe(1)
+
+    // A failed load clears busy and drops the queued request.
+    const [failed] = step(
+      queued,
+      AppMessage.SeqSceneLoadFailed({ index: 7, message: "scene unavailable" }),
+    )
+    expect(failed.seq.scenesBusy).toBe(false)
+    expect(failed.seq.sceneLoading).toBe(false)
+    expect(failed.seq.queuedScene).toBeNull()
+    expect(failed.seq.sceneError).toBe("scene unavailable")
+    expect(failed.seqScene).toBe(7)
+
+    // Scene play cancels a queued switch.
+    const [played, playedCmds] = step(queued, AppMessage.ClickedSeqScenePlay())
+    expect(played.seq.queuedScene).toBeNull()
+    expect(playedCmds).toEqual([{ _tag: "SeqScenePlay", index: 7 }])
+
+    // Add/duplicate/remove results issue their own load and keep the queue empty.
+    const [added, addedCmds] = step(
+      queued,
+      AppMessage.SeqSceneAdded({ scenes: eight, index: 8 }),
+    )
+    expect(added.seq.queuedScene).toBeNull()
+    expect(added.seq.sceneLoading).toBe(true)
+    expect(addedCmds).toEqual([{ _tag: "SeqSceneLoad", index: 8 }])
+    const [removed, removedCmds] = step(
+      { ...queued, seqScene: 1 },
+      AppMessage.SeqSceneRemoved({ scenes: [eight[0]!], index: 1 }),
+    )
+    expect(removed.seq.queuedScene).toBeNull()
+    expect(removed.seq.sceneLoading).toBe(true)
+    expect(removedCmds).toEqual([{ _tag: "SeqSceneLoad", index: 0 }])
+  })
+
+  test("stale scene poll failures are ignored while busy or for another scene", () => {
+    const m = sceneModel(1)
+    const [stale] = step(m, AppMessage.SeqPollFailed({ message: "400 bad request", phrase: 0 }))
+    expect(stale.seq.error).toBeNull()
+
+    const [loading] = step(m, AppMessage.ClickedSeqScene({ index: 0 }))
+    expect(loading.seq.scenesBusy).toBe(true)
+    const [duringLoad] = step(
+      loading,
+      AppMessage.SeqPollFailed({ message: "400 bad request", phrase: 0 }),
+    )
+    expect(duringLoad.seq.error).toBeNull()
+
+    // A real failure for the selected idle scene stays visible.
+    const [real] = step(m, AppMessage.SeqPollFailed({ message: "engine down", phrase: 1 }))
+    expect(real.seq.error).toBe("engine down")
+  })
+
+  test("poll-seq subscription is gated on no scene mutation/load and no pending edit", () => {
+    const app = readFileSync(new URL("../app.ts", import.meta.url), "utf8")
+    expect(app).toContain("if (!model.seq.scenesBusy && model.seq.pending === 0)")
+    expect(app).toContain('Subscription.make("poll-seq", model.seqScene')
   })
 
   test("edits on a selected scene carry phrase and polling uses the selected scene", () => {

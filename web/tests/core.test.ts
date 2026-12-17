@@ -521,11 +521,18 @@ describe("global shortcuts", () => {
   const model = (overrides: Partial<AppModel> = {}): AppModel => ({
     ...({} as AppModel),
     sheet: { _tag: "Closed" },
+    browserOverlay: { _tag: "Closed" },
+    mixerOpen: false,
+    snapshot: { _tag: "Closed" },
+    healthOpen: false,
+    setlistOpen: false,
+    seqSceneDialog: { _tag: "None" },
     surface: "keys",
     octave: 48,
     keyboard: { activeUi: [], activeHw: [], heldKeys: [], pointers: [] },
     ...overrides,
   })
+  const escape = { key: "Escape", code: "Escape", editable: false, repeat: false }
   test("editable targets are untouched", () => {
     expect(keyDownMessage(model(), { key: "a", code: "KeyA", editable: true, repeat: false })).toBeUndefined()
     expect(keyUpMessage(model(), { key: "a", editable: true })).toBeUndefined()
@@ -542,6 +549,35 @@ describe("global shortcuts", () => {
     expect(keyDownMessage(model({ keyboard: { activeUi: [], activeHw: [], heldKeys: ["a"], pointers: [] } }), { key: "a", code: "KeyA", editable: false, repeat: false })).toBeUndefined()
     expect(keyDownMessage(model(), { key: "q", code: "KeyQ", editable: false, repeat: false })).toBeUndefined()
     expect(KEY_SEMITONES["p"]).toBe(15)
+  })
+  test("escape closes every open overlay and is a no-op otherwise", () => {
+    expect(keyDownMessage(model(), escape)).toBeUndefined()
+    expect(keyDownMessage(model({ sheet: { _tag: "Decks", edit: { _tag: "None" } } }), escape)).toEqual(
+      AppMessage.ShortcutCloseSheet(),
+    )
+    expect(keyDownMessage(model({ browserOverlay: { _tag: "LpHelp" } }), escape)).toEqual(
+      AppMessage.ClickedCloseBrowserOverlay(),
+    )
+    expect(keyDownMessage(model({ browserOverlay: { _tag: "RenameDeck", deckId: 2, value: "x", error: null } }), escape)).toEqual(
+      AppMessage.ClickedCloseBrowserOverlay(),
+    )
+    expect(keyDownMessage(model({ mixerOpen: true }), escape)).toEqual(AppMessage.ClickedCloseMixer())
+    expect(keyDownMessage(model({ snapshot: { _tag: "Loading" } }), escape)).toEqual(
+      AppMessage.ClickedCloseSnapshots(),
+    )
+    expect(keyDownMessage(model({ healthOpen: true }), escape)).toEqual(AppMessage.ClickedCloseHealth())
+    expect(keyDownMessage(model({ setlistOpen: true }), escape)).toEqual(AppMessage.ClickedCloseSetlist())
+    expect(
+      keyDownMessage(
+        model({ seqSceneDialog: { _tag: "Rename", index: 1, value: "Verse", error: null } }),
+        escape,
+      ),
+    ).toEqual(AppMessage.ClickedSeqSceneRenameCancel())
+    expect(
+      keyDownMessage(model({ seqSceneDialog: { _tag: "ConfirmRemove", index: 1 } }), escape),
+    ).toEqual(AppMessage.ClickedSeqSceneRemoveCancel())
+    // The rename inputs handle Escape themselves (editable guard wins first).
+    expect(keyDownMessage(model({ sheet: { _tag: "Decks", edit: { _tag: "None" } } }), { ...escape, editable: true })).toBeUndefined()
   })
   test("key up only releases held keys", () => {
     expect(keyUpMessage(model({ keyboard: { activeUi: [], activeHw: [], heldKeys: ["a"], pointers: [] } }), { key: "a", editable: false })).toEqual(AppMessage.ShortcutKeyUp({ key: "a" }))

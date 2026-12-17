@@ -77,7 +77,7 @@ const seqPoll = (scene: number) =>
     return yield* state.pipe(
       Effect.match({
         onSuccess: (state) => AppMessage.SeqStatePolled({ state }),
-        onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message }),
+        onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message, phrase: scene }),
       }),
     )
   })
@@ -88,7 +88,7 @@ const seqPlayheadPoll = (phrase: number) =>
     return yield* api.seqPlayheadAt(phrase).pipe(
       Effect.match({
         onSuccess: (playhead) => AppMessage.SeqPlayheadPolled({ phrase, playhead }),
-        onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message }),
+        onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message, phrase }),
       }),
     )
   })
@@ -198,11 +198,6 @@ export const AppNoDeps = Html.component({
     const subs = [
       Subscription.make("poll-state", pollStream(Duration.millis(1500), statePoll)),
       Subscription.make("poll-lp", pollStream(Duration.millis(500), lpPoll)),
-      Subscription.make(
-        "poll-seq",
-        [model.seq.pending === 0, model.seqScene] as const,
-        ([, scene]) => pollStream(Duration.millis(2000), seqPoll(scene)),
-      ),
       Subscription.make("midi", midiStream),
       Subscription.make("monitor", monitorStream),
       Subscription.make("platform-history", historyStream),
@@ -228,6 +223,15 @@ export const AppNoDeps = Html.component({
         keyUpMessage(model, { key: payload.key, editable: payload.editable }),
       ),
     ]
+    // Scene polling stops while a scene mutation/load or an edit is in flight
+    // so a poll tick can never race the selected scene's removal/replacement.
+    if (!model.seq.scenesBusy && model.seq.pending === 0) {
+      subs.push(
+        Subscription.make("poll-seq", model.seqScene, (scene) =>
+          pollStream(Duration.millis(2000), seqPoll(scene)),
+        ),
+      )
+    }
     if (model.seq.playing && model.seq.pending === 0) {
       subs.push(
         Subscription.make("poll-seq-playhead", model.seqScene, (phrase) =>

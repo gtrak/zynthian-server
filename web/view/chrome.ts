@@ -162,7 +162,7 @@ export const topbarNode = (h: H, model: AppModel) => {
     h.select
       .id("outdev")
       .class("btn")
-      .attrs({ title: "monitor output device" })
+      .attrs({ title: "monitor output device", "aria-label": "monitor output device" })
       .style({ display: outputs._tag === "Ready" ? "" : "none" })
       .value(model.monitorSink)
       .on("change", ({ value }) => AppMessage.SelectedMonitorSink({ sinkId: value }))
@@ -179,7 +179,7 @@ export const topbarNode = (h: H, model: AppModel) => {
     h.select
       .id("bufmode")
       .class("btn")
-      .attrs({ title: "monitor jitter buffer" })
+      .attrs({ title: "monitor jitter buffer", "aria-label": "monitor jitter buffer" })
       .value(model.monitorMode)
       .on("change", ({ value }) =>
         AppMessage.SelectedMonitorMode({ mode: value as AppModel["monitorMode"] }),

@@ -12,6 +12,7 @@ import {
   monitorLatencyText,
   monitorSheetToggleText,
 } from "../core/monitor.js"
+import { FocusInputMount, ModalFocusMount } from "../mounts/focus.js"
 
 type H = Html.H<AppMessage>
 
@@ -33,13 +34,17 @@ const deckSheetBody = (h: H, model: AppModel, edit: DeckEdit) => {
     if (edit._tag === "Rename" && edit.deckId === d.id) {
       const rowChildren: unknown[] = [
         h.input
+          .id("m-deck-rename-input")
           .class("search")
           .attrs({
             type: "text",
             placeholder: "deck name",
+            "aria-label": "deck name",
+            autofocus: "",
             autocomplete: "off",
             maxlength: "64",
           })
+          .onMount(FocusInputMount({}))
           .value(edit.value)
           .on("input", ({ value }) => AppMessage.UpdatedDeckSheetRename({ value }))
           .on(
@@ -363,14 +368,20 @@ export const sheetNode = (h: H, model: AppModel) => {
         : sheet._tag === "LpHelp"
           ? [lpHelpBody(h, model)]
           : []
-  return h
+  const open = sheet._tag !== "Closed"
+  const node = h
     .div()
     .id("m-sheet")
-    .class("m-sheet", sheet._tag === "Closed" && "hidden")
-    .attrs({ role: "dialog", "aria-modal": "true", "aria-labelledby": "m-sheet-title" })
+    .class("m-sheet", !open && "hidden")
+    .attrs({
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-labelledby": "m-sheet-title",
+      tabindex: "-1",
+    })
     .children(
       h.div.id("m-sheet-scrim").class("m-sheet-scrim").on("click", () => AppMessage.ClickedSheetScrim()),
-      h.div.class("m-sheet-panel").children(
+      h.div.class("m-sheet-panel").attrs({ tabindex: "-1" }).children(
         h.div.class("m-sheet-grip").attrs({ "aria-hidden": "true" }),
         h.div.class("m-sheet-head").children(
           h.b.id("m-sheet-title").children(title),
@@ -385,4 +396,5 @@ export const sheetNode = (h: H, model: AppModel) => {
         h.div.id("m-sheet-body").class("m-sheet-body").children(...(body as never[])),
       ),
     )
+  return open ? node.onMount(ModalFocusMount({})) : node
 }

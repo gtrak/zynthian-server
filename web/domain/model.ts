@@ -623,6 +623,10 @@ export const SeqModel = Schema.Struct({
   scenes: Schema.Array(SeqSceneSummary),
   scenesLoaded: Schema.Boolean,
   scenesBusy: Schema.Boolean,
+  // True while a SeqSceneLoad round trip is outstanding; the rail stays
+  // clickable so rapid taps queue the latest scene in `queuedScene`.
+  sceneLoading: Schema.Boolean,
+  queuedScene: Schema.NullOr(Schema.Int),
   sceneError: Schema.NullOr(Schema.String),
   sceneNotice: Schema.NullOr(Schema.String),
   timing: SeqTiming,
@@ -651,6 +655,8 @@ export const EMPTY_SEQ: SeqModel = {
   scenes: [],
   scenesLoaded: false,
   scenesBusy: false,
+  sceneLoading: false,
+  queuedScene: null,
   sceneError: null,
   sceneNotice: null,
   timing: DEFAULT_SEQ_TIMING,

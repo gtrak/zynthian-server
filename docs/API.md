@@ -544,7 +544,9 @@ notes:
   recorder is disarmed before finalization, so a finalization error clears
   recording state and surfaces 502/503.  When idle, stop is idempotent and
   answers `recorded:0`, `channels:[]`, `view:null`.  Stop leaves transport
-  playing; stop it with the normal Play/Stop/scene-stop route.
+  playing by design (DAW-style: the take ends, playback continues); stop it
+  with the normal Play/Stop/scene-stop route.  The web UI mirrors this in the
+  record button hint ("stop recording (playback continues)").
 * `action:"cancel"` discards the take and clears recording state
   (idempotent), returning the status object.
 * `POST /api/seq/transport` with `stop`/`toggle`, and

@@ -4,6 +4,7 @@ import type { Html } from "effect/ui/html"
 import type { AppModel } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import { deckTitle, decksOf, synthOf } from "../core/decks.js"
+import { ModalFocusMount } from "../mounts/focus.js"
 
 type H = Html.H<AppMessage>
 
@@ -68,15 +69,23 @@ export const mixerStrips = (h: H, model: AppModel) =>
     }),
   )
 
-export const mixerOverlayNode = (h: H, model: AppModel) =>
-  h.div
+export const mixerOverlayNode = (h: H, model: AppModel) => {
+  const open = model.mixerOpen
+  const node = h
+    .div()
     .id("mixer-overlay")
-    .class("overlay", !model.mixerOpen && "hidden")
+    .class("overlay", !open && "hidden")
+    .attrs({
+      role: open ? "dialog" : undefined,
+      "aria-modal": open ? "true" : undefined,
+      "aria-labelledby": open ? "mixer-overlay-title" : undefined,
+      tabindex: open ? "-1" : undefined,
+    })
     .children(
-      model.mixerOpen
-        ? h.div.class("modal").children(
+      open
+        ? h.div.class("modal").attrs({ tabindex: "-1" }).children(
             h.div.class("modal-head").children(
-              h.b().children("Mixer"),
+              h.b.id("mixer-overlay-title").children("Mixer"),
               h.span.class("spacer"),
               h.button
                 .class("btn")
@@ -88,6 +97,8 @@ export const mixerOverlayNode = (h: H, model: AppModel) =>
           )
         : null,
     )
+  return open ? node.onMount(ModalFocusMount({})) : node
+}
 
 export const mobileMixBody = (h: H, model: AppModel) =>
   h.section.id("m-mix").class("m-screen").attrs({ "aria-label": "Mixer" }).children(

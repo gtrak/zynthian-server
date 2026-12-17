@@ -131,8 +131,9 @@ The Surface depends on how the focused Deck's input is played:
 
 * **Keyboard** (LPK25, on-screen): canvas piano, 2–3 octaves. Touch: press =
   note, Y position = velocity, two fingers = no accidental slide-off.
-  Mouse: click/drag. Computer keyboard: `a w s e d f t g y h u j k` = the
-  usual chromatic run, `z`/`x` = octave, `c`/`v` = velocity.
+  Mouse: click/drag. Computer keyboard: `a w s e d f t g y h u j k o l p` =
+  a 16-semitone chromatic run from the octave's C (velocity comes from the
+  on-screen Y position, not `c`/`v` keys), `z`/`x` = octave down/up.
 * **Launchpad** (X or original): a canvas mirror of the physical 8×8 grid.
   Pads produce notes in the Deck's current **scale** (root + scale selector
   in the surface header, e.g. `C minor`), lowest pad bottom-left; the canvas
@@ -146,7 +147,8 @@ The Surface depends on how the focused Deck's input is played:
 
 `Screen` slides over the real Zynthian UI (1024×768, x11vnc) with pointer
 input. Use it for anything outside this UI (zynseq, snapshots, admin,
-engine-native GUIs on display :1). Toggle with `v`.
+engine-native GUIs on display :1). Toggle it with the `Screen` button (top
+bar on desktop; More → Screen on compact screens).
 
 ---
 
@@ -161,9 +163,16 @@ engine-native GUIs on display :1). Toggle with `v`.
 | long-press | context menu (learn MIDI, remove, bypass) |
 | two-finger drag | fine adjust |
 
-Keyboard: `1…9` focus deck · `Tab` cycle decks · `←→↑↓` rack select/adjust
-· `[ ]` octave · `, .` prev/next preset · `f` FX page · `m` mixer ·
-`v` VNC · `Space` panic.
+Keyboard: `a w s e d f t g y h u j k o l p` play chromatic notes on the
+focused deck (there are no `c`/`v` velocity keys) · `z`/`x` octave down/up ·
+`Space` panic · `Escape` closes the active sheet/modal overlay (decks,
+health, setlist, Launchpad help, preset/engine/device browsers, mixer,
+snapshots, and the sequencer's scene rename/remove dialogs) · `m` toggles
+notes/piano-roll pad mode only while the pads surface is active · Enter /
+Escape save or cancel inline rename inputs. Deck focus, preset stepping,
+mixer, snapshots, VNC and rack pages are controlled by their buttons and
+on-screen controls (or the Launchpad); `Tab` keeps normal browser focus
+navigation and `f` is the piano key F, not an FX shortcut.
 
 **Safety**: every path that can lose a note-off releases it — window blur,
 WebSocket drop, Deck switch → `All Notes Off` on that Deck's channel. Panic
@@ -337,6 +346,15 @@ The same state and components back both presentations.
 `Step │ Roll` and `Presets │ Params │ FX` are modes of one screen, not
 navigation levels. Top tabs switch jobs; state (focused deck, transport,
 scroll, search) is preserved. Switching away from Play releases held notes.
+
+### Sequencer recording
+
+The seq toolbar records a MIDI take into the selected scene. **Stop recording**
+(`■ stop`) finalizes the take and keeps the transport playing — DAW-style, so
+you can audition the recorded pattern straight away; stop playback with the
+normal Play/Stop (or scene play/stop) button. **Cancel** discards the take and
+stops the transport. The record button's tooltip/label notes this while a
+take is active.
 
 ### Deck sheet and cross-links
 

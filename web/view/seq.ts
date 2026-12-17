@@ -20,6 +20,7 @@ import {
   stepsFor,
 } from "../core/sequencer.js"
 import { isCompactViewport } from "../core/navigation.js"
+import { FocusInputMount } from "../mounts/focus.js"
 
 type H = Html.H<AppMessage>
 
@@ -237,7 +238,7 @@ const toolbar = (
     recordControls(h, model),
     h.span
       .id("seq-hint")
-      .class("hint")
+      .class("hint", model.seq.error !== null && "seq-hint-err")
       .children(model.seq.error !== null ? `engine unavailable — ${model.seq.error}` : SEQ_HINT),
   )
 }
@@ -261,7 +262,12 @@ const recordControls = (h: H, model: AppModel) => {
       .class("btn", recording && "on")
       .attrs({
         type: "button",
-        title: recording ? "stop recording" : "record MIDI into the selected scene",
+        title: recording
+          ? "stop recording (playback continues)"
+          : "record MIDI into the selected scene",
+        "aria-label": recording
+          ? "stop recording (playback continues)"
+          : "record MIDI into the selected scene",
         "aria-pressed": `${recording}`,
       })
       .disabled(locked || (!recording && model.seq.arrangement.playing))
@@ -319,7 +325,11 @@ const sceneBar = (h: H, model: AppModel) => {
   const scenes = sceneListOf(model)
   const busy = model.seq.scenesBusy
   const recording = model.seq.record.recording
+  const sceneLoading = model.seq.sceneLoading
   const busyOrPending = busy || model.seq.pending > 0 || recording
+  // Scene loads keep the cards tappable so rapid taps can queue the latest
+  // scene; other busy mutations and pending edits keep them disabled.
+  const cardsDisabled = model.seq.pending > 0 || recording || (busy && !sceneLoading)
   const selected = model.seqScene
   const playing = model.seq.playing
   const selectedScene = scenes.find((s) => s.index === selected)
@@ -332,7 +342,15 @@ const sceneBar = (h: H, model: AppModel) => {
       h.div.class("seq-scene-dialog").children(
         h.input
           .id("seq-scene-rename-input")
-          .attrs({ type: "text", placeholder: "scene name", maxlength: "64", autocomplete: "off" })
+          .attrs({
+            type: "text",
+            placeholder: "scene name",
+            "aria-label": "scene name",
+            autofocus: "",
+            maxlength: "64",
+            autocomplete: "off",
+          })
+          .onMount(FocusInputMount({}))
           .value(dialog.value)
           .on("input", ({ value }) => AppMessage.UpdatedSeqSceneRename({ value }))
           .on(
@@ -403,7 +421,7 @@ const sceneBar = (h: H, model: AppModel) => {
         "aria-selected": `${active}`,
         title: `scene ${scene.index + 1}: ${scene.name}${recordingHere ? " (recording)" : ""}`,
       })
-      .disabled(busyOrPending)
+      .disabled(cardsDisabled)
       .on("click", () => AppMessage.ClickedSeqScene({ index: scene.index }))
       .children(
         h.span.class("seq-scene-index").children(String(scene.index + 1)),
@@ -424,7 +442,11 @@ const sceneBar = (h: H, model: AppModel) => {
     ),
     h.div
       .class("seq-scene-list")
-      .attrs({ role: "tablist", "aria-label": "Scenes" })
+      .attrs({
+        role: "tablist",
+        "aria-label": "Scenes",
+        "aria-busy": sceneLoading ? "true" : undefined,
+      })
       .children(...(cards as never[])),
     h.div.class("seq-scene-actions").children(
       h.button
@@ -576,7 +598,7 @@ const arrangementPanel = (h: H, model: AppModel) => {
         .id("seq-arr-loop")
         .attrs({ type: "checkbox", title: "loop the arrangement" })
         .checked(arrangement.loop)
-        .disabled(locked)
+        .disabled(playing)
         .on("change", ({ checked }) => AppMessage.UpdatedSeqArrLoop({ loop: checked })),
       " loop",
     ),
@@ -598,7 +620,13 @@ const deckCells = (h: H, model: AppModel, deck: Deck, cols: number, lane: SeqLan
       h.span.class("seq-deck").children(deckTitle(deck)),
       h.input
         .class("seq-note")
-        .attrs({ type: "number", min: "0", max: "127", title: "note for this row" })
+        .attrs({
+          type: "number",
+          min: "0",
+          max: "127",
+          title: "note for this row",
+          "aria-label": `${deckTitle(deck)} note`,
+        })
         .value(String(lane.note))
         .on("change", ({ value }) =>
           AppMessage.UpdatedSeqRowNote({ deckId: deck.id, value }),
@@ -622,6 +650,8 @@ const deckCells = (h: H, model: AppModel, deck: Deck, cols: number, lane: SeqLan
           type: "button",
           "data-deck": String(deck.id),
           "data-step": String(step),
+          "aria-label": `${deckTitle(deck)} step ${step + 1} ${on ? "on" : "off"}`,
+          "aria-pressed": `${on}`,
         })
         .disabled(beyond)
         .on("click", () => AppMessage.ClickedSeqCell({ deckId: deck.id, step })) as never,
@@ -670,6 +700,8 @@ export const seqNode = (h: H, model: AppModel) => {
               type: "button",
               "data-step": String(step),
               "data-note": String(note),
+              "aria-label": `${deckTitle(focus)} step ${step + 1} note ${rollKeyLabel(note)} ${on ? "on" : "off"}`,
+              "aria-pressed": `${on}`,
             })
             .on("click", () =>
               AppMessage.ClickedSeqRollCell({ deckId: focus.id, step, note }),

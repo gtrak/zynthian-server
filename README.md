@@ -28,7 +28,7 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 ### Play it
 
 * **Canvas keyboard** with velocity by touch/pointer, computer-keyboard playing
-  (`a w s e d f t g y h u j k`, `z`/`x` for octave) and multi-touch chords.
+  (`a w s e d f t g y h u j k o l p`, `z`/`x` for octave) and multi-touch chords.
 * **8×8 pads** with scales/roots, step toggling, note entry, piano-roll layout and
   mixer functions — mirrored live from the hardware surface.
 * **Launchpad X and original Launchpad (MK1)**, hardware-first:

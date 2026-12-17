@@ -35,8 +35,13 @@ export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage |
   const k = p.key.toLowerCase()
   if (k === "escape") {
     if (model.sheet._tag !== "Closed") return AppMessage.ShortcutCloseSheet()
+    if (model.browserOverlay._tag !== "Closed") return AppMessage.ClickedCloseBrowserOverlay()
+    if (model.mixerOpen) return AppMessage.ClickedCloseMixer()
+    if (model.snapshot._tag !== "Closed") return AppMessage.ClickedCloseSnapshots()
     if (model.healthOpen) return AppMessage.ClickedCloseHealth()
     if (model.setlistOpen) return AppMessage.ClickedCloseSetlist()
+    if (model.seqSceneDialog._tag === "Rename") return AppMessage.ClickedSeqSceneRenameCancel()
+    if (model.seqSceneDialog._tag === "ConfirmRemove") return AppMessage.ClickedSeqSceneRemoveCancel()
     return undefined
   }
   if (p.code === "Space") {

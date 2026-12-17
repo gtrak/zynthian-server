@@ -697,6 +697,10 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "SeqPollFailed": {
+      // Scene mutations/loads change the polled scene; a failure that belongs to
+      // a stale scene or arrives mid-mutation must not surface as an error.
+      if (model.seq.scenesBusy) return noCmd(model)
+      if (msg.phrase !== undefined && msg.phrase !== model.seqScene) return noCmd(model)
       return noCmd({ ...model, seq: seqPollFailed(model.seq, msg.message) })
     }
 
@@ -2064,11 +2068,17 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "ClickedSeqPlay": {
       if (model.seqScene === 0) {
         const tr = model.seq.playing ? seqStop(model.seq) : seqStart(model.seq)
-        return [ { ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request })) ]
+        const seq = { ...tr.seq, queuedScene: null }
+        return [{ ...model, seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
       }
       // Non-default scenes launch/stop through the phrase-aware scene routes.
-      const seq = model.seq.playing ? seqSceneStop(model.seq) : seqSceneStart(model.seq)
-      if (seq === model.seq) return noCmd(model)
+      const next = model.seq.playing ? seqSceneStop(model.seq) : seqSceneStart(model.seq)
+      if (next === model.seq) {
+        return model.seq.queuedScene === null
+          ? noCmd(model)
+          : noCmd({ ...model, seq: { ...model.seq, queuedScene: null } })
+      }
+      const seq = { ...next, queuedScene: null }
       const cmd: CoreCmd = model.seq.playing
         ? { _tag: "SeqSceneStop" }
         : { _tag: "SeqScenePlay", index: model.seqScene }
@@ -2146,14 +2156,26 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
 
     // ---- sequencer v2: scenes, history, timing -----------------------------
     case "ClickedSeqScene": {
-      if (model.seq.scenesBusy || model.seq.pending > 0) return noCmd(model)
       const index = seqSceneIndex(model.seq.scenes, msg.index)
+      // A scene load is already in flight: queue the latest request and load it
+      // when that round trip settles (rapid scene tapping stays deterministic).
+      if (model.seq.sceneLoading) {
+        return noCmd({ ...model, seq: { ...model.seq, queuedScene: index } })
+      }
+      if (model.seq.scenesBusy || model.seq.pending > 0) return noCmd(model)
       return [
         {
           ...model,
           seqScene: index,
           seqSceneDialog: { _tag: "None" },
-          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+          seq: {
+            ...model.seq,
+            scenesBusy: true,
+            sceneLoading: true,
+            queuedScene: null,
+            sceneError: null,
+            sceneNotice: null,
+          },
         },
         [{ _tag: "SeqSceneLoad", index }],
       ]
@@ -2173,7 +2195,14 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         {
           ...model,
           seqSceneDialog: { _tag: "None" },
-          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+          seq: {
+            ...model.seq,
+            scenesBusy: true,
+            sceneLoading: false,
+            queuedScene: null,
+            sceneError: null,
+            sceneNotice: null,
+          },
         },
         [{ _tag: "SeqSceneAdd", name: null }],
       ]
@@ -2185,7 +2214,14 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         {
           ...model,
           seqSceneDialog: { _tag: "None" },
-          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+          seq: {
+            ...model.seq,
+            scenesBusy: true,
+            sceneLoading: false,
+            queuedScene: null,
+            sceneError: null,
+            sceneNotice: null,
+          },
         },
         [{ _tag: "SeqSceneDuplicate", index: model.seqScene, name: null }],
       ]
@@ -2228,7 +2264,14 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       return [
         {
           ...model,
-          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+          seq: {
+            ...model.seq,
+            scenesBusy: true,
+            sceneLoading: false,
+            queuedScene: null,
+            sceneError: null,
+            sceneNotice: null,
+          },
         },
         [{ _tag: "SeqSceneRename", index: dialog.index, name }],
       ]
@@ -2261,7 +2304,14 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         {
           ...model,
           seqSceneDialog: { _tag: "None" },
-          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+          seq: {
+            ...model.seq,
+            scenesBusy: true,
+            sceneLoading: false,
+            queuedScene: null,
+            sceneError: null,
+            sceneNotice: null,
+          },
         },
         [{ _tag: "SeqSceneRemove", index }],
       ]
@@ -2273,8 +2323,13 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "ClickedSeqScenePlay": {
-      const seq = model.seq.playing ? seqSceneStop(model.seq) : seqSceneStart(model.seq)
-      if (seq === model.seq) return noCmd(model)
+      const next = model.seq.playing ? seqSceneStop(model.seq) : seqSceneStart(model.seq)
+      if (next === model.seq) {
+        return model.seq.queuedScene === null
+          ? noCmd(model)
+          : noCmd({ ...model, seq: { ...model.seq, queuedScene: null } })
+      }
+      const seq = { ...next, queuedScene: null }
       const cmd: CoreCmd = model.seq.playing
         ? { _tag: "SeqSceneStop" }
         : { _tag: "SeqScenePlay", index: model.seqScene }
@@ -2341,7 +2396,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         {
           ...model,
           seqScene: selected,
-          seq: { ...seq, scenesBusy: true },
+          seq: { ...seq, scenesBusy: true, sceneLoading: true, queuedScene: null },
         },
         [{ _tag: "SeqSceneLoad", index: selected }],
       ]
@@ -2354,25 +2409,46 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "SeqSceneLoaded": {
       if (msg.state.phrase !== model.seqScene) return noCmd(model)
       const applied = applySeqState(model.seq, msg.state, decksOf(model))
-      return noCmd({
-        ...model,
-        seq: {
-          ...applied,
-          scenes: applied.scenes.map((s) =>
-            s.index === model.seqScene ? { ...s, playing: msg.state.playing } : s,
-          ),
-          scenesBusy: false,
-          sceneError: null,
-          error: null,
-        },
-      })
+      const loaded = {
+        ...applied,
+        scenes: applied.scenes.map((s) =>
+          s.index === model.seqScene ? { ...s, playing: msg.state.playing } : s,
+        ),
+        scenesBusy: false,
+        sceneLoading: false,
+        queuedScene: null,
+        sceneError: null,
+        error: null,
+      }
+      const queued = model.seq.queuedScene
+      if (queued !== null) {
+        const index = seqSceneIndex(loaded.scenes, queued)
+        if (index !== model.seqScene) {
+          return [
+            {
+              ...model,
+              seqScene: index,
+              seqSceneDialog: { _tag: "None" },
+              seq: { ...loaded, scenesBusy: true, sceneLoading: true },
+            },
+            [{ _tag: "SeqSceneLoad", index }],
+          ]
+        }
+      }
+      return noCmd({ ...model, seq: loaded })
     }
 
     case "SeqSceneLoadFailed": {
       if (msg.index !== model.seqScene) return noCmd(model)
       return noCmd({
         ...model,
-        seq: { ...model.seq, scenesBusy: false, sceneError: msg.message },
+        seq: {
+          ...model.seq,
+          scenesBusy: false,
+          sceneLoading: false,
+          queuedScene: null,
+          sceneError: msg.message,
+        },
       })
     }
 
@@ -2380,6 +2456,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       const seq = {
         ...applySeqScenes(model.seq, msg.scenes),
         scenesBusy: true,
+        sceneLoading: true,
+        queuedScene: null,
         sceneNotice: "scene added",
       }
       return [
@@ -2392,6 +2470,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       const seq = {
         ...applySeqScenes(model.seq, msg.scenes),
         scenesBusy: true,
+        sceneLoading: true,
+        queuedScene: null,
         sceneNotice: "scene duplicated",
       }
       return [
@@ -2404,6 +2484,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       const seq = {
         ...applySeqScenes(model.seq, msg.scenes),
         scenesBusy: false,
+        sceneLoading: false,
+        queuedScene: null,
         sceneNotice: `renamed to “${msg.name}”`,
       }
       return noCmd({ ...model, seqSceneDialog: { _tag: "None" }, seq })
@@ -2413,6 +2495,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       const base = {
         ...applySeqScenes(model.seq, msg.scenes),
         scenesBusy: false,
+        sceneLoading: false,
+        queuedScene: null,
         sceneNotice: "scene removed",
         playing: false,
         step: 0,
@@ -2425,7 +2509,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
             ...model,
             seqScene: selected,
             seqSceneDialog: { _tag: "None" },
-            seq: { ...base, scenesBusy: true },
+            seq: { ...base, scenesBusy: true, sceneLoading: true },
           },
           [{ _tag: "SeqSceneLoad", index: selected }],
         ]
@@ -2458,6 +2542,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         seq: {
           ...model.seq,
           scenesBusy: false,
+          sceneLoading: false,
+          queuedScene: null,
           sceneError: msg.message,
           sceneNotice: null,
         },
@@ -2739,7 +2825,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         arrangement,
         playing: msg.view.playing,
         step: 0,
-        ...(targetScene !== null ? { scenesBusy: true } : {}),
+        queuedScene: null,
+        ...(targetScene !== null ? { scenesBusy: true, sceneLoading: true } : {}),
       }
       const cmds: CoreCmd[] =
         targetScene !== null ? [{ _tag: "SeqSceneLoad", index: targetScene }] : []
@@ -2790,7 +2877,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         (model.seq.scenes.length === 0 || model.seq.scenes.some((s) => s.index === phrase))
       if (canSelect && phrase !== null && phrase !== seqScene) {
         seqScene = phrase
-        nextSeq = { ...nextSeq, scenesBusy: true }
+        nextSeq = { ...nextSeq, scenesBusy: true, sceneLoading: true, queuedScene: null }
         cmds.push({ _tag: "SeqSceneLoad", index: phrase })
       }
       return [{ ...model, seqScene, seq: nextSeq }, cmds]

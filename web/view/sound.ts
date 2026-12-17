@@ -56,7 +56,12 @@ const enginesPane = (h: H, model: AppModel, deck: Deck, hasSynth: boolean) => {
   nodes.push(
     h.input
       .class("search")
-      .attrs({ type: "search", placeholder: "search instruments…", autocomplete: "off" })
+      .attrs({
+        type: "search",
+        placeholder: "search instruments…",
+        "aria-label": "search instruments",
+        autocomplete: "off",
+      })
       .value(query)
       .on("input", ({ value }) => AppMessage.UpdatedSoundEngineQuery({ query: value })),
     h.div.class("m-engine-list").children(
@@ -217,7 +222,12 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
         ),
         h.input
           .class("search")
-          .attrs({ type: "search", placeholder: "search presets…", autocomplete: "off" })
+          .attrs({
+            type: "search",
+            placeholder: "search presets…",
+            "aria-label": "search presets",
+            autocomplete: "off",
+          })
           .value(st.query)
           .on("input", ({ value }) => AppMessage.UpdatedSoundPresetQuery({ query: value })),
       ),
@@ -248,7 +258,12 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
       : null,
     h.input
       .class("search")
-      .attrs({ type: "search", placeholder: "search presets…", autocomplete: "off" })
+      .attrs({
+        type: "search",
+        placeholder: "search presets…",
+        "aria-label": "search presets",
+        autocomplete: "off",
+      })
       .value(st.query)
       .on("input", ({ value }) => AppMessage.UpdatedSoundPresetQuery({ query: value })),
     ...(favoritesNodes(h, model) as never[]),
@@ -447,7 +462,12 @@ const fxPane = (h: H, model: AppModel): unknown[] => {
     boxChildren.push(
       h.input
         .class("search")
-        .attrs({ type: "search", placeholder: "search effects…", autocomplete: "off" })
+        .attrs({
+          type: "search",
+          placeholder: "search effects…",
+          "aria-label": "search effects",
+          autocomplete: "off",
+        })
         .value(query)
         .on("input", ({ value }) => AppMessage.UpdatedFxQuery({ query: value })),
       h.div.class("m-col").style({ maxHeight: "45vh", overflow: "auto" }).children(
