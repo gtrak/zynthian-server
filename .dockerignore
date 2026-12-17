@@ -1,0 +1,8 @@
+# Keep the simulator image build context small: the image only needs
+# ops/integration/simulator/server.py and the built public/ directory.
+.git
+.agents
+target
+addons
+vendor
+node_modules

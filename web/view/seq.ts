@@ -11,7 +11,9 @@ import {
   SEQ_HINT,
   SEQ_RECORD_COUNTIN_CHOICES,
   SEQ_RECORD_QUANTIZE_CHOICES,
+  SEQ_ROLL_HINT,
   laneForDeck,
+  noteCovering,
   notesAt,
   seqArrangementStatusText,
   seqLengthChoices,
@@ -19,8 +21,11 @@ import {
   seqTimingFieldText,
   stepsFor,
 } from "../core/sequencer.js"
+import { SEQ_ROLL_DURATIONS } from "../core/prefs.js"
 import { isCompactViewport } from "../core/navigation.js"
 import { FocusInputMount } from "../mounts/focus.js"
+import { RollDragMount, rollDragEventToMessage } from "../mounts/roll.js"
+import { Mount } from "effect/ui"
 
 type H = Html.H<AppMessage>
 
@@ -134,11 +139,33 @@ const toolbar = (
   focus: Deck | null,
   steps: number,
   choices: ReadonlyArray<number>,
-  compact: boolean,
 ) => {
   const busy = model.seq.scenesBusy
   const busyOrPending = busy || model.seq.pending > 0
   const canUndo = focus !== null && !busyOrPending
+  const roll = model.seqView === "roll"
+  const clearTitle = roll
+    ? model.seqClearArmed
+      ? "confirm clear deck (tap again)"
+      : "clear deck pattern"
+    : model.seqClearArmed
+      ? "confirm clear (tap again)"
+      : "clear pattern"
+  const clearAria = roll
+    ? model.seqClearArmed
+      ? "confirm clear deck"
+      : "clear deck"
+    : model.seqClearArmed
+      ? "confirm clear"
+      : "clear pattern"
+  const clearText = roll
+    ? model.seqClearArmed
+      ? "confirm clear deck?"
+      : "clear deck"
+    : model.seqClearArmed
+      ? "confirm clear?"
+      : "clear"
+  const hint = roll ? SEQ_ROLL_HINT : SEQ_HINT
   return h.header.class("seq-toolbar").children(
     h.button
       .id("seq-close")
@@ -218,10 +245,14 @@ const toolbar = (
       .children("redo"),
     h.button
       .id("seq-clear")
-      .class("btn", compact && model.seqClearArmed && "danger")
-      .attrs({ type: "button", title: "clear pattern" })
+      .class("btn", model.seqClearArmed && "danger")
+      .attrs({
+        type: "button",
+        title: clearTitle,
+        "aria-label": clearAria,
+      })
       .on("click", () => AppMessage.ClickedSeqClear())
-      .children(compact && model.seqClearArmed ? "confirm clear?" : "clear"),
+      .children(clearText),
     h.button
       .id("seq-timing-btn")
       .class("btn", model.seqTimingOpen && "on")
@@ -239,7 +270,7 @@ const toolbar = (
     h.span
       .id("seq-hint")
       .class("hint", model.seq.error !== null && "seq-hint-err")
-      .children(model.seq.error !== null ? `engine unavailable — ${model.seq.error}` : SEQ_HINT),
+      .children(model.seq.error !== null ? `engine unavailable — ${model.seq.error}` : hint),
   )
 }
 
@@ -614,6 +645,66 @@ const arrangementPanel = (h: H, model: AppModel) => {
   )
 }
 
+const rollTools = (h: H, model: AppModel, low: number, high: number) => {
+  const durations = SEQ_ROLL_DURATIONS.includes(model.seq.rollDuration)
+    ? SEQ_ROLL_DURATIONS
+    : [...SEQ_ROLL_DURATIONS, model.seq.rollDuration].sort((a, b) => a - b)
+  const durationText = String(model.seq.rollDuration)
+  return h.div.class("seq-roll-tools").children(
+    h.button
+      .id("seq-roll-oct-down")
+      .class("btn tiny")
+      .attrs({ type: "button", title: "pitch octave down", "aria-label": "pitch octave down" })
+      .on("click", () => AppMessage.ClickedOctaveShift({ delta: -12 }))
+      .children("− oct"),
+    h.span
+      .id("seq-roll-range")
+      .class("seq-roll-range")
+      .children(`${noteLabel(low)}–${noteLabel(high)}`),
+    h.button
+      .id("seq-roll-oct-up")
+      .class("btn tiny")
+      .attrs({ type: "button", title: "pitch octave up", "aria-label": "pitch octave up" })
+      .on("click", () => AppMessage.ClickedOctaveShift({ delta: 12 }))
+      .children("+ oct"),
+    h.label.class("seq-roll-field").children(
+      "vel ",
+      h.input
+        .id("seq-roll-velocity")
+        .attrs({
+          type: "number",
+          min: "1",
+          max: "127",
+          step: "1",
+          title: "velocity for new notes",
+          "aria-label": "note velocity",
+          inputmode: "numeric",
+        })
+        .value(String(model.seq.rollVelocity))
+        .on("input", ({ value }) => AppMessage.UpdatedSeqRollVelocity({ value }))
+        .on("change", ({ value }) => AppMessage.UpdatedSeqRollVelocity({ value })),
+    ),
+    h.label.class("seq-roll-field").children(
+      "gate ",
+      h.select
+        .id("seq-roll-gate")
+        .attrs({ title: "note length (steps)", "aria-label": "note length (steps)" })
+        .value(durationText)
+        .on("change", ({ value }) =>
+          AppMessage.UpdatedSeqRollDuration({ value: Number(value) }),
+        )
+        .children(
+          durations.map((n) =>
+            h.option
+              .attrs({ value: String(n) })
+              .selected(String(n) === durationText)
+              .children(n === 1 ? "1 step" : `${n} steps`),
+          ),
+        ),
+    ),
+  )
+}
+
 const deckCells = (h: H, model: AppModel, deck: Deck, cols: number, lane: SeqLane) => {
   const nodes = [
     h.div.class("seq-row-head").children(
@@ -671,12 +762,14 @@ export const seqNode = (h: H, model: AppModel) => {
   const selectedScene = scenes.find((s) => s.index === model.seqScene)
   const selectedName = selectedScene?.name ?? `Scene ${model.seqScene + 1}`
 
+  const rollLow = Math.max(0, model.octave - 12)
+  const rollHigh = Math.min(127, model.octave + 24)
   const gridChildren: unknown[] = []
   if (ds.length === 0) {
     gridChildren.push(h.div.class("hint").children("add a deck to start a pattern"))
   } else if (roll && focus !== null) {
-    const low = Math.max(0, model.octave - 12)
-    const high = Math.min(127, model.octave + 24)
+    const low = rollLow
+    const high = rollHigh
     const lane = laneForDeck(model.seq, ds, focus.id).lane
     const nodes: unknown[] = []
     for (let note = high; note >= low; note--) {
@@ -685,13 +778,25 @@ export const seqNode = (h: H, model: AppModel) => {
         h.div.class("roll-key", black && "black").children(rollKeyLabel(note)),
       )
       for (let step = 0; step < steps; step++) {
-        const on = notesAt(lane, step).includes(note)
+        const covering = noteCovering(lane, step, note)
+        const start = covering !== null && covering.step === step
+        const tail = covering !== null && covering.step < step
+        const covered = covering !== null
         const playing = model.seq.playing && model.seq.step === step
+        const ariaLabel =
+          covering !== null
+            ? `${deckTitle(focus)} step ${step + 1} note ${noteLabel(note)} ${start ? "start on" : "tail on"} velocity ${covering.velocity} duration ${covering.duration}`
+            : `${deckTitle(focus)} step ${step + 1} note ${noteLabel(note)} off · new note velocity ${model.seq.rollVelocity} duration ${model.seq.rollDuration}`
+        const title =
+          covering !== null
+            ? `${noteLabel(note)} · step ${step + 1} · ${start ? "note" : `tail of step ${covering.step + 1}`} · velocity ${covering.velocity} · duration ${covering.duration}`
+            : `${noteLabel(note)} · step ${step + 1} · empty · paints velocity ${model.seq.rollVelocity}, duration ${model.seq.rollDuration}`
         nodes.push(
           h.button
             .class(
               "roll-cell",
-              on && "on",
+              start && "on",
+              tail && "tail",
               black && "black",
               step % 4 === 0 && "beat",
               playing && "playing",
@@ -700,11 +805,39 @@ export const seqNode = (h: H, model: AppModel) => {
               type: "button",
               "data-step": String(step),
               "data-note": String(note),
-              "aria-label": `${deckTitle(focus)} step ${step + 1} note ${rollKeyLabel(note)} ${on ? "on" : "off"}`,
-              "aria-pressed": `${on}`,
+              "data-start": covering !== null ? String(covering.step) : undefined,
+              "aria-label": ariaLabel,
+              "aria-pressed": `${covered}`,
+              title,
             })
-            .on("click", () =>
-              AppMessage.ClickedSeqRollCell({ deckId: focus.id, step, note }),
+            .on(
+              "pointerdown",
+              ({ pointerId }) =>
+                AppMessage.SeqRollDragStart({ deckId: focus.id, step, note, pointerId }),
+              { preventDefault: true },
+            )
+            .on("pointerenter", ({ pointerId }) =>
+              model.seq.rollDrag !== null && model.seq.rollDrag.pointerId === pointerId
+                ? AppMessage.SeqRollDragEnter({ deckId: focus.id, step, note, pointerId })
+                : undefined,
+            )
+            .on("pointerup", ({ pointerId }) =>
+              model.seq.rollDrag !== null && model.seq.rollDrag.pointerId === pointerId
+                ? AppMessage.SeqRollDragEnd({ pointerId })
+                : undefined,
+            )
+            .on("pointercancel", ({ pointerId }) =>
+              model.seq.rollDrag !== null && model.seq.rollDrag.pointerId === pointerId
+                ? AppMessage.SeqRollDragEnd({ pointerId })
+                : undefined,
+            )
+            .on(
+              "keydown",
+              ({ key, repeat }) =>
+                !repeat && (key === "Enter" || key === " ")
+                  ? AppMessage.ClickedSeqRollCell({ deckId: focus.id, step, note })
+                  : undefined,
+              { preventDefault: true },
             ),
         )
       }
@@ -724,6 +857,12 @@ export const seqNode = (h: H, model: AppModel) => {
         .class("seq-grid roll")
         .style({ gridTemplateColumns: `44px repeat(${steps}, ${compact ? 40 : 30}px)` })
         .children(...(gridChildren as never[]))
+        .onMount(
+          (focus !== null
+            ? RollDragMount({ deckId: focus.id })
+            : RollDragMount({ deckId: 0 })
+          ).pipe(Mount.map(rollDragEventToMessage)),
+        )
     : h.div
         .id("seq-grid")
         .class("seq-grid")
@@ -742,12 +881,13 @@ export const seqNode = (h: H, model: AppModel) => {
       h.span.class("spacer"),
       h.span.class("seq-editor-deck").children(focus !== null ? deckTitle(focus) : "no deck focused"),
       h.span.class("seq-editor-view").children(roll && focus !== null ? "piano roll" : "steps"),
+      roll ? rollTools(h, model, rollLow, rollHigh) : null,
     ),
     h.div.class("seq-grid-scroll").children(grid),
   )
 
   return h.section.id("seq").class("seq-workspace").children(
-    toolbar(h, model, focus, steps, choices, compact),
+    toolbar(h, model, focus, steps, choices),
     timingPanel(h, model),
     h.div.class("seq-body").children(
       h.aside.class("seq-rail").children(sceneBar(h, model), arrangementPanel(h, model)),

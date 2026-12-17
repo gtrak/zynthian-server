@@ -4,9 +4,11 @@ import { AppMessage } from "../domain/messages.js"
 import { makeLpSet, type CoreCmd } from "../domain/commands.js"
 import { update } from "../core/update.js"
 import { keyDownMessage } from "../core/shortcuts.js"
+import { decksOf } from "../core/decks.js"
+import { laneOr } from "../core/sequencer.js"
 import { hitSurface, padCenter, padGeom, topCenter } from "../core/canvas.js"
 import { mtabOfModel } from "../core/selectors.js"
-import { baseModel, bootstrappedMsg, deck, seqStateFixture } from "./fixtures.js"
+import { baseModel, bootstrappedMsg, deck, seqScenesFixture, seqStateFixture } from "./fixtures.js"
 
 const tags = (cmds: ReadonlyArray<CoreCmd>) => cmds.map((c) => c._tag)
 const step = (m: AppModel, msg: AppMessage) => update(m, msg)
@@ -45,7 +47,12 @@ describe("bootstrap and polling", () => {
       audioListeners: 0,
       devices: m.bridgeDevices,
       ports: [],
-      zynthian: { chains: [deck(0, "Main", null, null, null), deck(3, "RipplerX", 1, "RipplerX", "Bells")], devices: [] },
+      zynthian: {
+        chains: [deck(0, "Main", null, null, null), deck(3, "RipplerX", 1, "RipplerX", "Bells")],
+        devices: [],
+        ts: 0,
+        activeChainId: null,
+      },
     }
     const [m2] = step(m, AppMessage.StatePolled({ state }))
     expect(m2.focusDeckId).toBe(3)
@@ -587,7 +594,7 @@ describe("sequencer UI transitions", () => {
     expect(cell.seq.pending).toBe(1)
     const [roll, rc] = step(m, AppMessage.ClickedSeqRollCell({ deckId: 2, step: 2, note: 70 }))
     expect(rc[0]).toEqual({ _tag: "SeqEdit", request: { _tag: "NoteAdd", phrase: 0, chan: 0, step: 2, note: 70, velocity: 100, duration: 1 } })
-    // compact clear is two-step with cancellation timer
+    // clear is two-step on every viewport: the first click only arms the button
     const c = compact(baseModel())
     const [armed, ac] = step(c, AppMessage.ClickedSeqClear())
     expect(armed.seqClearArmed).toBe(true)
@@ -596,8 +603,13 @@ describe("sequencer UI transitions", () => {
     const [cleared, clc] = step(armed, AppMessage.ClickedSeqClear())
     expect(cleared.seqClearArmed).toBe(false)
     expect(clc).toEqual([{ _tag: "SeqEdit", request: { _tag: "Clear", phrase: 0, chan: null } }])
-    // desktop clear is immediate
-    const [deskClear, dc] = step(m, AppMessage.ClickedSeqClear())
+    // desktop clear arms on the first click and clears on the second
+    const [deskArmed, deskArmCmds] = step(m, AppMessage.ClickedSeqClear())
+    expect(deskArmed.seqClearArmed).toBe(true)
+    expect(deskArmCmds).toEqual([])
+    expect(deskArmed.seq.pending).toBe(m.seq.pending)
+    expect(step(deskArmed, AppMessage.SeqClearTimerElapsed())[0].seqClearArmed).toBe(false)
+    const [deskClear, dc] = step(deskArmed, AppMessage.ClickedSeqClear())
     expect(deskClear.seqClearArmed).toBe(false)
     expect(dc).toEqual([{ _tag: "SeqEdit", request: { _tag: "Clear", phrase: 0, chan: null } }])
   })
@@ -703,6 +715,221 @@ describe("sequencer UI transitions", () => {
     const [editFail] = step(started, AppMessage.SeqEditFailed({ message: "rejected" }))
     expect(editFail.seq.pending).toBe(0)
     expect(editFail.seq.error).toBe("rejected")
+  })
+})
+
+describe("sequencer roll editor (issue 024)", () => {
+  test("roll drag start/enter queue note edits, stay idempotent and end on release/blur", () => {
+    const base = baseModel()
+    const m: AppModel = {
+      ...base,
+      seq: { ...base.seq, rollVelocity: 110, rollDuration: 4 },
+    }
+    const [started, startCmds] = step(
+      m,
+      AppMessage.SeqRollDragStart({ deckId: 2, step: 0, note: 60, pointerId: 5 }),
+    )
+    expect(startCmds).toEqual([
+      {
+        _tag: "SeqEdit",
+        request: {
+          _tag: "NoteAdd",
+          phrase: 0,
+          chan: 0,
+          step: 0,
+          note: 60,
+          velocity: 110,
+          duration: 4,
+        },
+      },
+    ])
+    expect(started.seq.pending).toBe(1)
+    expect(started.seq.rollDrag).toEqual({ deckId: 2, pointerId: 5, mode: "paint" })
+
+    // Same cell, covered tail, wrong pointer or wrong deck: no request, no pending change.
+    expect(
+      step(started, AppMessage.SeqRollDragEnter({ deckId: 2, step: 0, note: 60, pointerId: 5 })),
+    ).toEqual([started, []])
+    expect(
+      step(started, AppMessage.SeqRollDragEnter({ deckId: 2, step: 2, note: 60, pointerId: 5 })),
+    ).toEqual([started, []])
+    expect(
+      step(started, AppMessage.SeqRollDragEnter({ deckId: 2, step: 4, note: 62, pointerId: 6 })),
+    ).toEqual([started, []])
+    expect(
+      step(started, AppMessage.SeqRollDragEnter({ deckId: 3, step: 4, note: 62, pointerId: 5 })),
+    ).toEqual([started, []])
+
+    const [extended, extendCmds] = step(
+      started,
+      AppMessage.SeqRollDragEnter({ deckId: 2, step: 4, note: 63, pointerId: 5 }),
+    )
+    expect(extendCmds).toEqual([
+      {
+        _tag: "SeqEdit",
+        request: {
+          _tag: "NoteAdd",
+          phrase: 0,
+          chan: 0,
+          step: 4,
+          note: 63,
+          velocity: 110,
+          duration: 4,
+        },
+      },
+    ])
+    expect(extended.seq.pending).toBe(2)
+
+    // Starting a drag on a covered tail switches to erase mode and removes the owner at its start.
+    const [erasing, eraseCmds] = step(
+      started,
+      AppMessage.SeqRollDragStart({ deckId: 2, step: 2, note: 60, pointerId: 6 }),
+    )
+    expect(erasing.seq.rollDrag).toEqual({ deckId: 2, pointerId: 6, mode: "erase" })
+    expect(eraseCmds).toEqual([
+      {
+        _tag: "SeqEdit",
+        request: { _tag: "NoteRemove", phrase: 0, chan: 0, step: 0, note: 60 },
+      },
+    ])
+    expect(erasing.seq.pending).toBe(2)
+    expect(
+      step(erasing, AppMessage.SeqRollDragEnter({ deckId: 2, step: 2, note: 60, pointerId: 6 })),
+    ).toEqual([erasing, []])
+
+    // Wrong pointer end keeps the drag; the matching pointer clears it.
+    expect(step(started, AppMessage.SeqRollDragEnd({ pointerId: 99 }))).toEqual([started, []])
+    const [ended, endCmds] = step(started, AppMessage.SeqRollDragEnd({ pointerId: 5 }))
+    expect(ended.seq.rollDrag).toBeNull()
+    expect(endCmds).toEqual([])
+
+    // Window blur clears stale drag state.
+    const [blurred, blurCmds] = step(started, AppMessage.WindowBlurred())
+    expect(blurred.seq.rollDrag).toBeNull()
+    expect(blurCmds).toEqual([])
+
+    // Drag start is ignored while scene mutations are in flight.
+    const busy: AppModel = { ...m, seq: { ...m.seq, scenesBusy: true } }
+    expect(
+      step(busy, AppMessage.SeqRollDragStart({ deckId: 2, step: 0, note: 60, pointerId: 5 })),
+    ).toEqual([busy, []])
+  })
+
+  test("roll velocity and gate messages clamp/validate, save prefs and feed new notes", () => {
+    const m = baseModel()
+    const [v, vc] = step(m, AppMessage.UpdatedSeqRollVelocity({ value: "110" }))
+    expect(v.seq.rollVelocity).toBe(110)
+    expect(vc).toEqual([{ _tag: "SavePref", key: "seqRollVelocity", value: "110" }])
+
+    const [hi, hic] = step(m, AppMessage.UpdatedSeqRollVelocity({ value: "999" }))
+    expect(hi.seq.rollVelocity).toBe(127)
+    expect(hic).toEqual([{ _tag: "SavePref", key: "seqRollVelocity", value: "127" }])
+    const [lo] = step(m, AppMessage.UpdatedSeqRollVelocity({ value: "0" }))
+    expect(lo.seq.rollVelocity).toBe(1)
+    expect(step(m, AppMessage.UpdatedSeqRollVelocity({ value: "abc" }))).toEqual([m, []])
+    expect(step(m, AppMessage.UpdatedSeqRollVelocity({ value: "" }))).toEqual([m, []])
+    expect(step(m, AppMessage.UpdatedSeqRollVelocity({ value: "100" }))).toEqual([m, []])
+
+    const [d, dc] = step(m, AppMessage.UpdatedSeqRollDuration({ value: 4 }))
+    expect(d.seq.rollDuration).toBe(4)
+    expect(dc).toEqual([{ _tag: "SavePref", key: "seqRollDuration", value: "4" }])
+    expect(step(m, AppMessage.UpdatedSeqRollDuration({ value: 3 }))).toEqual([m, []])
+    expect(step(m, AppMessage.UpdatedSeqRollDuration({ value: 1 }))).toEqual([m, []])
+
+    // New roll and step notes use the changed defaults.
+    const [roll, rc] = step(v, AppMessage.ClickedSeqRollCell({ deckId: 2, step: 2, note: 70 }))
+    expect(rc[0]).toEqual({
+      _tag: "SeqEdit",
+      request: {
+        _tag: "NoteAdd",
+        phrase: 0,
+        chan: 0,
+        step: 2,
+        note: 70,
+        velocity: 110,
+        duration: 1,
+      },
+    })
+    expect(roll.seq.pending).toBe(1)
+    const withGate: AppModel = { ...v, seq: { ...v.seq, rollDuration: 4 } }
+    const [, stepCmds] = step(withGate, AppMessage.ClickedSeqCell({ deckId: 2, step: 0 }))
+    expect(stepCmds[0]).toEqual({
+      _tag: "SeqEdit",
+      request: {
+        _tag: "NoteAdd",
+        phrase: 0,
+        chan: 0,
+        step: 0,
+        note: 60,
+        velocity: 110,
+        duration: 4,
+      },
+    })
+  })
+
+  test("clear clears the focused lane in roll view and all lanes in steps view", () => {
+    const m = baseModel()
+    const add = (cur: AppModel, deckId: number, stepNo: number, note: number): AppModel =>
+      step(cur, AppMessage.ClickedSeqRollCell({ deckId, step: stepNo, note }))[0]
+    const withNotes = add(add(m, 2, 0, 60), 3, 2, 65)
+    expect(laneOr(withNotes.seq, decksOf(withNotes), 0).notes).toEqual([{ step: 0, notes: [60] }])
+    expect(laneOr(withNotes.seq, decksOf(withNotes), 1).notes).toEqual([{ step: 2, notes: [65] }])
+
+    const roll: AppModel = { ...withNotes, seqView: "roll" }
+    const [armed, armCmds] = step(roll, AppMessage.ClickedSeqClear())
+    expect(armed.seqClearArmed).toBe(true)
+    expect(armCmds).toEqual([])
+    const [cleared, clearCmds] = step(armed, AppMessage.ClickedSeqClear())
+    expect(cleared.seqClearArmed).toBe(false)
+    expect(clearCmds).toEqual([
+      { _tag: "SeqEdit", request: { _tag: "Clear", phrase: 0, chan: 0 } },
+    ])
+    expect(laneOr(cleared.seq, decksOf(cleared), 0).notes).toEqual([])
+    expect(laneOr(cleared.seq, decksOf(cleared), 1).notes).toEqual([{ step: 2, notes: [65] }])
+
+    const stepsView: AppModel = { ...withNotes, seqView: "steps" }
+    const [stepsArmed, stepsArmCmds] = step(stepsView, AppMessage.ClickedSeqClear())
+    expect(stepsArmCmds).toEqual([])
+    const [stepsCleared, stepsCmds] = step(stepsArmed, AppMessage.ClickedSeqClear())
+    expect(stepsCmds).toEqual([
+      { _tag: "SeqEdit", request: { _tag: "Clear", phrase: 0, chan: null } },
+    ])
+    expect(laneOr(stepsCleared.seq, decksOf(stepsCleared), 0).notes).toEqual([])
+    expect(laneOr(stepsCleared.seq, decksOf(stepsCleared), 1).notes).toEqual([])
+  })
+
+  test("view, scene and route changes reset clear arming and roll drag state", () => {
+    const base = baseModel()
+    const dragging: AppModel = {
+      ...base,
+      seqClearArmed: true,
+      seq: {
+        ...base.seq,
+        scenes: seqScenesFixture(),
+        rollDrag: { deckId: 2, pointerId: 5, mode: "paint" },
+      },
+    }
+
+    const [viewChanged, viewCmds] = step(dragging, AppMessage.ClickedSeqView({ view: "roll" }))
+    expect(viewChanged.seqView).toBe("roll")
+    expect(viewChanged.seqClearArmed).toBe(false)
+    expect(viewChanged.seq.rollDrag).toBeNull()
+    expect(viewCmds).toEqual([{ _tag: "SavePref", key: "seqView", value: "roll" }])
+
+    const [sceneChanged, sceneCmds] = step(dragging, AppMessage.ClickedSeqScene({ index: 1 }))
+    expect(sceneChanged.seqScene).toBe(1)
+    expect(sceneChanged.seqClearArmed).toBe(false)
+    expect(sceneChanged.seq.rollDrag).toBeNull()
+    expect(sceneCmds).toEqual([{ _tag: "SeqSceneLoad", index: 1 }])
+
+    const [loaded] = step(dragging, AppMessage.SeqSceneLoaded({ state: seqStateFixture({ phrase: 0 }) }))
+    expect(loaded.seqClearArmed).toBe(false)
+    expect(loaded.seq.rollDrag).toBeNull()
+
+    const onSeq: AppModel = { ...dragging, location: { ...base.location, hash: "#/seq" } }
+    const [left] = step(onSeq, AppMessage.ClickedNavTab({ tab: "play" }))
+    expect(left.seqClearArmed).toBe(false)
+    expect(left.seq.rollDrag).toBeNull()
   })
 })
 

@@ -745,6 +745,15 @@ fn detect_mpk_devices(all: &[midi::MidiDevice], z: &Value) -> Vec<DetectedMpk> {
 // ---------------------------------------------------------------------------
 // View builder (pure; unit-tested against synthetic snapshots)
 
+/// Bump the view revision.  Every render stamps the next revision into the
+/// view JSON, so a snapshot polled from `/api/mpk/state` before an action
+/// always carries a strictly smaller `rev` than the action's reply; the UI
+/// uses that to discard out-of-order polls.
+fn next_rev(rev: &mut u64) -> u64 {
+    *rev = rev.saturating_add(1);
+    *rev
+}
+
 fn build_view(
     devices: &[DetectedMpk],
     settings: &MpkSettings,
@@ -752,6 +761,7 @@ fn build_view(
     focused: Option<u32>,
     knob_values: &[Option<u8>; KNOB_COUNT],
     last_action: Option<&str>,
+    rev: u64,
 ) -> Value {
     let resolved = resolve_targets(decks, focused, settings);
     let deck_for = |id: Option<u32>| id.and_then(|id| decks.iter().find(|d| d.id == id));
@@ -766,6 +776,7 @@ fn build_view(
         .unwrap_or_else(|| default_ccs(MpkKind::Gen1));
     json!({
         "ok": true,
+        "rev": rev,
         "devices": devices.iter().map(DetectedMpk::view_json).collect::<Vec<_>>(),
         "owned": !devices.is_empty(),
         "keysChan": settings.keys_chan,
@@ -985,6 +996,8 @@ struct MpkInner {
     pending_steps: PendingSteps,
     pending_abs: [Option<u8>; KNOB_COUNT],
     last_action: Option<String>,
+    /// Monotonic revision of the rendered view (see `next_rev`).
+    rev: u64,
     ticks: u32,
 }
 
@@ -1044,7 +1057,8 @@ impl MpkInner {
         }
     }
 
-    fn view_json(&self) -> Value {
+    fn view_json(&mut self) -> Value {
+        let rev = next_rev(&mut self.rev);
         build_view(
             &self.devices,
             &self.settings,
@@ -1052,10 +1066,15 @@ impl MpkInner {
             self.focused,
             &self.knob_values,
             self.last_action.as_deref(),
+            rev,
         )
     }
 
-    fn render_view(&self) -> Value {
+    /// Render the view with the next revision and publish it as the
+    /// `/api/mpk/state` snapshot.  Hardware taps, API actions/CC injection and
+    /// the periodic tick all render here, so an action reply always carries a
+    /// strictly greater `rev` than any snapshot taken before it.
+    fn render_view(&mut self) -> Value {
         let view = self.view_json();
         if let Ok(mut slot) = self.view.lock() {
             *slot = view.clone();
@@ -1459,7 +1478,7 @@ impl MpkHandle {
         self.view
             .lock()
             .map(|v| v.clone())
-            .unwrap_or_else(|_| json!({"ok": false}))
+            .unwrap_or_else(|_| json!({"ok": false, "rev": 0}))
     }
 
     /// Hand one tapped hardware event to the MPK task (non-blocking).
@@ -1492,7 +1511,7 @@ impl MpkHandle {
 pub fn spawn(bridge: Arc<JackBridge>, cmd_seq: Arc<AtomicUsize>) -> Arc<MpkHandle> {
     let path = settings_path();
     let settings = load_settings_at(&path);
-    let view = Arc::new(Mutex::new(json!({"ok": false})));
+    let view = Arc::new(Mutex::new(json!({"ok": false, "rev": 0})));
     let mut inner = MpkInner {
         bridge,
         cmd_seq,
@@ -1508,6 +1527,7 @@ pub fn spawn(bridge: Arc<JackBridge>, cmd_seq: Arc<AtomicUsize>) -> Arc<MpkHandl
         pending_steps: PendingSteps::default(),
         pending_abs: [None; KNOB_COUNT],
         last_action: None,
+        rev: 0,
         ticks: 0,
     };
     inner.refresh_devices();
@@ -2152,8 +2172,10 @@ mod tests {
             snap.focused,
             &knob_values,
             Some("preset +1 -> Bells"),
+            7,
         );
         assert_eq!(view["ok"], true);
+        assert_eq!(view["rev"], 7);
         assert_eq!(view["owned"], true);
         assert_eq!(view["devices"][0]["name"], "MPK mini play MIDI 1");
         assert_eq!(view["devices"][0]["capture"], 3);
@@ -2205,7 +2227,9 @@ mod tests {
             snap.focused,
             &[None; KNOB_COUNT],
             None,
+            8,
         );
+        assert_eq!(view["rev"], 8);
         assert_eq!(view["owned"], false);
         assert_eq!(view["keysChan"], 9);
         assert_eq!(view["padsChan"], 1);
@@ -2226,6 +2250,7 @@ mod tests {
             snap.focused,
             &[None; KNOB_COUNT],
             None,
+            9,
         );
         assert_eq!(view["keysChan"], 0);
         assert_eq!(view["padsChan"], Value::Null);
@@ -2243,7 +2268,9 @@ mod tests {
             None,
             &[None; KNOB_COUNT],
             None,
+            10,
         );
+        assert_eq!(empty["rev"], 10);
         assert_eq!(empty["keysChan"], Value::Null);
         assert_eq!(empty["padsChan"], Value::Null);
         assert_eq!(empty["keysTarget"], 0);
@@ -2256,6 +2283,60 @@ mod tests {
         assert_eq!(empty["focusedPreset"], Value::Null);
         assert_eq!(empty["keysTitle"], Value::Null);
         assert_eq!(empty["padsTitle"], Value::Null);
+    }
+
+    #[test]
+    fn view_rev_increases_across_renders_and_actions() {
+        let snap = parse_snapshot(&sample_state());
+        let settings = MpkSettings::default();
+        let mut rev = 0u64;
+        let render = |rev: &mut u64, last_action: Option<&str>| {
+            build_view(
+                &[],
+                &settings,
+                &snap.decks,
+                snap.focused,
+                &[None; KNOB_COUNT],
+                last_action,
+                next_rev(rev),
+            )
+        };
+
+        // A state snapshot rendered before an action keeps its older revision.
+        let polled = render(&mut rev, None);
+        let acted = render(&mut rev, Some("focus -> RipplerX"));
+        assert_eq!(polled["rev"], 1);
+        assert_eq!(acted["rev"], 2);
+        assert_eq!(acted["lastAction"], "focus -> RipplerX");
+        assert!(
+            acted["rev"].as_u64() > polled["rev"].as_u64(),
+            "an action render must be newer than the snapshot taken before it"
+        );
+
+        // Every further render (CC injection, periodic tick, another poll)
+        // keeps increasing the revision, so no later snapshot aliases an older one.
+        let mut previous = acted["rev"].as_u64().expect("rev is a number");
+        for last_action in [Some("volume 0.50"), None, Some("preset +1 -> Bells")] {
+            let next = render(&mut rev, last_action);
+            let value = next["rev"].as_u64().expect("rev is a number");
+            assert!(value > previous, "rev must increase: {value} <= {previous}");
+            previous = value;
+        }
+
+        // Re-stamping the snapshot with the revision it was rendered at
+        // reproduces the poll payload exactly: rev is the only difference
+        // between two renders of an unchanged state.
+        let replay = build_view(
+            &[],
+            &settings,
+            &snap.decks,
+            snap.focused,
+            &[None; KNOB_COUNT],
+            None,
+            1,
+        );
+        assert_eq!(replay, polled);
+        assert_ne!(replay, acted);
     }
 
     #[test]

@@ -559,7 +559,11 @@ describe("sequencer v2 update transitions", () => {
       _tag: "SeqEdit",
       request: { _tag: "Length", phrase: 1, chan: 0, steps: 8 },
     })
-    const [cleared, clearCmds] = step(m, AppMessage.ClickedSeqClear())
+    // clear confirms on every viewport: the first click only arms it
+    const [armed, armCmds] = step(m, AppMessage.ClickedSeqClear())
+    expect(armCmds).toEqual([])
+    expect(armed.seqClearArmed).toBe(true)
+    const [cleared, clearCmds] = step(armed, AppMessage.ClickedSeqClear())
     expect(clearCmds).toEqual([
       { _tag: "SeqEdit", request: { _tag: "Clear", phrase: 1, chan: null } },
     ])

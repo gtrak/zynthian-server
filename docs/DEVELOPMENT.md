@@ -22,7 +22,7 @@ web/                         strict TypeScript Effect UI SPA sources (MIT)
   tests/                     bun:test functional suite (core, update, sequencer, VNC, Story/effects)
   tsconfig.json              strict TypeScript (`strict`, `exactOptionalPropertyTypes`, no `any`)
 public/style.css             styles (responsive desktop + compact shell)
-ops/                         provisioning/deploy/check scripts (MIT)
+ops/                         provisioning/deploy/check scripts + integration suite/simulator (MIT)
 addons/zynthian-bridge/      GPL-3.0-or-later companion daemon + shim + ctrldev (own LICENSE)
 docs/                        architecture, API, deployment, UX, platform/Launchpad/MPK references
 examples/                    curl tour, standalone note player, env template, cheatsheet
@@ -71,6 +71,10 @@ JSON is decoded and normalised at the API edge (`web/core/normalize.ts`,
   and posts `/api/lp/action`. See `src/launchpad.rs` for the state machine.
 * The browser never owns sequencer timing or pattern state: `web/core/sequencer.ts` +
   `/api/seq/*` edit and reflect the engine in the addon, persisted by Zynthian on the box.
+* **Integration tests** — `ops/integration/` contains a hardware-independent API +
+  Playwright suite runnable against the live box or a Docker simulator
+  (`just integration-sim`, `just integration-live`); see
+  [INTEGRATION.md](INTEGRATION.md).
 
 ## Rust server
 

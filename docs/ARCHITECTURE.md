@@ -57,11 +57,22 @@ or served to the browser.
   ordered sequence edits / switch-group for knob-mixer debounce), MIDI and monitor
   WebSockets, AudioWorklet PCM player, platform APIs.
 * `web/view/` and `web/mounts/` — pure Html view builders and canvas mounts (surface,
-  knobs, VNC) for the desktop workspace and compact shell; presentation is derived from
-  the model only.
+  knobs, roll drag hit-testing, VNC) for the desktop workspace and compact shell;
+  presentation is derived from the model only.  Shared builders keep desktop/compact
+  capabilities aligned (octave ±/help on the keys surface, FX-add picker, preset
+  steppers, mixer strips, sequencer workspace, MPK profile).
+* State convergence: `web/core/update.ts` ignores stale `/api/state` snapshots by
+  `zynthian.ts`, ignores stale MPK views by `rev`, follows external `active_chain_id`
+  changes, and holds optimistic parameter/mixer values over pre-mutation polls until
+  the server confirms them (bounded mismatch fallback).  The piano roll keeps per-note
+  velocity/duration metadata from the engine, renders sustain tails, and supports
+  pointer drag paint/erase on desktop and touch (grid pointermove hit-testing).
 * Tests (`web/tests/`, `bun test web/tests`) exercise the pure core, Schema normalisation,
   VNC decoder, Effect layers and `Story.make`/Scene Elm stories. Type-checking is strict
-  (`tsc --noEmit`), bundling is `esbuild` during `ops/build-web.sh`.
+  (`tsc --noEmit`), bundling is `esbuild` during `ops/build-web.sh`.  The
+  hardware-independent integration suite (`ops/integration/`) drives the same API/UI
+  against either the live box or a checked-in Python/Docker simulator; see
+  [INTEGRATION.md](INTEGRATION.md).
 
 ### Rust server (`src/`)
 
@@ -117,7 +128,8 @@ Zynthian has no external state API, and chains/engines/mixer/snapshots live insi
 Python UI process. A control-device driver (`zynthian_ctrldev_webui.py`) is installed into
 `zyngine/ctrldev_user/` and communicates with the Rust server over SysEx on a virtual MIDI
 device. The driver rewrites a JSON state snapshot (`/tmp/zynthian-webui/state.json`) after
-commands; request/response commands for snapshots/ZS3 use per-request response files to
+commands; the snapshot carries a monotonic `ts` and `active_chain_id`, and
+request/response commands for snapshots/ZS3 use per-request response files to
 avoid rewriting the large state file. The driver also owns the Launchpad takeover command
 (`lp_own`) that disables Zynthian's built-in Launchpad driver and unroutes the hardware so
 the Rust surface can drive it.
@@ -304,9 +316,10 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
   `rack1`..`rack8`/`level`/`balance` actions executed through ctrldev
   `preset_step`/`focus`/`set_param`/`mixer`; `none` passes through.  Settings
   are atomic in `webui-mpk.json` with a `.bak` fallback.  `GET /api/mpk/state`
-  and `POST /api/mpk/action` mirror and remote the task; the SPA polls the
-  state every 500 ms and renders the shared profile panel on compact and
-  desktop.
+  and `POST /api/mpk/action` mirror and remote the task; every view carries a
+  monotonic `rev` so out-of-order polls cannot overwrite a newer action reply.
+  The SPA polls the state every 500 ms and renders the shared profile panel on
+  compact and desktop.
 
 ## Deck persistence and recovery snapshot
 

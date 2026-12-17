@@ -10,7 +10,42 @@ import type {
   SoundTab,
   Surface,
 } from "../domain/model.js"
-import { clamp } from "./pitch.js"
+import { DEFAULT_NOTE_DURATION, DEFAULT_NOTE_VELOCITY, clamp } from "./pitch.js"
+
+/** Gate lengths offered for new roll notes (in steps). */
+export const SEQ_ROLL_DURATIONS: ReadonlyArray<number> = [1, 2, 4, 8, 16]
+
+export const clampRollVelocity = (v: number): number =>
+  Number.isFinite(v) ? clamp(Math.round(v), 1, 127) : DEFAULT_NOTE_VELOCITY
+
+export const sanitizeRollDuration = (v: number): number =>
+  Number.isFinite(v) && SEQ_ROLL_DURATIONS.includes(v) ? v : DEFAULT_NOTE_DURATION
+
+/** Parse a velocity input string; null when the field is empty or non-numeric. */
+export const parseRollVelocityInput = (raw: string): number | null => {
+  const text = raw.trim()
+  if (text === "") return null
+  const n = Number(text)
+  return Number.isFinite(n) ? clampRollVelocity(n) : null
+}
+
+/** Parse a gate value; null when it is not one of the offered lengths. */
+export const parseRollDurationInput = (raw: number): number | null =>
+  Number.isInteger(raw) && SEQ_ROLL_DURATIONS.includes(raw) ? raw : null
+
+export const parseSeqRollVelocityPref = (raw: string | null): number => {
+  if (raw === null) return DEFAULT_NOTE_VELOCITY
+  const value = parseRollVelocityInput(raw)
+  return value === null ? DEFAULT_NOTE_VELOCITY : value
+}
+
+export const parseSeqRollDurationPref = (raw: string | null): number => {
+  if (raw === null) return DEFAULT_NOTE_DURATION
+  const text = raw.trim()
+  if (text === "") return DEFAULT_NOTE_DURATION
+  const n = Number(text)
+  return Number.isFinite(n) ? sanitizeRollDuration(n) : DEFAULT_NOTE_DURATION
+}
 
 export interface PrefReader {
   readonly getItem: (key: string) => string | null
@@ -96,6 +131,8 @@ export const readInitialProps = (
     octave,
     surface: parseSurface(storage.getItem("surface")),
     seqView: parseSeqView(storage.getItem("seqView")),
+    seqRollVelocity: parseSeqRollVelocityPref(storage.getItem("seqRollVelocity")),
+    seqRollDuration: parseSeqRollDurationPref(storage.getItem("seqRollDuration")),
     followFocus: storage.getItem("followFocus") === "1",
     devFollow: parseDevFollow(storage.getItem("devFollow")),
     monitorMode: parseMonitorMode(storage.getItem("monitorMode")),

@@ -3,8 +3,9 @@
 import type { Html } from "effect/ui/html"
 import { AppMessage } from "../domain/messages.js"
 import type { AppModel, Controller, Processor } from "../domain/model.js"
-import { allProcessors, focusDeck, fxOf, rackControllers, selectedProcessor } from "../core/decks.js"
+import { allProcessors, focusDeck, fxOf, rackControllers, selectedProcessor, synthOf } from "../core/decks.js"
 import { KnobDraw } from "../mounts/knob.js"
+import { FX_ADD_DESKTOP, fxAddNode } from "./fx.js"
 
 type H = Html.H<AppMessage>
 
@@ -97,44 +98,44 @@ export const rackNodes = (h: H, model: AppModel) => {
   // Desktop FX removal shares the compact `pendingRemove` confirmation flow:
   // the first click only arms removal, a second click on `confirm` sends it.
   const fxs = fxOf(deck)
-  const fxBar =
-    fxs.length === 0
-      ? null
-      : h.div.class("rack-fx").children(
-          fxs.map((p) => {
-            const children: unknown[] = [
-              h.span.class("rack-fx-name", p.bypassed && "bypassed").children(
-                p.bypassed ? `${p.name} · bypassed` : p.name,
-              ),
-              h.button
-                .class("mini danger")
-                .attrs({ type: "button", title: `remove ${p.name}`, "aria-label": `remove ${p.name}` })
-                .disabled(model.sound.fx.busy)
-                .on("click", () => AppMessage.ClickedFxRemove({ procId: p.id }))
-                .children("remove"),
-            ]
-            if (model.sound.fx.pendingRemove === p.id) {
-              children.push(
-                h.span.class("snap-warn").children(`Remove ${p.name} from this deck?`),
-                h.button
-                  .class("mini danger")
-                  .attrs({ type: "button" })
-                  .disabled(model.sound.fx.busy)
-                  .on("click", () =>
-                    AppMessage.ClickedFxRemoveConfirm({ deckId: deck.id, procId: p.id }),
-                  )
-                  .children("confirm remove"),
-                h.button
-                  .class("mini")
-                  .attrs({ type: "button" })
-                  .on("click", () => AppMessage.ClickedFxRemoveCancel())
-                  .children("cancel"),
-              )
-            }
-            return h.div.class("rack-fx-item").children(...(children as never[]))
-          }),
-        )
-  return [rackTabsNode(h, model, procs, proc), ...(fxBar === null ? [] : [fxBar]), knobRow(h, model, proc)]
+  const syn = synthOf(deck)
+  // The effect-add button and picker are shared with compact Sound→FX
+  // (`web/view/fx.ts`), so both surfaces drive the same messages/catalog.
+  const fxBarChildren: unknown[] = fxs.map((p) => {
+    const children: unknown[] = [
+      h.span.class("rack-fx-name", p.bypassed && "bypassed").children(
+        p.bypassed ? `${p.name} · bypassed` : p.name,
+      ),
+      h.button
+        .class("mini danger")
+        .attrs({ type: "button", title: `remove ${p.name}`, "aria-label": `remove ${p.name}` })
+        .disabled(model.sound.fx.busy)
+        .on("click", () => AppMessage.ClickedFxRemove({ procId: p.id }))
+        .children("remove"),
+    ]
+    if (model.sound.fx.pendingRemove === p.id) {
+      children.push(
+        h.span.class("snap-warn").children(`Remove ${p.name} from this deck?`),
+        h.button
+          .class("mini danger")
+          .attrs({ type: "button" })
+          .disabled(model.sound.fx.busy)
+          .on("click", () =>
+            AppMessage.ClickedFxRemoveConfirm({ deckId: deck.id, procId: p.id }),
+          )
+          .children("confirm remove"),
+        h.button
+          .class("mini")
+          .attrs({ type: "button" })
+          .on("click", () => AppMessage.ClickedFxRemoveCancel())
+          .children("cancel"),
+      )
+    }
+    return h.div.class("rack-fx-item").children(...(children as never[]))
+  })
+  if (syn !== null) fxBarChildren.push(fxAddNode(h, model, deck, FX_ADD_DESKTOP))
+  const fxBar = h.div.class("rack-fx").children(...(fxBarChildren as never[]))
+  return [rackTabsNode(h, model, procs, proc), fxBar, knobRow(h, model, proc)]
 }
 
 export const rackCompact = (h: H, model: AppModel) => {

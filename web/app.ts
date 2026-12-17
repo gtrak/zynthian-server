@@ -266,6 +266,18 @@ export const AppNoDeps = Html.component({
         ),
       )
     }
+    // A roll drag can end outside any cell (or be cancelled by the browser);
+    // document-level release events end the gesture so paint/erase mode resets.
+    if (model.seq.rollDrag !== null) {
+      subs.push(
+        HtmlSubscription.onDocument("pointerup", ({ pointerId }) =>
+          AppMessage.SeqRollDragEnd({ pointerId }),
+        ),
+        HtmlSubscription.onDocument("pointercancel", ({ pointerId }) =>
+          AppMessage.SeqRollDragEnd({ pointerId }),
+        ),
+      )
+    }
     return subs
   },
   view: (h, model) =>

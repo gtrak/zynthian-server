@@ -6,7 +6,6 @@ import { AppMessage } from "../domain/messages.js"
 import {
   deckTitle,
   focusDeck,
-  fxEngines,
   fxOf,
   searchEngines,
   searchPresets,
@@ -21,6 +20,7 @@ import {
   isFavorite,
 } from "../core/favorites.js"
 import { rackCompact } from "./rack.js"
+import { FX_ADD_COMPACT, fxAddNode } from "./fx.js"
 
 type H = Html.H<AppMessage>
 
@@ -357,7 +357,9 @@ const fxPane = (h: H, model: AppModel): unknown[] => {
         : null,
     ),
   ]
-  if (fx.error !== null) {
+  if (fx.error !== null && fx.add._tag === "Closed") {
+    // While the picker is open it shows `fx.error` itself; keep the top-level
+    // card for failures that happen with the picker closed (e.g. remove).
     nodes.push(
       h.div.class("m-card").children(h.span.style({ color: "var(--danger)" }).children(fx.error)),
     )
@@ -413,96 +415,7 @@ const fxPane = (h: H, model: AppModel): unknown[] => {
     )
   }
 
-  if (fx.add._tag === "Closed") {
-    nodes.push(
-      h.button
-        .class("btn")
-        .attrs({ type: "button" })
-        .disabled(fx.busy)
-        .on("click", () => AppMessage.ClickedFxAdd())
-        .children("＋ add effect"),
-    )
-  } else {
-    const query = fx.add.query
-    const catalog = model.engineCatalog
-    const q = query.trim().toLowerCase()
-    const allFx = catalog._tag === "Ready" ? fxEngines(catalog.engines) : []
-    const items = q === ""
-      ? allFx
-      : allFx.filter(
-          (e) =>
-            e.name.toLowerCase().includes(q) ||
-            e.code.toLowerCase().includes(q) ||
-            e.cat.toLowerCase().includes(q),
-        )
-    const boxChildren: unknown[] = [
-      h.div.class("m-row").children(
-        h.b().children("Add effect"),
-        h.span.class("m-spacer"),
-        h.button
-          .class("btn tiny")
-          .attrs({ type: "button" })
-          .on("click", () => AppMessage.ClickedFxAddCancel())
-          .children("cancel"),
-      ),
-    ]
-    if (catalog._tag === "Failed") {
-      boxChildren.push(
-        h.div.class("m-row").children(
-          h.span.style({ color: "var(--danger)" }).children(catalog.message),
-          h.span.class("m-spacer"),
-          h.button
-            .class("btn tiny")
-            .attrs({ type: "button" })
-            .on("click", () => AppMessage.ClickedRetryEngineCatalog())
-            .children("retry"),
-        ),
-      )
-    }
-    boxChildren.push(
-      h.input
-        .class("search")
-        .attrs({
-          type: "search",
-          placeholder: "search effects…",
-          "aria-label": "search effects",
-          autocomplete: "off",
-        })
-        .value(query)
-        .on("input", ({ value }) => AppMessage.UpdatedFxQuery({ query: value })),
-      h.div.class("m-col").style({ maxHeight: "45vh", overflow: "auto" }).children(
-        catalog._tag === "Idle" || catalog._tag === "Loading"
-          ? h.div.class("m-empty").children("loading effects…")
-          : catalog._tag === "Failed"
-            ? null
-            : items.length === 0
-              ? h.div.class("m-empty").children("no effects match")
-              : [
-                  ...items.slice(0, 80).map((e) =>
-                    h.button
-                      .class("browser-item")
-                      .attrs({ type: "button" })
-                      .disabled(fx.busy)
-                      .on("click", () =>
-                        AppMessage.ClickedFxAddEngine({
-                          deckId: deck.id,
-                          engineCode: e.code,
-                          engineName: e.name,
-                        }),
-                      )
-                      .children(
-                        h.span.class("bi-name").children(e.name),
-                        h.span.class("bi-cat").children(e.cat || "Audio Effect"),
-                      ),
-                  ),
-                  items.length > 80
-                    ? h.div.class("hint").children(`${items.length - 80} more — refine the search`)
-                    : null,
-                ],
-      ),
-    )
-    nodes.push(h.div.class("m-card").children(...(boxChildren as never[])))
-  }
+  nodes.push(fxAddNode(h, model, deck, FX_ADD_COMPACT))
   return nodes
 }
 

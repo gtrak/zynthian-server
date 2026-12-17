@@ -6,7 +6,10 @@ import type {
   AppModel,
   InitialProps,
   LpState,
+  MixerData,
+  MixerOverride,
   MpkKnobAction,
+  ParamOverride,
   SeqArrangementState,
   PadMode,
   Route,
@@ -77,6 +80,7 @@ import {
   seqArrangementStopRequested,
   seqArrangementStopped,
   seqClearAll as seqClearAllCore,
+  seqClearLane as seqClearLaneCore,
   seqEditFailed,
   seqEditSucceeded,
   seqHistorySucceeded,
@@ -93,6 +97,9 @@ import {
   seqRecordRequested,
   seqRecordStarted,
   seqRecordStoppedApplied,
+  seqRollDragEnd,
+  seqRollDragEnter,
+  seqRollDragStart,
   seqSceneAfterRemove,
   seqSceneIndex,
   seqScenePlaySucceeded,
@@ -130,7 +137,7 @@ import {
   setlistStepNotice,
   setlistZs3Choice,
 } from "./setlist.js"
-import { encodeDevFollow } from "./prefs.js"
+import { encodeDevFollow, parseRollDurationInput, parseRollVelocityInput } from "./prefs.js"
 
 type UpdateResult = readonly [AppModel, ReadonlyArray<CoreCmd>]
 
@@ -155,6 +162,16 @@ const syncVncStatus = (model: AppModel): AppModel => {
   }
   if (model.vnc._tag === "Closed") return { ...model, vnc: { _tag: "Connecting" } }
   return model
+}
+
+/** Drop transient roll/clear interaction state on view, scene or route changes. */
+const clearSeqTransient = (model: AppModel): AppModel => {
+  if (!model.seqClearArmed && model.seq.rollDrag === null) return model
+  return {
+    ...model,
+    seqClearArmed: false,
+    seq: model.seq.rollDrag === null ? model.seq : { ...model.seq, rollDrag: null },
+  }
 }
 
 const sheetKindOf = (sheet: SheetState): SheetKind | null =>
@@ -459,6 +476,9 @@ const applyRouteChange = (
     next = rel[0]
     cmds.push(...rel[1])
   }
+  if (prevRoute?._tag === "Seq" && route._tag !== "Seq") {
+    next = clearSeqTransient(next)
+  }
   if (compact) {
     const st = soundTabOfRoute(route)
     if (st !== null && next.sound.tab !== st) {
@@ -579,13 +599,164 @@ const navigateFromSheet = (model: AppModel, target: Route): UpdateResult => {
 // ---------------------------------------------------------------------------
 // Server state application
 
+/** Numeric values within this tolerance count as the server confirming a local edit. */
+const OVERRIDE_EPSILON = 1e-6
+
+/** Newer mismatching polls tolerated before a pending local value yields to the server. */
+const MAX_MISMATCH_POLLS = 2
+
+const numConfirmed = (server: number, local: number): boolean =>
+  Math.abs(server - local) <= OVERRIDE_EPSILON
+
+/** The box's active chain when it names a real, non-main chain; otherwise null. */
+const activeChainIdOf = (z: ZynthianState): number | null => {
+  const id = z.activeChainId
+  if (id === null || id === 0) return null
+  return z.chains.some((c) => c.id === id) ? id : null
+}
+
+/**
+ * Focus after a state snapshot: follow the box's active chain on the first
+ * snapshot and whenever it changes (hardware focus knob, another client),
+ * keep a valid local focus while it is unchanged, and fall back to the first
+ * deck otherwise.
+ */
+const resolvedFocusId = (model: AppModel, z: ZynthianState): number | null => {
+  const oldFocus = model.focusDeckId
+  const active = activeChainIdOf(z)
+  if (active !== null && active !== activeChainIdOf(model.z)) return active
+  const focusValid = oldFocus !== null && oldFocus !== 0 && z.chains.some((c) => c.id === oldFocus)
+  if (focusValid) return oldFocus
+  if (active !== null) return active
+  return normalizedFocusId(z.chains, oldFocus)
+}
+
+const reconcilePendingParam = (
+  model: AppModel,
+  pending: ParamOverride | null,
+): { readonly model: AppModel; readonly pending: ParamOverride | null } => {
+  if (pending === null) return { model, pending: null }
+  const found = controllerChain(model, pending.procId, pending.symbol)
+  // Controller or its chain is gone: nothing left to hold.
+  if (found === null || found.chainId !== pending.chainId) return { model, pending: null }
+  // The server reports the value we sent: the mutation landed.
+  if (numConfirmed(found.ctrl.value, pending.value)) return { model, pending: null }
+  const reapply: AppModel = withControllerValue(model, pending.procId, pending.symbol, pending.value)
+  // A snapshot from before (or at) the mutation cannot overwrite the local
+  // value, so a pre-mutation poll cannot snap a knob back.
+  if (model.z.ts <= pending.baseTs) return { model: reapply, pending }
+  // A newer snapshot disagrees: hold for at most MAX_MISMATCH_POLLS polls in
+  // case the command is still in flight, then accept the server value.
+  const mismatchPolls = pending.mismatchPolls + 1
+  if (mismatchPolls < MAX_MISMATCH_POLLS) {
+    return { model: reapply, pending: { ...pending, mismatchPolls } }
+  }
+  return { model, pending: null }
+}
+
+type MixerField = "level" | "balance" | "mute" | "solo"
+
+const MIXER_FIELDS: ReadonlyArray<MixerField> = ["level", "balance", "mute", "solo"]
+
+const mixerFieldConfirmed = (
+  mixer: MixerData,
+  field: MixerField,
+  pending: MixerOverride,
+): boolean => {
+  switch (field) {
+    case "level":
+      return pending.level === null || numConfirmed(mixer.level, pending.level)
+    case "balance":
+      return pending.balance === null || numConfirmed(mixer.balance, pending.balance)
+    case "mute":
+      return pending.mute === null || mixer.mute === pending.mute
+    case "solo":
+      return pending.solo === null || mixer.solo === pending.solo
+  }
+}
+
+const mixerPatch = (
+  pending: MixerOverride,
+): Partial<{ level: number; balance: number; mute: boolean; solo: boolean }> => {
+  const patch: { level?: number; balance?: number; mute?: boolean; solo?: boolean } = {}
+  if (pending.level !== null) patch.level = pending.level
+  if (pending.balance !== null) patch.balance = pending.balance
+  if (pending.mute !== null) patch.mute = pending.mute
+  if (pending.solo !== null) patch.solo = pending.solo
+  return patch
+}
+
+const reconcilePendingMixer = (
+  model: AppModel,
+  pending: MixerOverride | null,
+): { readonly model: AppModel; readonly pending: MixerOverride | null } => {
+  if (pending === null) return { model, pending: null }
+  const deck = model.z.chains.find((c) => c.id === pending.chainId)
+  // Deck gone: nothing left to hold.
+  if (deck === undefined) return { model, pending: null }
+  // Every held field matches the server: the mixer writes landed.
+  if (MIXER_FIELDS.every((field) => mixerFieldConfirmed(deck.mixer, field, pending))) {
+    return { model, pending: null }
+  }
+  const reapply: AppModel = withDeckMixer(model, pending.chainId, mixerPatch(pending))
+  // A snapshot from before (or at) the mutation cannot overwrite the local
+  // faders, so a pre-mutation poll cannot snap them back.
+  if (model.z.ts <= pending.baseTs) return { model: reapply, pending }
+  const mismatchPolls = pending.mismatchPolls + 1
+  if (mismatchPolls < MAX_MISMATCH_POLLS) {
+    return { model: reapply, pending: { ...pending, mismatchPolls } }
+  }
+  return { model, pending: null }
+}
+
+/** Record a local controller edit that a debounced `SetParam` still has to confirm. */
+const withPendingParam = (
+  model: AppModel,
+  chainId: number,
+  procId: number,
+  symbol: string,
+  value: number,
+): AppModel => ({
+  ...model,
+  pendingParam: { chainId, procId, symbol, value, baseTs: model.z.ts, mismatchPolls: 0 },
+})
+
+/** Record local mixer edits that a debounced `MixerSet` still has to confirm. */
+const withPendingMixer = (
+  model: AppModel,
+  chainId: number,
+  patch: Partial<{ level: number; balance: number; mute: boolean; solo: boolean }>,
+): AppModel => {
+  if (!model.z.chains.some((c) => c.id === chainId)) return model
+  const existing =
+    model.pendingMixer !== null && model.pendingMixer.chainId === chainId ? model.pendingMixer : null
+  return {
+    ...model,
+    pendingMixer: {
+      chainId,
+      level: patch.level ?? existing?.level ?? null,
+      balance: patch.balance ?? existing?.balance ?? null,
+      mute: patch.mute ?? existing?.mute ?? null,
+      solo: patch.solo ?? existing?.solo ?? null,
+      baseTs: model.z.ts,
+      mismatchPolls: 0,
+    },
+  }
+}
+
 const applyApiState = (
   model: AppModel,
   z: ZynthianState,
   bridgeDevices?: AppModel["bridgeDevices"],
 ): { readonly model: AppModel; readonly focusChanged: boolean } => {
+  // Stale snapshot guard: an out-of-order poll from before the newest applied
+  // snapshot must not overwrite local state or move focus.  `ts === 0` means
+  // "unknown" (legacy payloads and fixtures) and is always accepted.
+  if (z.ts > 0 && model.z.ts > 0 && z.ts < model.z.ts) {
+    return { model, focusChanged: false }
+  }
   const oldFocus = model.focusDeckId
-  const focusId = normalizedFocusId(z.chains, oldFocus)
+  const focusId = resolvedFocusId(model, z)
   const focusChanged = focusId !== oldFocus
   let next: AppModel = {
     ...model,
@@ -600,6 +771,12 @@ const applyApiState = (
       sound: resetSoundForFocus(next.sound),
     }
   }
+  // Keep optimistic local values the server has not confirmed yet so a
+  // pre-mutation poll cannot visually snap a knob or fader back.
+  const param = reconcilePendingParam(next, next.pendingParam)
+  next = { ...param.model, pendingParam: param.pending }
+  const mixer = reconcilePendingMixer(next, next.pendingMixer)
+  next = { ...mixer.model, pendingMixer: mixer.pending }
   return { model: next, focusChanged }
 }
 
@@ -700,6 +877,9 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "MpkPolled": {
+      // A poll rendered before the newest action reply carries an older view
+      // revision: ignore it so a stale snapshot cannot undo an action.
+      if (msg.mpk.rev > 0 && model.mpk.rev > 0 && msg.mpk.rev < model.mpk.rev) return noCmd(model)
       return noCmd({ ...model, mpk: msg.mpk })
     }
 
@@ -708,6 +888,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "MpkActionCompleted": {
+      // Ignore a stale action reply (an older view revision than the model has).
+      if (msg.mpk.rev > 0 && model.mpk.rev > 0 && msg.mpk.rev < model.mpk.rev) return noCmd(model)
       const next: AppModel = { ...model, mpk: msg.mpk, mpkError: null }
       return [next, [{ _tag: "RefreshAll", reason: "mpk" }]]
     }
@@ -1328,7 +1510,12 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "WindowBlurred": {
-      return releaseAll(model)
+      const [relModel, relCmds] = releaseAll(model)
+      const next =
+        relModel.seq.rollDrag === null
+          ? relModel
+          : { ...relModel, seq: { ...relModel.seq, rollDrag: null } }
+      return [next, relCmds]
     }
 
     // ---- decks / rack ------------------------------------------------------
@@ -2023,7 +2210,13 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       )
       if (value === found.ctrl.value) return noCmd(model)
       return [
-        withControllerValue(model, drag.procId, drag.symbol, value),
+        withPendingParam(
+          withControllerValue(model, drag.procId, drag.symbol, value),
+          found.chainId,
+          drag.procId,
+          drag.symbol,
+          value,
+        ),
         [
           {
             _tag: "SetParam",
@@ -2046,7 +2239,13 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (found === null || !found.ctrl.toggle) return noCmd(model)
       const value = found.ctrl.value ? 0 : 1
       return [
-        withControllerValue(model, msg.procId, msg.symbol, value),
+        withPendingParam(
+          withControllerValue(model, msg.procId, msg.symbol, value),
+          found.chainId,
+          msg.procId,
+          msg.symbol,
+          value,
+        ),
         [
           {
             _tag: "SetParam",
@@ -2064,7 +2263,13 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (found === null || found.ctrl.default === null) return noCmd(model)
       const value = clamp(found.ctrl.default, found.ctrl.min, found.ctrl.max)
       return [
-        withControllerValue(model, msg.procId, msg.symbol, value),
+        withPendingParam(
+          withControllerValue(model, msg.procId, msg.symbol, value),
+          found.chainId,
+          msg.procId,
+          msg.symbol,
+          value,
+        ),
         [
           {
             _tag: "SetParam",
@@ -2081,7 +2286,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "UpdatedMixerLevel": {
       const level = clamp(msg.level, 0, 1)
       return [
-        withDeckMixer(model, msg.chainId, { level }),
+        withPendingMixer(withDeckMixer(model, msg.chainId, { level }), msg.chainId, { level }),
         [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Level", value: level } }],
       ]
     }
@@ -2089,21 +2294,21 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "UpdatedMixerBalance": {
       const balance = clamp(msg.balance, -1, 1)
       return [
-        withDeckMixer(model, msg.chainId, { balance }),
+        withPendingMixer(withDeckMixer(model, msg.chainId, { balance }), msg.chainId, { balance }),
         [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Balance", value: balance } }],
       ]
     }
 
     case "ResetMixerLevel": {
       return [
-        withDeckMixer(model, msg.chainId, { level: 0.8 }),
+        withPendingMixer(withDeckMixer(model, msg.chainId, { level: 0.8 }), msg.chainId, { level: 0.8 }),
         [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Level", value: 0.8 } }],
       ]
     }
 
     case "ResetMixerBalance": {
       return [
-        withDeckMixer(model, msg.chainId, { balance: 0 }),
+        withPendingMixer(withDeckMixer(model, msg.chainId, { balance: 0 }), msg.chainId, { balance: 0 }),
         [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Balance", value: 0 } }],
       ]
     }
@@ -2113,7 +2318,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (deck === undefined) return noCmd(model)
       const mute = !deck.mixer.mute
       return [
-        withDeckMixer(model, msg.chainId, { mute }),
+        withPendingMixer(withDeckMixer(model, msg.chainId, { mute }), msg.chainId, { mute }),
         [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Mute", value: mute } }],
       ]
     }
@@ -2123,7 +2328,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (deck === undefined) return noCmd(model)
       const solo = !deck.mixer.solo
       return [
-        withDeckMixer(model, msg.chainId, { solo }),
+        withPendingMixer(withDeckMixer(model, msg.chainId, { solo }), msg.chainId, { solo }),
         [{ _tag: "MixerSet", chainId: msg.chainId, field: { _tag: "Solo", value: solo } }],
       ]
     }
@@ -2170,17 +2375,22 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "ClickedSeqClear": {
-      if (isCompact(model)) {
-        if (!model.seqClearArmed) return noCmd({ ...model, seqClearArmed: true })
-        const cleared = seqClearAllCore({ ...model.seq, pending: model.seq.pending }, model.seqScene)
+      // Two-step confirm on every viewport: the first click only arms the
+      // button (`SeqClearTimerElapsed` disarms it). In steps view the second
+      // click clears every lane; in roll view it clears the focused deck lane.
+      if (!model.seqClearArmed) return noCmd({ ...model, seqClearArmed: true })
+      if (model.seqView === "roll") {
+        const deck = focusDeck(model)
+        if (deck === null) return noCmd({ ...model, seqClearArmed: false })
+        const cleared = seqClearLaneCore(model.seq, decksOf(model), deck.id, model.seqScene)
         return [
-          { ...model, seq: cleared.seq, seqClearArmed: false },
+          { ...model, seq: { ...cleared.seq, rollDrag: null }, seqClearArmed: false },
           cleared.requests.map((request) => ({ _tag: "SeqEdit", request })),
         ]
       }
       const cleared = seqClearAllCore(model.seq, model.seqScene)
       return [
-        { ...model, seq: cleared.seq },
+        { ...model, seq: { ...cleared.seq, rollDrag: null }, seqClearArmed: false },
         cleared.requests.map((request) => ({ _tag: "SeqEdit", request })),
       ]
     }
@@ -2190,7 +2400,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "ClickedSeqView": {
-      return [{ ...model, seqView: msg.view }, [makePref("seqView", msg.view)]]
+      const cleared = clearSeqTransient(model)
+      return [{ ...cleared, seqView: msg.view }, [makePref("seqView", msg.view)]]
     }
 
     case "ClickedSeqCell": {
@@ -2203,6 +2414,59 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (model.seq.scenesBusy) return noCmd(model)
       const tr = seqToggleRoll(model.seq, decksOf(model), msg.deckId, msg.step, msg.note, model.seqScene)
       return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+    }
+
+    case "UpdatedSeqRollVelocity": {
+      const value = parseRollVelocityInput(msg.value)
+      if (value === null || value === model.seq.rollVelocity) return noCmd(model)
+      return [
+        { ...model, seq: { ...model.seq, rollVelocity: value } },
+        [makePref("seqRollVelocity", String(value))],
+      ]
+    }
+
+    case "UpdatedSeqRollDuration": {
+      const value = parseRollDurationInput(msg.value)
+      if (value === null || value === model.seq.rollDuration) return noCmd(model)
+      return [
+        { ...model, seq: { ...model.seq, rollDuration: value } },
+        [makePref("seqRollDuration", String(value))],
+      ]
+    }
+
+    case "SeqRollDragStart": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      const tr = seqRollDragStart(
+        model.seq,
+        decksOf(model),
+        msg.deckId,
+        msg.step,
+        msg.note,
+        msg.pointerId,
+        model.seqScene,
+      )
+      if (tr.seq === model.seq) return noCmd(model)
+      return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+    }
+
+    case "SeqRollDragEnter": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      const tr = seqRollDragEnter(
+        model.seq,
+        decksOf(model),
+        msg.deckId,
+        msg.step,
+        msg.note,
+        msg.pointerId,
+        model.seqScene,
+      )
+      if (tr.seq === model.seq) return noCmd(model)
+      return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+    }
+
+    case "SeqRollDragEnd": {
+      const seq = seqRollDragEnd(model.seq, msg.pointerId)
+      return seq === model.seq ? noCmd(model) : noCmd({ ...model, seq })
     }
 
     case "UpdatedSeqRowNote": {
@@ -2224,16 +2488,18 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       // A scene load is already in flight: queue the latest request and load it
       // when that round trip settles (rapid scene tapping stays deterministic).
       if (model.seq.sceneLoading) {
-        return noCmd({ ...model, seq: { ...model.seq, queuedScene: index } })
+        const cleared = clearSeqTransient(model)
+        return noCmd({ ...cleared, seq: { ...cleared.seq, queuedScene: index } })
       }
       if (model.seq.scenesBusy || model.seq.pending > 0) return noCmd(model)
+      const cleared = clearSeqTransient(model)
       return [
         {
-          ...model,
+          ...cleared,
           seqScene: index,
           seqSceneDialog: { _tag: "None" },
           seq: {
-            ...model.seq,
+            ...cleared.seq,
             scenesBusy: true,
             sceneLoading: true,
             queuedScene: null,
@@ -2364,12 +2630,13 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       }
       const index = model.seqSceneDialog.index
       if (index <= 0) return noCmd({ ...model, seqSceneDialog: { _tag: "None" } })
+      const base = clearSeqTransient(model)
       return [
         {
-          ...model,
+          ...base,
           seqSceneDialog: { _tag: "None" },
           seq: {
-            ...model.seq,
+            ...base.seq,
             scenesBusy: true,
             sceneLoading: false,
             queuedScene: null,
@@ -2453,12 +2720,13 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "SeqScenesFetched": {
-      const seq = applySeqScenes(model.seq, msg.scenes)
+      const base = clearSeqTransient(model)
+      const seq = applySeqScenes(base.seq, msg.scenes)
       const selected = seqSceneIndex(seq.scenes, model.seqScene)
-      if (selected === model.seqScene) return noCmd({ ...model, seq })
+      if (selected === model.seqScene) return noCmd({ ...base, seq })
       return [
         {
-          ...model,
+          ...base,
           seqScene: selected,
           seq: { ...seq, scenesBusy: true, sceneLoading: true, queuedScene: null },
         },
@@ -2472,7 +2740,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
 
     case "SeqSceneLoaded": {
       if (msg.state.phrase !== model.seqScene) return noCmd(model)
-      const applied = applySeqState(model.seq, msg.state, decksOf(model))
+      const base = clearSeqTransient(model)
+      const applied = applySeqState(base.seq, msg.state, decksOf(base))
       const loaded = {
         ...applied,
         scenes: applied.scenes.map((s) =>
@@ -2490,7 +2759,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         if (index !== model.seqScene) {
           return [
             {
-              ...model,
+              ...base,
               seqScene: index,
               seqSceneDialog: { _tag: "None" },
               seq: { ...loaded, scenesBusy: true, sceneLoading: true },
@@ -2499,7 +2768,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
           ]
         }
       }
-      return noCmd({ ...model, seq: loaded })
+      return noCmd({ ...base, seq: loaded })
     }
 
     case "SeqSceneLoadFailed": {
@@ -2517,29 +2786,31 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "SeqSceneAdded": {
+      const base = clearSeqTransient(model)
       const seq = {
-        ...applySeqScenes(model.seq, msg.scenes),
+        ...applySeqScenes(base.seq, msg.scenes),
         scenesBusy: true,
         sceneLoading: true,
         queuedScene: null,
         sceneNotice: "scene added",
       }
       return [
-        { ...model, seqScene: msg.index, seqSceneDialog: { _tag: "None" }, seq },
+        { ...base, seqScene: msg.index, seqSceneDialog: { _tag: "None" }, seq },
         [{ _tag: "SeqSceneLoad", index: msg.index }],
       ]
     }
 
     case "SeqSceneDuplicated": {
+      const base = clearSeqTransient(model)
       const seq = {
-        ...applySeqScenes(model.seq, msg.scenes),
+        ...applySeqScenes(base.seq, msg.scenes),
         scenesBusy: true,
         sceneLoading: true,
         queuedScene: null,
         sceneNotice: "scene duplicated",
       }
       return [
-        { ...model, seqScene: msg.index, seqSceneDialog: { _tag: "None" }, seq },
+        { ...base, seqScene: msg.index, seqSceneDialog: { _tag: "None" }, seq },
         [{ _tag: "SeqSceneLoad", index: msg.index }],
       ]
     }
@@ -2556,8 +2827,9 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "SeqSceneRemoved": {
+      const cleared = clearSeqTransient(model)
       const base = {
-        ...applySeqScenes(model.seq, msg.scenes),
+        ...applySeqScenes(cleared.seq, msg.scenes),
         scenesBusy: false,
         sceneLoading: false,
         queuedScene: null,
@@ -2570,7 +2842,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (selected !== model.seqScene) {
         return [
           {
-            ...model,
+            ...cleared,
             seqScene: selected,
             seqSceneDialog: { _tag: "None" },
             seq: { ...base, scenesBusy: true, sceneLoading: true },
@@ -2578,7 +2850,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
           [{ _tag: "SeqSceneLoad", index: selected }],
         ]
       }
-      return noCmd({ ...model, seqSceneDialog: { _tag: "None" }, seq: base })
+      return noCmd({ ...cleared, seqSceneDialog: { _tag: "None" }, seq: base })
     }
 
     case "SeqScenePlayed": {

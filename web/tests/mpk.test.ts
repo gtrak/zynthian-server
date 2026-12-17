@@ -70,6 +70,7 @@ describe("MPK state normalization", () => {
     const empty = normalizeMpkState(Schema.decodeUnknownSync(RawMpkState)({}))
     expect(empty).toEqual({
       ok: true,
+      rev: 0,
       devices: [],
       owned: false,
       keysChan: null,
@@ -268,6 +269,11 @@ describe("MPK state normalization", () => {
     )
     expect(clamped.focusedTitle?.length).toBe(128)
     expect(clamped.lastAction?.length).toBe(128)
+
+    // The monotonic view revision from mpk.rs round-trips as a non-negative int.
+    const revised = normalizeMpkState(Schema.decodeUnknownSync(RawMpkState)({ rev: 42.4 }))
+    expect(revised.rev).toBe(42)
+    expect(normalizeMpkState(Schema.decodeUnknownSync(RawMpkState)({ rev: -3 })).rev).toBe(0)
   })
 })
 
@@ -299,6 +305,46 @@ describe("MPK profile update transitions", () => {
     expect(failed.mpkError).toBe("no focused deck")
     expect(failed.mpk).toBe(acted.mpk)
     expect(failedCmds).toEqual([])
+  })
+
+  test("stale MPK polls and action replies are ignored by view revision", () => {
+    // The action reply rendered rev 5; a poll from before it carries rev 4.
+    const fresh = mpkStateFixture({
+      rev: 5,
+      focusedDeck: 3,
+      focusedTitle: "RipplerX",
+      lastAction: "focus -> RipplerX",
+    })
+    const base = { ...baseModel(), mpk: fresh }
+    const stale = mpkStateFixture({
+      rev: 4,
+      focusedDeck: 2,
+      focusedTitle: "ZynAddSubFX",
+      lastAction: "older",
+    })
+    expect(step(base, AppMessage.MpkPolled({ mpk: stale }))).toEqual([base, []])
+    expect(step(base, AppMessage.MpkActionCompleted({ mpk: stale }))).toEqual([base, []])
+
+    // Equal and newer revisions apply.
+    const sameRev = mpkStateFixture({ rev: 5, lastAction: "poll at the same rev" })
+    expect(step(base, AppMessage.MpkPolled({ mpk: sameRev }))[0].mpk).toEqual(sameRev)
+    const newer = mpkStateFixture({ rev: 6, lastAction: "focus -> Surge XT" })
+    const [acted, actedCmds] = step(base, AppMessage.MpkActionCompleted({ mpk: newer }))
+    expect(acted.mpk).toEqual(newer)
+    expect(acted.mpkError).toBeNull()
+    expect(actedCmds).toEqual([{ _tag: "RefreshAll", reason: "mpk" }])
+
+    // A poll rendered after the action result applies again.
+    const [afterAction] = step(
+      acted,
+      AppMessage.MpkPolled({ mpk: mpkStateFixture({ rev: 7, lastAction: "tick" }) }),
+    )
+    expect(afterAction.mpk.rev).toBe(7)
+    expect(afterAction.mpk.lastAction).toBe("tick")
+
+    // Legacy payloads without a revision (0) are always applied.
+    const legacy = mpkStateFixture({ rev: 0, lastAction: "legacy" })
+    expect(step(base, AppMessage.MpkPolled({ mpk: legacy }))[0].mpk.lastAction).toBe("legacy")
   })
 
   test("step buttons emit clamped preset/focus actions and ignore zero", () => {

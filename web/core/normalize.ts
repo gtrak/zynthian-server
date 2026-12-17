@@ -126,6 +126,10 @@ export type RawZynthDevice = typeof RawZynthDevice.Type
 export const RawZynthianState = Schema.Struct({
   chains: Opt(Schema.Array(RawChain)),
   devices: Opt(Schema.Array(RawZynthDevice)),
+  // Snapshot version written by the ctrldev driver (`time.time()`); optional so
+  // older payloads and fixtures stay valid.
+  ts: Opt(Null(Schema.Number)),
+  active_chain_id: Opt(Null(Schema.Number)),
 })
 export type RawZynthianState = typeof RawZynthianState.Type
 
@@ -230,6 +234,7 @@ export type RawMpkDeck = typeof RawMpkDeck.Type
 
 export const RawMpkState = Schema.Struct({
   ok: Opt(Null(Schema.Boolean)),
+  rev: Opt(Null(Schema.Number)),
   devices: Opt(Null(Schema.Array(RawMpkDevice))),
   owned: Opt(Null(Schema.Boolean)),
   keysChan: Opt(Null(Schema.Number)),
@@ -559,6 +564,11 @@ export const normalizeZynthian = (raw: RawZynthianState | null | undefined): Zyn
     name: d.name ?? null,
     uid: d.uid ?? null,
   })),
+  ts: typeof raw?.ts === "number" && Number.isFinite(raw.ts) ? raw.ts : 0,
+  activeChainId:
+    typeof raw?.active_chain_id === "number" && Number.isFinite(raw.active_chain_id)
+      ? Math.max(0, Math.round(raw.active_chain_id))
+      : null,
 })
 
 export const normalizeBridgeDevice = (raw: RawBridgeDevice, i = 0): BridgeDevice => {
@@ -746,6 +756,7 @@ export const normalizeMpkState = (raw: RawMpkState): MpkState => {
   })
   return {
     ok: raw.ok !== false,
+    rev: mpkInt(raw.rev, 0, 0, Number.MAX_SAFE_INTEGER),
     devices,
     owned: raw.owned === true,
     keysChan: mpkNullableInt(raw.keysChan, 0, 15),

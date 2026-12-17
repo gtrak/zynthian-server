@@ -58,8 +58,17 @@ One screen, three zones, no navigation hierarchy except two overlays.
 
 * **Deck rail** (left, always visible): the whole "who plays what" picture.
   Tap a card to focus it. The focused card is outlined and its surface fills
-  the centre. MIDI activity flashes the card's LED dot, so you can see which
-  hardware is talking.
+  the centre; its actions include preset `‹ ›` steppers (`previous
+  preset`/`next preset`, disabled while the deck has no instrument) that step
+  the focused deck's preset without leaving the surface, plus `presets`,
+  `instrument`, `rename` and `delete`. MIDI activity flashes the card's LED
+  dot, so you can see which hardware is talking.
+* **Focus follows the box too**: each `/api/state` snapshot carries Zynthian's
+  active chain (`active_chain_id`). The UI focuses that deck on first boot
+  and whenever it changes from outside (the MPK focus knob, VNC, another
+  client); a local deck tap stays authoritative while the box reports the
+  same active chain, and only a real focus change resets the selected
+  processor and sound pane.
 * **Centre**: the focused Deck's **Surface** (canvas) on top, its **Rack**
   (knobs) below.
 * **Right**: **VNC pane**, collapsible (`Screen` button). It is the escape
@@ -115,7 +124,14 @@ processor (the instrument, or a selected FX).
 * Each Deck card has an **FX strip**: `[ + ]` and one chip per processor.
 * Tap `+` → effect browser (the same browser, filtered to effects). Pick one
   → it is added to the chain, and its knobs fall into the Rack.
+* On desktop the rack shows the same flow: a `＋ fx` button (visible whenever
+  the focused deck has a synth, even with no FX yet) opens the shared effect
+  picker inline — search, engine-catalog loading/failed/retry, the **Audio
+  Effects** list, cancel and busy/error feedback. Compact Sound → FX renders
+  the identical picker.
 * Tap an FX chip → Rack edits that processor; long-press → bypass / remove.
+* Removing an FX asks for a second click (`confirm remove`) on desktop and
+  compact alike.
 * FX chips show bypass state (strike-through) so the live picture is honest.
 
 ### 3.4 Remix (mixer)
@@ -134,6 +150,8 @@ The Surface depends on how the focused Deck's input is played:
   Mouse: click/drag. Computer keyboard: `a w s e d f t g y h u j k o l p` =
   a 16-semitone chromatic run from the octave's C (velocity comes from the
   on-screen Y position, not `c`/`v` keys), `z`/`x` = octave down/up.
+  The surface bar carries the same octave controls on desktop and compact:
+  `− oct` · current octave (`C4`) · `+ oct` and the **Launchpad help** button.
 * **Launchpad** (X or original): a canvas mirror of the physical 8×8 grid.
   Pads produce notes in the Deck's current **scale** (root + scale selector
   in the surface header, e.g. `C minor`), lowest pad bottom-left; the canvas
@@ -367,13 +385,56 @@ The same state and components back both presentations.
 |---|---|---|
 | **Play** | Make sound with the focused deck | Full-height canvas surface; `keys │ pads` toggle; contextual strip (pads: Launchpad mode/scale/page and an explicit "Launchpad plays: *deck*" label since the hardware armed deck is independent of web focus; keys: octave ±). No rack, deck rail, mixer or sequencer; follow-focus lives in More → Devices. |
 | **Sound** | Shape the focused deck's sound | Sub-tabs `Presets │ Params │ FX`. **Presets:** bank/search/list, one-tap load & audition, change-instrument picker, preset ‹ ›. **Params:** full-height knob grid for the selected processor with Main/Env/All pages and large values. **FX:** synth + FX slots for the focused deck (bypass state shown), add effect (searchable Audio Effect catalog), remove with confirm; tap a slot to edit its params. |
-| **Seq** | Operate and edit the pattern | Header: play/stop, BPM, length, Clear (confirm). `Steps │ Roll` sub-tabs: steps grid with deck rows and playhead; piano roll for the focused deck with octave window. Transport persists across tabs. |
+| **Seq** | Operate and edit the pattern | Header: play/stop, BPM, length, Clear (confirm; clears the focused deck in Roll, the whole pattern in Steps). `Steps │ Roll` sub-tabs: steps grid with deck rows and playhead; piano roll for the focused deck with octave/range controls, new-note velocity and gate, and drag paint/erase. Transport persists across tabs. |
 | **Mix** | Balance the decks | One channel strip per deck in a horizontal snap-scrolling carousel (peek of next): tall fader, pan, mute, solo, level readout, name/instrument. Double-tap fader resets. |
 | **More** | Orchestration / secondary pages | Push-list of full-screen pages with a back button: **Snapshots & ZS3**, **Screen (VNC)**, **Devices & routing**, **About/status**. |
 
 `Step │ Roll` and `Presets │ Params │ FX` are modes of one screen, not
 navigation levels. Top tabs switch jobs; state (focused deck, transport,
 scroll, search) is preserved. Switching away from Play releases held notes.
+
+**Clear asks first, everywhere.** The sequencer's `clear` button is a
+two-step confirm on desktop and compact alike: the first click only arms it
+(danger styling; the timer disarms it after a moment), the second click applies
+the clear. In **Steps** view it clears every lane of the scene (`clear` →
+`confirm clear?`). In **Roll** view it clears only the focused deck's lane
+(`clear deck` → `confirm clear deck?`, sending `POST /api/seq/clear` with that
+deck's channel). Both targets snapshot the mutated lane pattern(s) server-side,
+so undo/redo on the focused deck applies to clears just like note edits.
+Switching view or scene, or leaving the Seq workspace, resets the armed state.
+
+### Sequencer piano roll
+
+The Roll view edits the focused deck as a grid of pitch rows × step columns
+with playhead and beat lines:
+
+- **Drag to paint / erase.** Pointer-down on an empty cell paints a note using
+the current velocity and gate defaults; dragging across further empty cells
+paints a run. Pointer-down on a note (or any cell covered by its duration
+tail) switches the gesture to erase and removes the owning note from its start
+step; dragging across tails erases their owners. Drag edits are idempotent (no
+duplicate notes and no overlapping tails on the same pitch) and queue in
+order, so undo/redo applies to them like any other note edit. Release,
+pointer-cancel, window blur, view change or scene change ends the gesture.
+Roll cells use `touch-action: none`, so touch drags paint rather than scroll;
+scroll the grid from its key column or edges. Cells remain buttons:
+Enter/Space toggles the cell, and pressing a tail cell erases the owning note at
+its start step.
+- **Velocity and note length defaults.** The roll header's `vel` input
+(1–127, default 100) and `gate` select (1, 2, 4, 8, or 16 steps, default 1)
+set the velocity and duration for newly painted notes. Both values persist in
+browser prefs (`seqRollVelocity`, `seqRollDuration`); notes already on the
+engine keep their own server metadata (velocity and duration).
+- **Sustain tails.** A note start cell shows as `on`; cells covered by its
+duration render as a dimmer `tail` with the owning start step in
+`data-start`. Each cell's title/aria-label reports the note name, step,
+velocity and duration (or that it is empty and which defaults a paint would
+use).
+- **Pitch window.** `− oct` / `+ oct` shift the persisted `octave` preference
+(shared with the Play keyboard), moving the visible pitch window low–high
+range (e.g. `C2–C5`, shown in `#seq-roll-range`). The same controls are present
+on desktop and compact layouts and wrap without horizontal overflow; the grid
+itself stays scrollable.
 
 ### Sequencer recording
 

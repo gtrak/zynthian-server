@@ -1,0 +1,22 @@
+services:
+  simulator:
+    build:
+      context: ../..
+      dockerfile: ops/integration/simulator/Dockerfile
+    ports:
+      - "${SIM_PORT:-8099}:8099"
+    environment:
+      SIM_PORT: "8099"
+      SIM_PUBLIC: /app/public
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/api/health', timeout=1)",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+      start_period: 2s

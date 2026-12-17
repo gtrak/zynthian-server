@@ -206,6 +206,8 @@ describe("routing", () => {
     expect(routeTab({ _tag: "MoreSetlist" })).toBe("more")
     expect(moreTitle({ _tag: "MoreSetlist" })).toBe("Setlist")
     expect(moreTitle({ _tag: "MoreAbout" })).toBe("About & status")
+    // The device page is titled with the device it configures.
+    expect(moreTitle({ _tag: "MoreDevice", name: "LPK25 MIDI 1" })).toBe("LPK25 MIDI 1")
   })
   test("compact breakpoint matches the CSS media query", () => {
     expect(isCompactViewport({ width: 390, height: 844 })).toBe(true)
@@ -233,6 +235,8 @@ describe("preferences", () => {
       ["octave", "999"],
       ["surface", "pads"],
       ["seqView", "roll"],
+      ["seqRollVelocity", "110"],
+      ["seqRollDuration", "4"],
       ["rackPage", "Env"],
       ["followFocus", "1"],
       ["monitorMode", "balanced"],
@@ -260,6 +264,8 @@ describe("preferences", () => {
       octave: 96,
       surface: "pads",
       seqView: "roll",
+      seqRollVelocity: 110,
+      seqRollDuration: 4,
       followFocus: true,
       devFollow: [4],
       monitorMode: "balanced",
@@ -279,6 +285,29 @@ describe("preferences", () => {
     expect(defaults.octave).toBe(48)
     expect(defaults.surface).toBe("keys")
     expect(defaults.hash).toBe("#/seq")
+    expect(defaults.seqRollVelocity).toBe(100)
+    expect(defaults.seqRollDuration).toBe(1)
+  })
+  test("stored roll velocity/duration preferences sanitize out-of-range and invalid values", () => {
+    const props = (velocity: string | null, duration: string | null) =>
+      readInitialProps(
+        {
+          getItem: (k) =>
+            k === "seqRollVelocity" ? velocity : k === "seqRollDuration" ? duration : null,
+        },
+        {
+          viewport: { width: 1200, height: 800 },
+          hash: "#/play",
+          historyState: null,
+          fullscreen: false,
+          online: true,
+        },
+      )
+    expect(props("999", "16")).toMatchObject({ seqRollVelocity: 127, seqRollDuration: 16 })
+    expect(props("0", "2")).toMatchObject({ seqRollVelocity: 1, seqRollDuration: 2 })
+    expect(props("abc", "3")).toMatchObject({ seqRollVelocity: 100, seqRollDuration: 1 })
+    expect(props("", "")).toMatchObject({ seqRollVelocity: 100, seqRollDuration: 1 })
+    expect(props(null, "8")).toMatchObject({ seqRollVelocity: 100, seqRollDuration: 8 })
   })
 })
 
@@ -313,16 +342,34 @@ describe("server normalization", () => {
           },
         ],
         devices: [{ zmip: 1, name: "Launchpad X" }],
+        ts: 1700000000.25,
+        active_chain_id: 2,
       },
     })
     const state = normalizeApiState(raw)
     expect(state.midiSlot).toBe("ZynMidiRouter:dev3_in")
     expect(state.audioListeners).toBe(0)
     expect(state.devices).toEqual([{ index: 1, name: "LPK25", aliases: ["USB:1.1.4/LPK25 IN 1", "LPK25"] }])
+    expect(state.zynthian.ts).toBe(1700000000.25)
+    expect(state.zynthian.activeChainId).toBe(2)
     expect(state.zynthian.chains[1]?.mixer).toEqual({ level: 0.5, balance: 0, mute: true, solo: false })
     expect(state.zynthian.chains[1]?.processors[0]?.controllers[0]).toMatchObject({ symbol: "volume", value: 96, min: 0, max: 1 })
     expect(state.zynthian.chains[1]?.processors[0]?.controllers[1]).toMatchObject({ toggle: true, labels: ["off", "on"] })
     expect(() => Schema.decodeUnknownSync(RawApiState)({ zynthian: { chains: "nope" } })).toThrow()
+  })
+  test("snapshot ts and active chain default safely for older payloads", () => {
+    const bare = normalizeApiState(Schema.decodeUnknownSync(RawApiState)({}))
+    expect(bare.zynthian.ts).toBe(0)
+    expect(bare.zynthian.activeChainId).toBeNull()
+    const nullish = normalizeApiState(
+      Schema.decodeUnknownSync(RawApiState)({ zynthian: { ts: null, active_chain_id: null } }),
+    )
+    expect(nullish.zynthian.ts).toBe(0)
+    expect(nullish.zynthian.activeChainId).toBeNull()
+    const rounded = normalizeApiState(
+      Schema.decodeUnknownSync(RawApiState)({ zynthian: { active_chain_id: 3.6 } }),
+    )
+    expect(rounded.zynthian.activeChainId).toBe(4)
   })
   test("physical devices pair a capture by exact JACK alias before name fallback", () => {
     // Real shape from the box where amidi -l order had swapped names:

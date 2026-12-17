@@ -61,3 +61,14 @@ recover:
 # Read-only recovery status report (exit 0 only if healthy)
 recover-status:
 	bash ops/recover-box.sh --status
+
+# Hardware-independent integration suite against a fresh Docker simulator
+integration-sim:
+	bash ops/integration/run.sh sim
+
+# Safe integration suite against the live box (restores baseline state)
+integration-live:
+	bash ops/integration/run.sh live
+
+# Alias for the default simulator target
+integration: integration-sim

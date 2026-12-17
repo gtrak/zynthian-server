@@ -176,7 +176,8 @@ export const moreTitle = (route: Route): string => {
     case "MoreAbout":
       return "About & status"
     case "MoreDevice":
-      return "Device routing"
+      // The device page is titled with the device it configures.
+      return route.name
     default:
       return "More"
   }

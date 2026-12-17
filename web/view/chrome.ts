@@ -238,28 +238,32 @@ export const topbarNode = (h: H, model: AppModel) => {
   )
 }
 
-const padOptsNode = (h: H, model: AppModel): unknown[] => {
+export const padOptsNode = (h: H, model: AppModel): unknown[] => {
   const compact = isCompactViewport(model.viewport)
   const lp = model.lp
   if (model.surface !== "pads") {
-    if (!compact) return []
+    // Keys surface: octave stepping, the current octave and Launchpad help are
+    // shared by the desktop surface bar and the compact Play screen.
     return [
       h.button
+        .id("oct-down")
         .class("tab")
         .attrs({ type: "button", title: "octave down", "aria-label": "octave down" })
         .on("click", () => AppMessage.ClickedOctaveShift({ delta: -12 }))
         .children("− oct"),
-      h.span.class("hint").children(`C${Math.floor(model.octave / 12) - 1}`),
+      h.span.id("oct-label").class("hint").children(`C${Math.floor(model.octave / 12) - 1}`),
       h.button
+        .id("oct-up")
         .class("tab")
         .attrs({ type: "button", title: "octave up", "aria-label": "octave up" })
         .on("click", () => AppMessage.ClickedOctaveShift({ delta: 12 }))
         .children("+ oct"),
       h.button
+        .id("lp-help-btn")
         .class("tab")
         .attrs({ type: "button", title: "How to use the Launchpad", "aria-label": "Launchpad help" })
         .on("click", () => AppMessage.ClickedLpHelp())
-        .children("?"),
+        .children(compact ? "?" : "launchpad help"),
     ]
   }
   const mode = lp.padMode
@@ -388,6 +392,7 @@ const padOptsNode = (h: H, model: AppModel): unknown[] => {
   }
   nodes.push(
     h.button
+      .id("lp-help-btn")
       .class("tab")
       .attrs({ type: "button", title: "How to use the Launchpad", "aria-label": "Launchpad help" })
       .on("click", () => AppMessage.ClickedLpHelp())
@@ -396,7 +401,7 @@ const padOptsNode = (h: H, model: AppModel): unknown[] => {
   return nodes
 }
 
-const deckRail = (h: H, model: AppModel) => {
+export const deckRail = (h: H, model: AppModel) => {
   const list = decksOf(model)
   const focus = focusDeck(model)
   return h.aside.id("decks").children(
@@ -424,6 +429,26 @@ const deckRail = (h: H, model: AppModel) => {
           ),
           focused
             ? h.div.class("deck-actions").children(
+                h.button
+                  .class("mini")
+                  .attrs({
+                    type: "button",
+                    title: `previous preset on focused deck ${deckTitle(d)}`,
+                    "aria-label": "previous preset",
+                  })
+                  .disabled(syn === null)
+                  .on("click", () => AppMessage.ClickedSoundPresetPrev())
+                  .children("‹"),
+                h.button
+                  .class("mini")
+                  .attrs({
+                    type: "button",
+                    title: `next preset on focused deck ${deckTitle(d)}`,
+                    "aria-label": "next preset",
+                  })
+                  .disabled(syn === null)
+                  .on("click", () => AppMessage.ClickedSoundPresetNext())
+                  .children("›"),
                 h.button
                   .class("mini")
                   .attrs({ type: "button" })

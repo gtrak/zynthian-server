@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Schema } from "effect"
 import { Html } from "effect/ui/html"
-import { HtmlScene } from "effect/ui/html/testing"
+import { HtmlLocator, HtmlScene } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { AppMessage } from "../domain/messages.js"
 import type { AppModel } from "../domain/model.js"
@@ -17,10 +17,13 @@ import {
   snapshotOverlayNode,
 } from "../view/overlays.js"
 import { mixerOverlayNode } from "../view/mixer.js"
-import { topbarNode } from "../view/chrome.js"
+import { deckRail, padOptsNode, topbarNode } from "../view/chrome.js"
+import { rackNodes } from "../view/rack.js"
+import { RollDragMount } from "../mounts/roll.js"
 import { soundNode } from "../view/sound.js"
-import { baseModel, seqScenesFixture, seqTimingFixture } from "./fixtures.js"
-import { applySeqScenes, applySeqTiming } from "../core/sequencer.js"
+import { baseModel, seqScenesFixture, seqStateFixture, seqTimingFixture } from "./fixtures.js"
+import { decksOf } from "../core/decks.js"
+import { applySeqScenes, applySeqState, applySeqTiming } from "../core/sequencer.js"
 import { initialSnapshotOpenState } from "../core/snapshots.js"
 import { FocusInputMount, ModalFocusMount } from "../mounts/focus.js"
 
@@ -42,6 +45,27 @@ const seqModel = (): AppModel => {
     seqScene: 0,
     seq: applySeqTiming(applySeqScenes(m.seq, seqScenesFixture()), seqTimingFixture()),
   }
+}
+
+/** Roll view with duration metadata: C4 at step 0 for 4 steps, E4 at step 6 for 2. */
+const rollModel = (): AppModel => {
+  const base = seqModel()
+  const fixture = seqStateFixture()
+  const state = {
+    ...fixture,
+    decks: fixture.decks.map((d) =>
+      d.chan === 0
+        ? {
+            ...d,
+            notes: [
+              { step: 0, note: 60, velocity: 90, duration: 4 },
+              { step: 6, note: 64, velocity: 110, duration: 2 },
+            ],
+          }
+        : d,
+    ),
+  }
+  return { ...base, seqView: "roll", seq: applySeqState(base.seq, state, decksOf(base)) }
 }
 
 const attrsOf = (node: Locator.Node | undefined) => node?.attrs ?? {}
@@ -75,11 +99,14 @@ describe("view accessibility names and rename focus", () => {
             harness({ ...seqModel(), seqView: "roll" }, (h, m) => seqNode(h, m)),
             {},
           )
+          roll.expectMount(RollDragMount({ deckId: 2 }))
           const rollCells = roll.all(Locator.className("roll-cell"))
           expect(rollCells.length).toBeGreaterThan(0)
           for (const cell of rollCells) {
             const attrs = attrsOf(cell)
-            expect(attrs["aria-label"]).toMatch(/ step \d+ note .+ (on|off)$/)
+            expect(attrs["aria-label"]).toMatch(
+              / step \d+ note .+ (off · new note velocity \d+ duration [\d.]+|(start|tail) on velocity \d+ duration [\d.]+)$/,
+            )
             expect(["true", "false"]).toContain(attrs["aria-pressed"] ?? "")
           }
         }),
@@ -466,5 +493,495 @@ describe("view accessibility names and rename focus", () => {
         }),
       ),
     )
+  })
+})
+
+const recordHarness = (
+  model: AppModel,
+  render: (h: Html.H<AppMessage>, m: AppModel) => unknown,
+  messages: AppMessage[],
+) =>
+  Html.component({
+    name: "ParityHarness",
+    model: Schema.Null,
+    message: AppMessage,
+  }).make({
+    init: () => null,
+    update: ($, message) => {
+      messages.push(message)
+      return $.model
+    },
+    view: (h) => render(h, model) as never,
+  })
+
+const fxEngineCatalog = {
+  _tag: "Ready" as const,
+  engines: [
+    { code: "REV", name: "Reverb", cat: "Reverb FX", type: "Audio Effect" },
+    { code: "ZY", name: "ZynAddSubFX", cat: "Synth", type: "Synth" },
+  ],
+}
+
+/** Focused deck with a synth but no controllers: the rack renders no knob mounts. */
+const controllerlessRack = (): AppModel => {
+  const base = baseModel()
+  return {
+    ...base,
+    z: {
+      ...base.z,
+      chains: base.z.chains.map((c) =>
+        c.id === 2
+          ? {
+              ...c,
+              processors: c.processors.map((p) =>
+                p.kind === "synth" ? { ...p, controllers: [] } : p,
+              ),
+            }
+          : c,
+      ),
+    },
+  }
+}
+
+describe("desktop/compact parity controls", () => {
+  test("keys surface shows octave ± / octave label / Launchpad help on both layouts", () => {
+    for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+      const messages: AppMessage[] = []
+      const model: AppModel = { ...baseModel(), viewport, surface: "keys", octave: 60 }
+      const s = HtmlScene.start(
+        recordHarness(
+          model,
+          (h, m) => h.div.class("surface-bar").children(...(padOptsNode(h, m) as never[])),
+          messages,
+        ),
+        {},
+      )
+      expect(attrsOf(s.query(Locator.attr("id", "oct-down")))["aria-label"]).toBe("octave down")
+      expect(attrsOf(s.query(Locator.attr("id", "oct-up")))["aria-label"]).toBe("octave up")
+      expect(Locator.textOf(s.get(Locator.attr("id", "oct-label")))).toBe("C4")
+      expect(attrsOf(s.query(Locator.attr("id", "lp-help-btn")))["aria-label"]).toBe(
+        "Launchpad help",
+      )
+      s.click(Locator.attr("id", "oct-down"))
+      s.click(Locator.attr("id", "oct-up"))
+      s.click(Locator.attr("id", "lp-help-btn"))
+      expect(messages).toEqual([
+        AppMessage.ClickedOctaveShift({ delta: -12 }),
+        AppMessage.ClickedOctaveShift({ delta: 12 }),
+        AppMessage.ClickedLpHelp(),
+      ])
+    }
+  })
+
+  test("pads surface keeps its own octave-free strip and Launchpad help", () => {
+    const model: AppModel = { ...baseModel(), surface: "pads" }
+    const s = HtmlScene.start(
+      recordHarness(
+        model,
+        (h, m) => h.div.class("surface-bar").children(...(padOptsNode(h, m) as never[])),
+        [],
+      ),
+      {},
+    )
+    // Keys-only octave controls are absent on the pads surface; help stays.
+    expect(s.query(Locator.attr("id", "oct-down"))).toBeUndefined()
+    expect(s.query(Locator.attr("id", "oct-label"))).toBeUndefined()
+    expect(attrsOf(s.query(Locator.attr("id", "lp-help-btn")))["aria-label"]).toBe(
+      "Launchpad help",
+    )
+  })
+
+  test("desktop deck rail steps the focused deck's presets", () => {
+    const messages: AppMessage[] = []
+    const s = HtmlScene.start(recordHarness(baseModel(), (h, m) => deckRail(h, m), messages), {})
+    const prev = s.get(Locator.attr("aria-label", "previous preset"))
+    const next = s.get(Locator.attr("aria-label", "next preset"))
+    expect(attrsOf(prev).title).toContain("focused deck")
+    expect(attrsOf(next).title).toContain("focused deck")
+    expect(attrsOf(prev).disabled).toBeUndefined()
+    expect(attrsOf(next).disabled).toBeUndefined()
+    // Only the focused deck carries preset steppers.
+    expect(s.all(Locator.attr("aria-label", "previous preset")).length).toBe(1)
+    s.click(Locator.attr("aria-label", "previous preset"))
+    s.click(Locator.attr("aria-label", "next preset"))
+    expect(messages).toEqual([
+      AppMessage.ClickedSoundPresetPrev(),
+      AppMessage.ClickedSoundPresetNext(),
+    ])
+
+    // A focused deck without an instrument disables the steppers.
+    const base = baseModel()
+    const noSynth: AppModel = {
+      ...base,
+      z: {
+        ...base.z,
+        chains: base.z.chains.map((c) => (c.id === 2 ? { ...c, processors: [] } : c)),
+      },
+      focusDeckId: 2,
+    }
+    const s2 = HtmlScene.start(recordHarness(noSynth, (h, m) => deckRail(h, m), []), {})
+    expect(attrsOf(s2.get(Locator.attr("aria-label", "previous preset"))).disabled).toBe("")
+    expect(attrsOf(s2.get(Locator.attr("aria-label", "next preset"))).disabled).toBe("")
+  })
+
+  test("desktop rack adds effects through the shared picker", () => {
+    const messages: AppMessage[] = []
+    const closed = HtmlScene.start(
+      recordHarness(
+        controllerlessRack(),
+        (h, m) => h.div.children(...(rackNodes(h, m) as never[])),
+        messages,
+      ),
+      {},
+    )
+    const button = closed.get(Locator.attr("aria-label", "add effect"))
+    expect(attrsOf(button).title).toBe("add an effect to this deck")
+    expect(Locator.textOf(button)).toBe("＋ fx")
+    closed.click(Locator.attr("aria-label", "add effect"))
+    expect(messages).toEqual([AppMessage.ClickedFxAdd()])
+  })
+
+  test("the open desktop FX picker searches, adds, cancels and retries the catalog", () => {
+    const openMessages: AppMessage[] = []
+    const openModel: AppModel = {
+      ...controllerlessRack(),
+      sound: {
+        ...controllerlessRack().sound,
+        fx: { ...controllerlessRack().sound.fx, add: { _tag: "Open", query: "" } },
+      },
+      engineCatalog: fxEngineCatalog,
+    }
+    const open = HtmlScene.start(
+      recordHarness(
+        openModel,
+        (h, m) => h.div.children(...(rackNodes(h, m) as never[])),
+        openMessages,
+      ),
+      {},
+    )
+    expect(attrsOf(open.query(Locator.className("search")))["aria-label"]).toBe("search effects")
+    // Only Audio Effects are listed: the synth engine is filtered out.
+    const items = open.all(Locator.className("browser-item"))
+    expect(items.map((i) => Locator.textOf(i))).toEqual(["ReverbReverb FX"])
+    open.fire(Locator.className("search"), "input", {
+      value: "rev",
+      checked: false,
+      files: [],
+      composing: false,
+      inputType: "insertText",
+    })
+    open.click(Locator.className("browser-item"))
+    open.click(Locator.text("cancel"))
+    expect(openMessages).toEqual([
+      AppMessage.UpdatedFxQuery({ query: "rev" }),
+      AppMessage.ClickedFxAddEngine({ deckId: 2, engineCode: "REV", engineName: "Reverb" }),
+      AppMessage.ClickedFxAddCancel(),
+    ])
+
+    // A failed catalog shows the error and a retry that reloads it.
+    const retryMessages: AppMessage[] = []
+    const failedModel: AppModel = {
+      ...openModel,
+      engineCatalog: { _tag: "Failed", message: "catalog down" },
+    }
+    const failed = HtmlScene.start(
+      recordHarness(
+        failedModel,
+        (h, m) => h.div.children(...(rackNodes(h, m) as never[])),
+        retryMessages,
+      ),
+      {},
+    )
+    expect(Locator.textOf(failed.get(Locator.className("rack-fx-add")))).toContain("catalog down")
+    failed.click(Locator.text("retry"))
+    expect(retryMessages).toEqual([AppMessage.ClickedRetryEngineCatalog()])
+  })
+
+  test("compact Sound→FX uses the same shared picker", () => {
+    const closedMessages: AppMessage[] = []
+    const base = baseModel()
+    const closedModel: AppModel = { ...base, sound: { ...base.sound, tab: "fx" } }
+    const closed = HtmlScene.start(
+      recordHarness(closedModel, (h, m) => soundNode(h, m), closedMessages),
+      {},
+    )
+    const add = closed.get(Locator.attr("aria-label", "add effect"))
+    expect(Locator.textOf(add)).toBe("＋ add effect")
+    closed.click(Locator.attr("aria-label", "add effect"))
+    expect(closedMessages).toEqual([AppMessage.ClickedFxAdd()])
+
+    const openMessages: AppMessage[] = []
+    const openModel: AppModel = {
+      ...closedModel,
+      sound: { ...closedModel.sound, fx: { ...closedModel.sound.fx, add: { _tag: "Open", query: "" } } },
+      engineCatalog: fxEngineCatalog,
+    }
+    const open = HtmlScene.start(
+      recordHarness(openModel, (h, m) => soundNode(h, m), openMessages),
+      {},
+    )
+    expect(attrsOf(open.query(Locator.className("search")))["aria-label"]).toBe("search effects")
+    expect(open.all(Locator.className("browser-item")).map((i) => Locator.textOf(i))).toEqual([
+      "ReverbReverb FX",
+    ])
+    open.click(Locator.className("browser-item"))
+    open.click(Locator.text("cancel"))
+    expect(openMessages).toEqual([
+      AppMessage.ClickedFxAddEngine({ deckId: 2, engineCode: "REV", engineName: "Reverb" }),
+      AppMessage.ClickedFxAddCancel(),
+    ])
+  })
+
+  test("the clear button asks for confirmation on desktop too", () => {
+    const idle = seqModel()
+    const messages: AppMessage[] = []
+    const armed = HtmlScene.start(
+      recordHarness({ ...idle, seqClearArmed: true }, (h, m) => seqNode(h, m), messages),
+      {},
+    )
+    const btn = armed.get(Locator.attr("id", "seq-clear"))
+    expect(attrsOf(btn).class).toContain("danger")
+    expect(attrsOf(btn)["aria-label"]).toBe("confirm clear")
+    expect(Locator.textOf(btn)).toBe("confirm clear?")
+    armed.click(Locator.attr("id", "seq-clear"))
+    expect(messages).toEqual([AppMessage.ClickedSeqClear()])
+
+    const unarmed = HtmlScene.start(recordHarness(idle, (h, m) => seqNode(h, m), []), {})
+    const clear = unarmed.get(Locator.attr("id", "seq-clear"))
+    expect(attrsOf(clear)["aria-label"]).toBe("clear pattern")
+    expect(Locator.textOf(clear)).toBe("clear")
+  })
+
+  test("desktop preset overlay lists favorites and recents like compact", async () => {
+    const base = baseModel()
+    const model: AppModel = {
+      ...base,
+      browserOverlay: {
+        _tag: "Presets",
+        deckId: 2,
+        banks: [{ index: 0, name: "Bank A" }],
+        bank: 0,
+        presets: [
+          { index: 0, name: "Brass" },
+          { index: 1, name: "Lead" },
+        ],
+        query: "",
+        favOnly: false,
+        loading: false,
+        error: null,
+      },
+      favorites: {
+        loaded: true,
+        favorites: [{ engine: "ZynAddSubFX", bank: "Bank A", preset: "Brass", name: "Bank A/Brass" }],
+        recents: [{ engine: "ZynAddSubFX", bank: "Bank A", preset: "Lead", name: "Bank A/Lead" }],
+        error: null,
+        pending: false,
+      },
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const scene = yield* HtmlScene.make(
+            harness(model, (h, m) => browserOverlayNode(h, m)),
+            {},
+          )
+          const favs = scene.all(
+            Locator.inside(Locator.attr("id", "browser-fav-list"), Locator.className("browser-chip")),
+          )
+          const recents = scene.all(
+            Locator.inside(
+              Locator.attr("id", "browser-recent-list"),
+              Locator.className("browser-chip"),
+            ),
+          )
+          expect(favs.map((n) => Locator.textOf(n))).toEqual(["Bank A/Brass"])
+          expect(recents.map((n) => Locator.textOf(n))).toEqual(["Bank A/Lead"])
+          scene.expectMount(ModalFocusMount({}))
+        }),
+      ),
+    )
+  })
+})
+
+describe("roll editor controls and cells (issue 024)", () => {
+  test("roll header exposes pitch window, velocity and gate controls on desktop and compact", () => {
+    for (const viewport of [
+      { width: 1280, height: 800 },
+      { width: 390, height: 844 },
+      { width: 844, height: 390 },
+    ]) {
+      const base = rollModel()
+      const model: AppModel = {
+        ...base,
+        viewport,
+        seq: { ...base.seq, rollVelocity: 110, rollDuration: 4 },
+      }
+      const messages: AppMessage[] = []
+      const s = HtmlScene.start(recordHarness(model, (h, m) => seqNode(h, m), messages), {})
+      s.expectMount(RollDragMount({ deckId: 2 }))
+
+      expect(attrsOf(s.query(Locator.attr("id", "seq-roll-oct-down")))["aria-label"]).toBe(
+        "pitch octave down",
+      )
+      expect(attrsOf(s.query(Locator.attr("id", "seq-roll-oct-up")))["aria-label"]).toBe(
+        "pitch octave up",
+      )
+      expect(Locator.textOf(s.get(Locator.attr("id", "seq-roll-range")))).toBe("C2–C5")
+
+      const vel = s.get(Locator.attr("id", "seq-roll-velocity"))
+      expect(attrsOf(vel)["aria-label"]).toBe("note velocity")
+      expect(attrsOf(vel).min).toBe("1")
+      expect(attrsOf(vel).max).toBe("127")
+      expect(HtmlLocator.value(vel)).toBe("110")
+
+      const gate = s.get(Locator.attr("id", "seq-roll-gate"))
+      expect(attrsOf(gate)["aria-label"]).toBe("note length (steps)")
+      expect(HtmlLocator.value(gate)).toBe("4")
+      expect(
+        s
+          .all(Locator.inside(Locator.attr("id", "seq-roll-gate"), Locator.tag("option")))
+          .map((n) => Locator.textOf(n)),
+      ).toEqual(["1 step", "2 steps", "4 steps", "8 steps", "16 steps"])
+
+      const hint = Locator.textOf(s.get(Locator.attr("id", "seq-hint")))
+      expect(hint).toContain("drag to paint / erase")
+      expect(hint).toContain("gate")
+      expect(hint).toContain("velocity")
+      expect(hint).toContain("oct")
+
+      s.click(Locator.attr("id", "seq-roll-oct-down"))
+      s.click(Locator.attr("id", "seq-roll-oct-up"))
+      s.change(Locator.attr("id", "seq-roll-velocity"), "120")
+      s.change(Locator.attr("id", "seq-roll-gate"), "8")
+      expect(messages).toEqual([
+        AppMessage.ClickedOctaveShift({ delta: -12 }),
+        AppMessage.ClickedOctaveShift({ delta: 12 }),
+        AppMessage.UpdatedSeqRollVelocity({ value: "120" }),
+        AppMessage.UpdatedSeqRollDuration({ value: 8 }),
+      ])
+    }
+  })
+
+  test("roll cells render on/tail classes and velocity/duration metadata from note meta", async () => {
+    const model = rollModel()
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const s = yield* HtmlScene.make(harness(model, (h, m) => seqNode(h, m)), {})
+          s.expectMount(RollDragMount({ deckId: 2 }))
+          const cell = (step: number, note: number) =>
+            s.get(
+              Locator.and(
+                Locator.attr("data-step", String(step)),
+                Locator.attr("data-note", String(note)),
+              ),
+            )
+          const classes = (node: Locator.Node | undefined) =>
+            (attrsOf(node).class ?? "").split(/\s+/)
+
+          const start = cell(0, 60)
+          expect(classes(start)).toContain("on")
+          expect(classes(start)).not.toContain("tail")
+          expect(attrsOf(start)["data-start"]).toBe("0")
+          expect(attrsOf(start)["aria-pressed"]).toBe("true")
+          expect(attrsOf(start)["aria-label"]).toContain("start on velocity 90 duration 4")
+          expect(attrsOf(start).title).toContain("C4")
+          expect(attrsOf(start).title).toContain("velocity 90")
+          expect(attrsOf(start).title).toContain("duration 4")
+
+          for (const stepNo of [1, 2, 3]) {
+            const tail = cell(stepNo, 60)
+            expect(classes(tail)).toContain("tail")
+            expect(classes(tail)).not.toContain("on")
+            expect(attrsOf(tail)["data-start"]).toBe("0")
+            expect(attrsOf(tail)["aria-pressed"]).toBe("true")
+            expect(attrsOf(tail)["aria-label"]).toContain("tail on velocity 90 duration 4")
+          }
+
+          const afterTail = cell(4, 60)
+          expect(classes(afterTail)).not.toContain("on")
+          expect(classes(afterTail)).not.toContain("tail")
+          expect(attrsOf(afterTail)["aria-pressed"]).toBe("false")
+          expect(attrsOf(afterTail)["data-start"]).toBeUndefined()
+          expect(attrsOf(afterTail)["aria-label"]).toContain(
+            "off · new note velocity 100 duration 1",
+          )
+
+          const secondStart = cell(6, 64)
+          expect(classes(secondStart)).toContain("on")
+          expect(attrsOf(secondStart)["data-start"]).toBe("6")
+          expect(attrsOf(secondStart)["aria-label"]).toContain("start on velocity 110 duration 2")
+          const secondTail = cell(7, 64)
+          expect(classes(secondTail)).toContain("tail")
+          expect(attrsOf(secondTail)["data-start"]).toBe("6")
+          expect(attrsOf(secondTail)["aria-label"]).toContain("tail on velocity 110 duration 2")
+        }),
+      ),
+    )
+  })
+
+  test("roll cell pointer and keyboard handlers emit drag and toggle messages", () => {
+    const messages: AppMessage[] = []
+    const base = rollModel()
+    const dragging: AppModel = {
+      ...base,
+      seq: { ...base.seq, rollDrag: { deckId: 2, pointerId: 7, mode: "paint" } },
+    }
+    const s = HtmlScene.start(
+      recordHarness(dragging, (h, m) => seqNode(h, m), messages),
+      {},
+    )
+    s.expectMount(RollDragMount({ deckId: 2 }))
+    const cell = (step: number, note: number) =>
+      Locator.and(Locator.attr("data-step", String(step)), Locator.attr("data-note", String(note)))
+    const pointer = (pointerId: number) => ({
+      button: 0,
+      x: 0,
+      y: 0,
+      shift: false,
+      ctrl: false,
+      alt: false,
+      meta: false,
+      pointerId,
+      pointerType: "mouse",
+    })
+    s.fire(cell(2, 62), "pointerdown", pointer(7))
+    s.fire(cell(3, 62), "pointerenter", pointer(7))
+    s.fire(cell(3, 62), "pointerup", pointer(7))
+    s.fire(cell(4, 62), "keydown", { key: "Enter", code: "Enter", repeat: false })
+    s.fire(cell(4, 62), "keydown", { key: " ", code: "Space", repeat: false })
+    expect(messages).toEqual([
+      AppMessage.SeqRollDragStart({ deckId: 2, step: 2, note: 62, pointerId: 7 }),
+      AppMessage.SeqRollDragEnter({ deckId: 2, step: 3, note: 62, pointerId: 7 }),
+      AppMessage.SeqRollDragEnd({ pointerId: 7 }),
+      AppMessage.ClickedSeqRollCell({ deckId: 2, step: 4, note: 62 }),
+      AppMessage.ClickedSeqRollCell({ deckId: 2, step: 4, note: 62 }),
+    ])
+  })
+
+  test("roll clear button labels the focused deck lane", () => {
+    const roll = rollModel()
+    const messages: AppMessage[] = []
+    const unarmed = HtmlScene.start(
+      recordHarness(roll, (h, m) => seqNode(h, m), messages),
+      {},
+    )
+    unarmed.expectMount(RollDragMount({ deckId: 2 }))
+    const clear = unarmed.get(Locator.attr("id", "seq-clear"))
+    expect(Locator.textOf(clear)).toBe("clear deck")
+    expect(attrsOf(clear)["aria-label"]).toBe("clear deck")
+    expect(attrsOf(clear).title).toBe("clear deck pattern")
+    unarmed.click(Locator.attr("id", "seq-clear"))
+    expect(messages).toEqual([AppMessage.ClickedSeqClear()])
+
+    const armed = HtmlScene.start(
+      recordHarness({ ...roll, seqClearArmed: true }, (h, m) => seqNode(h, m), []),
+      {},
+    )
+    armed.expectMount(RollDragMount({ deckId: 2 }))
+    const btn = armed.get(Locator.attr("id", "seq-clear"))
+    expect(Locator.textOf(btn)).toBe("confirm clear deck?")
+    expect(attrsOf(btn)["aria-label"]).toBe("confirm clear deck")
+    expect(attrsOf(btn).class).toContain("danger")
   })
 })

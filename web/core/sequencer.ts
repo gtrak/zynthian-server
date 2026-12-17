@@ -13,6 +13,7 @@ import type {
   SeqState,
   SeqStepNotes,
   SeqNote,
+  SeqRollDrag,
   SeqRecordState,
   SeqRecordStatus,
   SeqTiming,
@@ -29,28 +30,68 @@ import {
   deckChannel,
   defaultSeqNote,
 } from "./pitch.js"
+import { clampRollVelocity, sanitizeRollDuration } from "./prefs.js"
 
 export const SEQ_HINT = "one row per deck — tap steps to build a pattern"
+export const SEQ_ROLL_HINT =
+  "drag to paint / erase notes · gate + velocity set new notes · ± oct moves pitch window"
 export const DEFAULT_STEPS = 16
 
 export const notesAt = (lane: SeqLane, step: number): ReadonlyArray<number> =>
   lane.notes.find((n) => n.step === step)?.notes ?? []
 
-const sortStepNotes = (notes: ReadonlyArray<SeqStepNotes>): ReadonlyArray<SeqStepNotes> =>
-  notes
-    .filter((n) => n.notes.length > 0)
-    .map((n) => ({ step: n.step, notes: Array.from(new Set(n.notes)).sort((a, b) => a - b) }))
-    .sort((a, b) => a.step - b.step)
+const sortMeta = (meta: ReadonlyArray<SeqNote>): ReadonlyArray<SeqNote> =>
+  [...meta].sort((a, b) => a.step - b.step || a.note - b.note)
 
-const withNotes = (lane: SeqLane, step: number, notes: ReadonlyArray<number>): SeqLane => {
-  const next: SeqStepNotes[] = lane.notes
-    .filter((n) => n.step !== step)
-    .map((n) => ({ step: n.step, notes: [...n.notes] }))
-  if (notes.length > 0) {
-    next.push({ step, notes: Array.from(new Set(notes)).sort((a, b) => a - b) })
+const groupStepNotes = (meta: ReadonlyArray<SeqNote>): ReadonlyArray<SeqStepNotes> => {
+  const byStep = new Map<number, number[]>()
+  for (const n of meta) {
+    const cur = byStep.get(n.step)
+    if (cur === undefined) byStep.set(n.step, [n.note])
+    else if (!cur.includes(n.note)) cur.push(n.note)
   }
-  return { ...lane, notes: sortStepNotes(next) }
+  const notes: SeqStepNotes[] = []
+  for (const [step, pitches] of byStep) {
+    notes.push({ step, notes: pitches.slice().sort((a, b) => a - b) })
+  }
+  return notes.sort((a, b) => a.step - b.step)
 }
+
+/** Full note metadata for a lane; legacy lanes without meta derive starts. */
+export const seqLaneNotes = (lane: SeqLane): ReadonlyArray<SeqNote> =>
+  lane.meta !== undefined
+    ? lane.meta
+    : lane.notes.flatMap((n) =>
+        n.notes.map((note) => ({
+          step: n.step,
+          note,
+          velocity: lane.vel,
+          duration: DEFAULT_NOTE_DURATION,
+        })),
+      )
+
+const noteSpan = (n: SeqNote): number =>
+  Math.max(1, Number.isFinite(n.duration) ? Math.ceil(n.duration) : 1)
+
+/** The note whose start/pitch matches the cell and whose duration covers `step`. */
+export const noteCovering = (lane: SeqLane, step: number, note: number): SeqNote | null =>
+  seqLaneNotes(lane).find(
+    (n) => n.note === note && n.step <= step && step < n.step + noteSpan(n),
+  ) ?? null
+
+/** The note starting at exactly this cell, if any. */
+export const noteAt = (lane: SeqLane, step: number, note: number): SeqNote | null =>
+  seqLaneNotes(lane).find((n) => n.step === step && n.note === note) ?? null
+
+const withMeta = (lane: SeqLane, meta: ReadonlyArray<SeqNote>): SeqLane => {
+  const sorted = sortMeta(meta)
+  return { ...lane, notes: groupStepNotes(sorted), meta: sorted }
+}
+
+const rollDefaults = (seq: SeqModel): { readonly velocity: number; readonly duration: number } => ({
+  velocity: clampRollVelocity(seq.rollVelocity),
+  duration: sanitizeRollDuration(seq.rollDuration),
+})
 
 export const defaultLane = (
   seq: SeqModel,
@@ -62,6 +103,7 @@ export const defaultLane = (
   vel: DEFAULT_NOTE_VELOCITY,
   steps: 0,
   notes: [],
+  meta: [],
 })
 
 export const findLane = (seq: SeqModel, chan: number): SeqLane | null =>
@@ -124,17 +166,33 @@ export const seqToggle = (
   if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
   const existing = notesAt(lane, step)
   if (existing.length > 0) {
-    const nextLane = withNotes(lane, step, [])
+    const nextLane = withMeta(
+      lane,
+      seqLaneNotes(lane).filter((n) => n.step !== step),
+    )
     return {
       seq: addPending(upsertLane(seq, nextLane), existing.length),
       requests: existing.map((note) => ({ _tag: "NoteRemove", phrase, chan, step, note })),
     }
   }
+  const defaults = rollDefaults(seq)
   const note = lane.note
+  const nextLane = withMeta(lane, [
+    ...seqLaneNotes(lane),
+    { step, note, velocity: defaults.velocity, duration: defaults.duration },
+  ])
   return {
-    seq: addPending(upsertLane(seq, withNotes(lane, step, [note])), 1),
+    seq: addPending(upsertLane(seq, nextLane), 1),
     requests: [
-      { _tag: "NoteAdd", phrase, chan, step, note, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION },
+      {
+        _tag: "NoteAdd",
+        phrase,
+        chan,
+        step,
+        note,
+        velocity: defaults.velocity,
+        duration: defaults.duration,
+      },
     ],
   }
 }
@@ -150,21 +208,140 @@ export const seqToggleRoll = (
   const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
   const pitch = clampNote(note)
   if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
-  const cur = notesAt(lane, step)
-  if (cur.includes(pitch)) {
-    const next = cur.filter((n) => n !== pitch)
+  const covering = noteCovering(lane, step, pitch)
+  if (covering !== null) {
+    const nextLane = withMeta(
+      lane,
+      seqLaneNotes(lane).filter((n) => !(n.step === covering.step && n.note === pitch)),
+    )
     return {
-      seq: addPending(upsertLane(seq, withNotes(lane, step, next)), 1),
-      requests: [{ _tag: "NoteRemove", phrase, chan, step, note: pitch }],
+      seq: addPending(upsertLane(seq, nextLane), 1),
+      requests: [{ _tag: "NoteRemove", phrase, chan, step: covering.step, note: pitch }],
     }
   }
+  const defaults = rollDefaults(seq)
+  const nextLane = withMeta(lane, [
+    ...seqLaneNotes(lane),
+    { step, note: pitch, velocity: defaults.velocity, duration: defaults.duration },
+  ])
   return {
-    seq: addPending(upsertLane(seq, withNotes(lane, step, [...cur, pitch])), 1),
+    seq: addPending(upsertLane(seq, nextLane), 1),
     requests: [
-      { _tag: "NoteAdd", phrase, chan, step, note: pitch, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION },
+      {
+        _tag: "NoteAdd",
+        phrase,
+        chan,
+        step,
+        note: pitch,
+        velocity: defaults.velocity,
+        duration: defaults.duration,
+      },
     ],
   }
 }
+
+/** Paint one note with the current roll defaults when the cell is uncovered. */
+export const seqPaintNote = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+  phrase = 0,
+): SeqTransition => {
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  const pitch = clampNote(note)
+  if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
+  if (noteCovering(lane, step, pitch) !== null) return { seq, requests: [] }
+  const defaults = rollDefaults(seq)
+  const nextLane = withMeta(lane, [
+    ...seqLaneNotes(lane),
+    { step, note: pitch, velocity: defaults.velocity, duration: defaults.duration },
+  ])
+  return {
+    seq: addPending(upsertLane(seq, nextLane), 1),
+    requests: [
+      {
+        _tag: "NoteAdd",
+        phrase,
+        chan,
+        step,
+        note: pitch,
+        velocity: defaults.velocity,
+        duration: defaults.duration,
+      },
+    ],
+  }
+}
+
+/** Start a roll pointer gesture: paints empty cells, erases notes (incl. tails). */
+export const seqRollDragStart = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+  pointerId: number,
+  phrase = 0,
+): SeqTransition => {
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  const pitch = clampNote(note)
+  if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
+  const covering = noteCovering(lane, step, pitch)
+  if (covering !== null) {
+    const drag: SeqRollDrag = { deckId, pointerId, mode: "erase" }
+    const nextLane = withMeta(
+      lane,
+      seqLaneNotes(lane).filter((n) => !(n.step === covering.step && n.note === pitch)),
+    )
+    return {
+      seq: addPending(upsertLane({ ...seq, rollDrag: drag }, nextLane), 1),
+      requests: [{ _tag: "NoteRemove", phrase, chan, step: covering.step, note: pitch }],
+    }
+  }
+  const painted = seqPaintNote(seq, decks, deckId, step, pitch, phrase)
+  if (painted.requests.length === 0) return { seq, requests: [] }
+  const drag: SeqRollDrag = { deckId, pointerId, mode: "paint" }
+  return { seq: { ...painted.seq, rollDrag: drag }, requests: painted.requests }
+}
+
+/** Continue the active roll gesture; idempotent on covered/empty cells. */
+export const seqRollDragEnter = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+  pointerId: number,
+  phrase = 0,
+): SeqTransition => {
+  const drag = seq.rollDrag
+  if (drag === null || drag.pointerId !== pointerId || drag.deckId !== deckId) {
+    return { seq, requests: [] }
+  }
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  const pitch = clampNote(note)
+  if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
+  const covering = noteCovering(lane, step, pitch)
+  if (drag.mode === "paint") {
+    if (covering !== null) return { seq, requests: [] }
+    return seqPaintNote(seq, decks, deckId, step, pitch, phrase)
+  }
+  if (covering === null) return { seq, requests: [] }
+  const nextLane = withMeta(
+    lane,
+    seqLaneNotes(lane).filter((n) => !(n.step === covering.step && n.note === pitch)),
+  )
+  return {
+    seq: addPending(upsertLane(seq, nextLane), 1),
+    requests: [{ _tag: "NoteRemove", phrase, chan, step: covering.step, note: pitch }],
+  }
+}
+
+export const seqRollDragEnd = (seq: SeqModel, pointerId: number): SeqModel =>
+  seq.rollDrag !== null && seq.rollDrag.pointerId === pointerId
+    ? { ...seq, rollDrag: null }
+    : seq
 
 /** Capture a played note into the deck pattern at the engine's current step. */
 export const seqCapture = (
@@ -179,22 +356,51 @@ export const seqCapture = (
   if (deck === null) return { seq, requests: [] }
   const step = playStepFor(seq, chan)
   if (!stepInRange(lane, step)) return { seq, requests: [] }
-  const cur = notesAt(lane, step)
-  if (cur.includes(pitch)) return { seq, requests: [] }
+  if (noteCovering(lane, step, pitch) !== null) return { seq, requests: [] }
+  const defaults = rollDefaults(seq)
+  const nextLane = withMeta(lane, [
+    ...seqLaneNotes(lane),
+    { step, note: pitch, velocity: defaults.velocity, duration: defaults.duration },
+  ])
   return {
-    seq: addPending(upsertLane(seq, withNotes(lane, step, [...cur, pitch])), 1),
+    seq: addPending(upsertLane(seq, nextLane), 1),
     requests: [
-      { _tag: "NoteAdd", phrase, chan, step, note: pitch, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION },
+      {
+        _tag: "NoteAdd",
+        phrase,
+        chan,
+        step,
+        note: pitch,
+        velocity: defaults.velocity,
+        duration: defaults.duration,
+      },
     ],
   }
 }
 
-/** Clear all deck patterns (the clear button clears every lane). */
+/** Clear all deck patterns (the clear button clears every lane in steps view). */
 export const seqClearAll = (seq: SeqModel, phrase = 0): SeqTransition => {
-  const lanes = seq.lanes.map((l) => ({ ...l, notes: [] }))
+  const lanes = seq.lanes.map((l) => ({ ...l, notes: [], meta: [] }))
   return {
     seq: addPending({ ...seq, lanes }, 1),
     requests: [{ _tag: "Clear", phrase, chan: null }],
+  }
+}
+
+/** Clear only the focused deck's lane (roll view clear). */
+export const seqClearLane = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  phrase = 0,
+): SeqTransition => {
+  const deck = decks.find((d) => d.id === deckId) ?? null
+  if (deck === null) return { seq, requests: [] }
+  const chan = deckChannel(deck)
+  const lanes = seq.lanes.map((l) => (l.chan === chan ? { ...l, notes: [], meta: [] } : l))
+  return {
+    seq: addPending({ ...seq, lanes }, 1),
+    requests: [{ _tag: "Clear", phrase, chan }],
   }
 }
 
@@ -239,9 +445,11 @@ export const seqSetLength = (
   const steps = Math.max(1, Math.min(4096, Math.round(raw)))
   const lane = laneOr(seq, decks, chan)
   const pruned: SeqLane = {
-    ...lane,
+    ...withMeta(
+      lane,
+      seqLaneNotes(lane).filter((n) => n.step < steps),
+    ),
     steps,
-    notes: lane.notes.filter((n) => n.step < steps),
   }
   const next = addPending(upsertLane(seq, pruned), 1)
   return { seq: next, requests: [{ _tag: "Length", phrase, chan, steps }] }
@@ -270,23 +478,14 @@ const lanesFromState = (
   decks: ReadonlyArray<Deck>,
 ): ReadonlyArray<SeqLane> =>
   state.decks.map((d) => {
-    const byStep = new Map<number, number[]>()
-    for (const n of d.notes) {
-      const cur = byStep.get(n.step)
-      if (cur === undefined) byStep.set(n.step, [n.note])
-      else if (!cur.includes(n.note)) cur.push(n.note)
-    }
-    const notes: SeqStepNotes[] = []
-    for (const [step, pitches] of byStep) {
-      notes.push({ step, notes: pitches.slice().sort((a, b) => a - b) })
-    }
-    notes.sort((a, b) => a.step - b.step)
+    const meta = sortMeta(d.notes)
     return {
       chan: d.chan,
       note: defaultSeqNote(decks, seq.notePrefs, d.chan),
       vel: DEFAULT_NOTE_VELOCITY,
       steps: d.steps,
-      notes,
+      notes: groupStepNotes(meta),
+      meta,
     }
   })
 
@@ -390,12 +589,6 @@ export const seqLengthChoices = (steps: number): ReadonlyArray<number> => {
   const base = [16, 32, 48, 64]
   return base.includes(steps) ? base : [...base, steps].sort((a, b) => a - b)
 }
-
-/** Sorted notes for display; old render used all notes including duplicates deduped. */
-export const seqLaneNotes = (lane: SeqLane): ReadonlyArray<SeqNote> =>
-  lane.notes.flatMap((n) =>
-    n.notes.map((note) => ({ step: n.step, note, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION })),
-  )
 
 // ---------------------------------------------------------------------------
 // Scenes (phrase rows)

@@ -58,6 +58,9 @@ export const baseModel = (): AppModel => {
         { zmip: 0, name: "LPK25 MIDI 1", uid: "USB:1.1.4/LPK25 IN 1" },
         { zmip: 1, name: "Launchpad X LPX DAW", uid: "LPX DAW" },
       ],
+      // Legacy snapshot: no server timestamp and no active chain reported.
+      ts: 0,
+      activeChainId: null,
     },
     bridgeDevices: [
       { index: 1, name: "LPK25 MIDI 1", aliases: ["USB:1.1.4/LPK25 IN 1", "LPK25"] },
@@ -209,6 +212,7 @@ export const seqArrangementViewFixture = (
 
 export const mpkStateFixture = (overrides: Partial<MpkState> = {}): MpkState => ({
   ok: true,
+  rev: 0,
   devices: [
     {
       name: "MPK mini play",

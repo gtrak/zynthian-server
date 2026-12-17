@@ -240,6 +240,18 @@ vcgencmd get_throttled        # expect 0x0
 journalctl -b | grep -c XRUN  # expect 0 after a clean boot
 ```
 
+## Hardware-independent integration suite
+
+`just integration-sim` builds the frontend, starts the checked-in Docker
+simulator (`ops/integration/simulator/`) and runs the full API + Playwright
+suite; `just integration-live` runs the safe subset against the live box and
+restores baseline state (focus/preset/mixer/params/MPK/Launchpad settings and
+removes temp scenes).  Destructive writes are simulator-only unless
+`INTEGRATION_ALLOW_DESTRUCTIVE=1`.  See [INTEGRATION.md](INTEGRATION.md) for
+targets, prerequisites, simulator scope, live safety and the hardware checklist
+(physical MIDI/ADC, Launchpad LED timing and JACK RT are not covered by the
+simulator).
+
 ## Safe warm restart order (critical)
 
 Starting `zynthian.service` while `zynthian-webui.service` is active has

@@ -61,6 +61,8 @@ export const PrefKey = Schema.Literals([
   "devFollow",
   "monitorMode",
   "monitorSink",
+  "seqRollVelocity",
+  "seqRollDuration",
 ])
 export type PrefKey = typeof PrefKey.Type
 
@@ -190,6 +192,10 @@ export type ZynthDevice = typeof ZynthDevice.Type
 export const ZynthianState = Schema.Struct({
   chains: Schema.Array(Deck),
   devices: Schema.Array(ZynthDevice),
+  /** Server snapshot timestamp (`zynthian.ts`, unix seconds); 0 when absent. */
+  ts: Schema.Number,
+  /** Zynthian's active chain (`active_chain_id`); null when the box has none. */
+  activeChainId: Schema.NullOr(Schema.Int),
 })
 export type ZynthianState = typeof ZynthianState.Type
 
@@ -433,6 +439,8 @@ export type MpkDeckSummary = typeof MpkDeckSummary.Type
 
 export const MpkState = Schema.Struct({
   ok: Schema.Boolean,
+  /** Monotonic view revision from `mpk.rs`; 0 for legacy payloads. */
+  rev: Schema.Int,
   devices: Schema.Array(MpkDeviceState),
   owned: Schema.Boolean,
   keysChan: Schema.NullOr(Schema.Int),
@@ -457,6 +465,7 @@ export type MpkState = typeof MpkState.Type
 
 export const EMPTY_MPK: MpkState = {
   ok: false,
+  rev: 0,
   devices: [],
   owned: false,
   keysChan: null,
@@ -702,8 +711,16 @@ export const SeqLane = Schema.Struct({
   vel: Schema.Int,
   steps: Schema.Int,
   notes: Schema.Array(SeqStepNotes),
+  /** Full engine note metadata, when known (start/pitch/velocity/duration). */
+  meta: Schema.optional(Schema.Array(SeqNote)),
 })
 export type SeqLane = typeof SeqLane.Type
+export const SeqRollDrag = Schema.Struct({
+  deckId: Schema.Int,
+  pointerId: Schema.Int,
+  mode: Schema.Literals(["paint", "erase"]),
+})
+export type SeqRollDrag = typeof SeqRollDrag.Type
 export const SeqPlayStep = Schema.Struct({ chan: Schema.Int, step: Schema.Int })
 export type SeqPlayStep = typeof SeqPlayStep.Type
 export const SeqNotePref = Schema.Struct({ chan: Schema.Int, note: Schema.Int })
@@ -721,6 +738,12 @@ export const SeqModel = Schema.Struct({
   step: Schema.Int,
   length: Schema.Int,
   lanes: Schema.Array(SeqLane),
+  /** Velocity applied to newly painted roll notes (1..127). */
+  rollVelocity: Schema.Int,
+  /** Duration in steps applied to newly painted roll notes (1/2/4/8/16). */
+  rollDuration: Schema.Number,
+  /** Active pointer gesture on the roll, cleared on pointer end/blur/scene change. */
+  rollDrag: Schema.NullOr(SeqRollDrag),
   playSteps: Schema.Array(SeqPlayStep),
   notePrefs: Schema.Array(SeqNotePref),
   pending: Schema.Int,
@@ -753,6 +776,9 @@ export const EMPTY_SEQ: SeqModel = {
   step: 0,
   length: 16,
   lanes: [],
+  rollVelocity: 100,
+  rollDuration: 1,
+  rollDrag: null,
   playSteps: [],
   notePrefs: [],
   pending: 0,
@@ -1065,6 +1091,34 @@ export const CanvasSize = Schema.Struct({ width: Schema.Number, height: Schema.N
 export type CanvasSize = typeof CanvasSize.Type
 
 // ---------------------------------------------------------------------------
+// Optimistic values held across polls until the server confirms them
+
+/** A locally-applied controller value a debounced `SetParam` has not confirmed yet. */
+export const ParamOverride = Schema.Struct({
+  chainId: Schema.Int,
+  procId: Schema.Int,
+  symbol: Schema.String,
+  value: Schema.Number,
+  /** `z.ts` of the snapshot the mutation was based on. */
+  baseTs: Schema.Number,
+  /** Newer polls that still disagreed with the local value (failure fallback). */
+  mismatchPolls: Schema.Int,
+})
+export type ParamOverride = typeof ParamOverride.Type
+
+/** Locally-applied mixer fields a debounced `MixerSet` has not confirmed yet. */
+export const MixerOverride = Schema.Struct({
+  chainId: Schema.Int,
+  level: Schema.NullOr(Schema.Number),
+  balance: Schema.NullOr(Schema.Number),
+  mute: Schema.NullOr(Schema.Boolean),
+  solo: Schema.NullOr(Schema.Boolean),
+  baseTs: Schema.Number,
+  mismatchPolls: Schema.Int,
+})
+export type MixerOverride = typeof MixerOverride.Type
+
+// ---------------------------------------------------------------------------
 // Root model
 
 export const AppModel = Schema.Struct({
@@ -1073,6 +1127,8 @@ export const AppModel = Schema.Struct({
   status: StatusState,
   focusDeckId: Schema.NullOr(Schema.Int),
   selectedProcId: Schema.NullOr(Schema.Int),
+  pendingParam: Schema.NullOr(ParamOverride),
+  pendingMixer: Schema.NullOr(MixerOverride),
   rackPage: RackPage,
   surface: Surface,
   seqView: SeqView,
@@ -1142,6 +1198,8 @@ export const InitialProps = Schema.Struct({
   octave: Schema.Int,
   surface: Surface,
   seqView: SeqView,
+  seqRollVelocity: Schema.Int,
+  seqRollDuration: Schema.Number,
   followFocus: Schema.Boolean,
   devFollow: Schema.Array(Schema.Int),
   monitorMode: MonitorMode,
@@ -1161,6 +1219,8 @@ export const DEFAULT_PROPS: InitialProps = {
   octave: 48,
   surface: "keys",
   seqView: "steps",
+  seqRollVelocity: 100,
+  seqRollDuration: 1,
   followFocus: false,
   devFollow: [],
   monitorMode: "auto",
@@ -1169,11 +1229,13 @@ export const DEFAULT_PROPS: InitialProps = {
 }
 
 export const EMPTY_MODEL = (props: InitialProps): AppModel => ({
-  z: { chains: [], devices: [] },
+  z: { chains: [], devices: [], ts: 0, activeChainId: null },
   bridgeDevices: [],
   status: { text: "connecting…", tone: "neutral" },
   focusDeckId: props.focusDeckId,
   selectedProcId: null,
+  pendingParam: null,
+  pendingMixer: null,
   rackPage: props.rackPage,
   surface: props.surface,
   seqView: props.seqView,
@@ -1218,7 +1280,11 @@ export const EMPTY_MODEL = (props: InitialProps): AppModel => ({
   lp: EMPTY_LP,
   mpk: EMPTY_MPK,
   mpkError: null,
-  seq: EMPTY_SEQ,
+  seq: {
+    ...EMPTY_SEQ,
+    rollVelocity: props.seqRollVelocity,
+    rollDuration: props.seqRollDuration,
+  },
   seqScene: 0,
   seqSceneDialog: { _tag: "None" },
   seqTimingOpen: false,

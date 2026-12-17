@@ -28,7 +28,9 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 ### Play it
 
 * **Canvas keyboard** with velocity by touch/pointer, computer-keyboard playing
-  (`a w s e d f t g y h u j k o l p`, `z`/`x` for octave) and multi-touch chords.
+  (`a w s e d f t g y h u j k o l p`, `z`/`x` for octave), shared `− oct`/`+ oct`
+  controls on desktop and compact, and multi-touch chords.  UI focus follows the box's
+  active deck (including MPK focus knob / other clients).
 * **8×8 pads** with scales/roots, step toggling, note entry, piano-roll layout and
   mixer functions — mirrored live from the hardware surface.
 * **Launchpad X and original Launchpad (MK1)**, hardware-first:
@@ -50,7 +52,9 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 * **Decks** map 1:1 to Zynthian chains: add, rename, change instrument, browse banks and
   presets, add/remove effects, and delete.
 * **Rack** exposes engine and FX parameters as touch-friendly knobs, including envelope
-  and effect pages, with keyboard-accessible controls.
+  and effect pages, with keyboard-accessible controls.  Both desktop rack and compact
+  Sound→FX share the searchable effect-add picker; desktop focused-deck cards also have
+  preset `‹ ›` steppers, and two-step clear confirmation is consistent across layouts.
 * **Mixer** controls every deck's level, balance, mute and solo.
 * **Snapshots and ZS3** list, save, load and step through set-list states without
   leaving the UI. Full snapshots include the sequencer state.
@@ -67,6 +71,11 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   at the bottom of the play screen): transport toolbar, readable scene cards rail,
   large step grid / piano roll editor with internal scrolling, timing drawer and
   optional arrangement panel.  Browser Back/Forward and `#/seq` deep links work.
+* **Piano-roll editing**: pointer drag paints runs of notes and drags over existing
+  notes to erase (mouse, pen and touch); new-note velocity and gate length (1–16 steps)
+  are editable and persisted; per-note sustain tails render from engine duration
+  metadata; roll pitch `− oct`/`+ oct` controls shift the pitch window; undo/redo and
+  clear-deck (focused lane) work alongside clear-all in Steps view.
 * **Scenes** (engine phrase rows in scene 0): add, duplicate, rename, remove, select and
   play/stop, with per-scene grid/roll editing, undo/redo and timing controls
   (metronome mode/volume, swing, quantise).
@@ -90,6 +99,10 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   bottom sheets, landscape support), and **desktop workspace** for at-a-glance control.
 * **Health panel** (`/api/health`): bounded checks for JACK, bridge, controller driver,
   decks, routes, audio listeners and Pi power throttling, with retry and panic actions.
+* **Stale-poll protection**: `/api/state` carries the driver snapshot timestamp and MPK
+  views carry a revision; out-of-order responses are ignored and optimistic knob/fader
+  values hold until the debounced server write confirms, so values never visually snap
+  back after a turn.
 * **Box stability ops**: an idempotent XRUN-logging guard + ZynAddSubFX pty drain patch
   and a bounded safe recovery script (`ops/upsert-zynthian-xrun-guard.sh`,
   `ops/recover-box.sh`) keep the box responsive during XRUN bursts.
@@ -108,6 +121,11 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 * **Backup & restore**: download the allowlisted config files (decks + recovery snapshot,
   routes, seq metadata, setlist, Launchpad/MPK settings, favourites) as one JSON envelope and restore them
   through a validated, confirmed, atomic flow with pre-restore backups.
+* **Hardware-independent integration suite**: checked-in API + Playwright tests run
+  against either the live box or a stateful Docker simulator (`just integration-sim`,
+  `just integration-live`), covering desktop/compact parity, stale-poll races, drag
+  piano roll, presets/FX/mixer/MPK/Launchpad API and cleanup without requiring any
+  physical MIDI hardware.
 * **Launchpad help** in-app: connection state, current mode/armed deck, and the complete
   button reference; the MPK mini play profile panel covers routing, knob actions,
   preset/focus control and verified hardware notes.
@@ -164,6 +182,7 @@ Key design points:
 Deeper reading: [Architecture](docs/ARCHITECTURE.md),
 [HTTP/WebSocket API](docs/API.md), [Deployment & operations](docs/DEPLOYMENT.md),
 [Development](docs/DEVELOPMENT.md), [UX design](docs/UX.md),
+[Integration tests](docs/INTEGRATION.md),
 [Launchpad MIDI reference](docs/launchpad.md), [MPK mini play reference](docs/mpk-mini-play.md),
 [Zynthian platform research](docs/platform.md), and the
 [GPL addon protocol](addons/zynthian-bridge/PROTOCOL.md).
@@ -175,6 +194,7 @@ Cargo.toml, src/                 MIT Rust server (HTTP/WS, JACK, MIDI, Launchpad
 web/, public/style.css           Effect UI SPA sources (strict TypeScript); tsc type-checks, esbuild bundles
 addons/zynthian-bridge/          GPL-3.0-or-later addon: engine daemon, shim, ctrldev driver
 ops/                             idempotent provisioning/deploy scripts + justfile recipes
+ops/integration/                 hardware-independent integration suite + Docker simulator
 docs/                            architecture, API, deployment, UX, Launchpad/MPK references, screenshots
 examples/                        curl tour, standalone WebSocket note player, Launchpad sheet
 ```
@@ -192,9 +212,12 @@ is built on the Pi.
   Zig 0.14.x for the `aarch64-unknown-linux-gnu.2.28` target.
 * Python 3 with `paramiko` (only for the initial password bootstrap of
   `ops/upsert-ssh-key.sh`).
-* Node.js + npm (`npm install` installs Effect 4.2.1, TypeScript 5.9 and esbuild;
-  `bash ops/build-web.sh` type-checks and bundles `public/app.js` + `public/audio-worklet.js`).
-  The compiled JS is git-ignored. Bun is optional, for the frontend tests.
+* Node.js + npm (`npm install` installs Effect 4.2.1, TypeScript 5.9, esbuild and
+  `playwright-core`; `bash ops/build-web.sh` type-checks and bundles
+  `public/app.js` + `public/audio-worklet.js`).  The compiled JS is git-ignored.
+  Bun is used for the frontend and integration tests; Docker/podman + Chromium are
+  optional prerequisites for the integration suite (see
+  [`docs/INTEGRATION.md`](docs/INTEGRATION.md)).
 * The aarch64 link-time vendor libraries copied from the box (see below). They are not
   committed: `libzynseq.so` is GPL upstream code and `libjack` is fetched from the target
   system.
@@ -279,6 +302,17 @@ troubleshooting.
 
 * Frontend type-checking is enforced by `bash ops/build-web.sh` (`tsc` strict +
   `esbuild` bundle; any type error fails deployment).
+* Hardware-independent integration suite (API + Playwright browser; no physical MIDI
+  hardware required — run against a fresh Docker simulator or the live box):
+
+  ```bash
+  just integration-sim     # build web + simulator image, full suite, tear down
+  just integration-live    # safe suite against ${ZHOST:-zynthian.local}, restores baseline
+  ```
+
+  See [`docs/INTEGRATION.md`](docs/INTEGRATION.md) for target selection, simulator
+  scope/fault endpoints, prerequisites (Chromium path/`CHROMIUM_PATH`) and live-mode
+  safety/cleanup rules.
 
 ## Licence
 

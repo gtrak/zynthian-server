@@ -308,6 +308,7 @@ Always `{"ok":true, ...}`:
 ```json
 {
   "ok": true,
+  "rev": 42,
   "devices": [{"name":"MPK mini play","capture":3,"zmip":2,"kind":"gen1","ccs":[48,49,50,51,52,53,54,55]}],
   "owned": true,
   "keysChan": null,
@@ -341,6 +342,11 @@ Always `{"ok":true, ...}`:
   `keysTitle` / `padsTitle` are the resolved deck titles on those target
   channels (`null` when no deck uses the channel).  Focused fields, titles,
   bank and engine are `null` when no deck exists.
+* `rev` is a monotonic view revision: every rendered view (hardware tap,
+  action/CC injection, periodic tick) increments it, and `/api/mpk/state`
+  serves the last rendered view.  An action reply therefore always carries a
+  strictly greater `rev` than any snapshot polled before it, which is how the
+  UI discards out-of-order polls.
 * `knobValues` is the last raw CC value (0..127) seen per knob since start
   (`null` before the first CC); `lastAction` is a short human string for the
   last executed knob/API action (e.g. `preset +1 -> Bells`, `focus -> JC303`,
