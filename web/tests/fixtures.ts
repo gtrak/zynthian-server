@@ -164,6 +164,47 @@ export const seqTimingFixture = () => ({
   quantize: 0,
 })
 
+export const seqRecordStatusFixture = (
+  overrides: {
+    readonly recording?: boolean
+    readonly phrase?: number
+    readonly chan?: number | null
+    readonly countIn?: number
+    readonly quantize?: number
+    readonly replace?: boolean
+    readonly recorded?: number
+    readonly elapsedSecs?: number
+  } = {},
+) => ({
+  recording: overrides.recording ?? false,
+  phrase: overrides.phrase ?? 0,
+  chan: overrides.chan ?? null,
+  countIn: overrides.countIn ?? 0,
+  quantize: overrides.quantize ?? 1,
+  replace: overrides.replace ?? false,
+  recorded: overrides.recorded ?? 0,
+  elapsedSecs: overrides.elapsedSecs ?? 0,
+})
+
+export const seqArrangementViewFixture = (
+  overrides: {
+    readonly items?: ReadonlyArray<{ readonly phrase: number; readonly repeats: number }>
+    readonly loop?: boolean
+    readonly playing?: boolean
+    readonly currentIndex?: number | null
+    readonly currentRepeat?: number
+  } = {},
+) => ({
+  items: [...(overrides.items ?? [{ phrase: 0, repeats: 1 }])].map((item) => ({
+    phrase: item.phrase,
+    repeats: item.repeats,
+  })),
+  loop: overrides.loop ?? false,
+  playing: overrides.playing ?? false,
+  currentIndex: overrides.currentIndex ?? null,
+  currentRepeat: overrides.currentRepeat ?? 0,
+})
+
 export const bootstrappedMsg = (model: AppModel = baseModel()): AppMessage =>
   AppMessage.Bootstrapped({
     state: {

@@ -75,6 +75,7 @@ export const readInitialProps = (
     readonly hash: string
     readonly historyState: unknown
     readonly fullscreen: boolean
+    readonly online: boolean
   },
 ): InitialProps => {
   const focusRaw = storage.getItem("focusDeck")
@@ -99,6 +100,7 @@ export const readInitialProps = (
     devFollow: parseDevFollow(storage.getItem("devFollow")),
     monitorMode: parseMonitorMode(storage.getItem("monitorMode")),
     monitorSink: storage.getItem("monitorSink") ?? "",
+    online: environment.online,
   }
 }
 

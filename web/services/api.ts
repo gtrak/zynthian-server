@@ -7,11 +7,16 @@ import type { LpActionPayload } from "../domain/commands.js"
 import type {
   ApiState,
   Catalog,
+  BackupRestoreResult,
   EngineInfo,
+  FavoritesView,
   HealthReport,
   LpState,
   RouteRule,
+  RouteZone,
+  SeqArrangementView,
   SeqPlayhead,
+  SeqRecordStatus,
   SeqScenesView,
   SeqState,
   SeqTiming,
@@ -23,12 +28,16 @@ import type {
 } from "../domain/model.js"
 import {
   RawApiState,
+  RawBackupRestoreReply,
   RawCatalog,
   RawCmdReply,
+  RawFavoritesReply,
   RawHealth,
   RawLpState,
   RawRoutes,
+  RawSeqArrangementReply,
   RawSeqHistoryReply,
+  RawSeqRecordReply,
   RawSeqPlayhead,
   RawSeqSceneMutationReply,
   RawSeqSceneStopReply,
@@ -38,11 +47,15 @@ import {
   RawSetlistReply,
   RawSnapReply,
   normalizeApiState,
+  normalizeBackupRestoreReply,
   normalizeCatalog,
+  normalizeFavoritesReply,
   normalizeHealth,
   normalizeLpState,
   normalizeRoutes,
+  normalizeSeqArrangementReply,
   normalizeSeqHistoryReply,
+  normalizeSeqRecordReply,
   normalizeSeqPlayhead,
   normalizeSeqSceneMutationReply,
   normalizeSeqSceneStopReply,
@@ -52,6 +65,7 @@ import {
   normalizeSetlistReply,
   normalizeZynthian,
   normalizeSnapReply,
+  type NormalizedSeqRecordReply,
   type NormalizedSeqSceneMutationReply,
   type NormalizedSnapReply,
   type NormalizedSetlistReply,
@@ -69,6 +83,10 @@ export type SeqScenePath =
   | "/seq/scene/duplicate"
   | "/seq/scene/remove"
   | "/seq/scene/rename"
+export type SeqArrangementPath =
+  | "/seq/arrangement"
+  | "/seq/arrangement/play"
+  | "/seq/arrangement/stop"
 export type SnapPath =
   | "/snapshots"
   | "/snapshots/save"
@@ -92,6 +110,18 @@ export interface SetRouteBody {
   readonly hi?: number
   readonly chan?: number
   readonly clear?: boolean
+  readonly zones?: ReadonlyArray<RouteZone>
+}
+
+export interface FavoriteInput {
+  readonly engine: string
+  readonly bank: string
+  readonly preset: string
+  readonly name?: string
+}
+
+export interface FavoriteToggleResult extends FavoritesView {
+  readonly favorite: boolean
 }
 
 const errorMessageOf = (body: unknown, status: number): string => {
@@ -153,9 +183,22 @@ export class Api extends Context.Service<
     ) => Effect.Effect<{ readonly changed: boolean; readonly view: SeqState }, ApiError>
     readonly seqTiming: Effect.Effect<SeqTiming, ApiError>
     readonly seqSetTiming: (body: Readonly<Record<string, number>>) => Effect.Effect<SeqTiming, ApiError>
+    readonly seqRecord: Effect.Effect<SeqRecordStatus, ApiError>
+    readonly seqRecordPost: (
+      body: Readonly<Record<string, unknown>>,
+    ) => Effect.Effect<NormalizedSeqRecordReply, ApiError>
+    readonly seqArrangement: Effect.Effect<SeqArrangementView, ApiError>
+    readonly seqArrangementPost: (
+      path: SeqArrangementPath,
+      body: unknown,
+    ) => Effect.Effect<SeqArrangementView, ApiError>
     readonly routes: Effect.Effect<ReadonlyArray<RouteRule>, ApiError>
     readonly setRoutes: (body: SetRouteBody) => Effect.Effect<ReadonlyArray<RouteRule>, ApiError>
+    readonly favorites: Effect.Effect<FavoritesView, ApiError>
+    readonly toggleFavorite: (input: FavoriteInput) => Effect.Effect<FavoriteToggleResult, ApiError>
+    readonly recordRecent: (input: FavoriteInput) => Effect.Effect<FavoritesView, ApiError>
     readonly health: Effect.Effect<HealthReport, ApiError>
+    readonly restoreBackup: (backup: unknown) => Effect.Effect<BackupRestoreResult, ApiError>
     readonly panic: Effect.Effect<void, ApiError>
     readonly snapList: Effect.Effect<SnapshotView, ApiError>
     readonly snapPost: (path: SnapPath, body: unknown) => Effect.Effect<NormalizedSnapReply, ApiError>
@@ -195,6 +238,11 @@ export class Api extends Context.Service<
           const response = yield* client.execute(req).pipe(
             Effect.mapError((cause) => new ApiError({ message: cause.message, status: null })),
           )
+          // Auth enabled and the session expired: the server refuses the call,
+          // so send the browser back to `/` (which serves the login page).
+          if (response.status === 401 && typeof window !== "undefined") {
+            window.location.assign("/")
+          }
           const json = yield* response.json.pipe(
             Effect.catch(() => Effect.succeed(null)),
           )
@@ -341,6 +389,55 @@ export class Api extends Context.Service<
         return yield* decodeTiming(yield* jsonOrDie("/seq/timing", "POST", body))
       })
 
+      const seqRecord: Effect.Effect<SeqRecordStatus, ApiError> = Effect.gen(function*() {
+        const raw = normalizeSeqRecordReply(
+          yield* decode(RawSeqRecordReply, yield* jsonOrDie("/seq/record", "GET")),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "recorder unavailable", status: null })
+        }
+        return raw.status
+      })
+
+      const seqRecordPost = Effect.fnUntraced(function*(body: Readonly<Record<string, unknown>>) {
+        const raw = normalizeSeqRecordReply(
+          yield* decode(RawSeqRecordReply, yield* jsonOrDie("/seq/record", "POST", body)),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "record action failed", status: null })
+        }
+        return raw
+      })
+
+      const seqArrangement: Effect.Effect<SeqArrangementView, ApiError> = Effect.gen(function*() {
+        const raw = normalizeSeqArrangementReply(
+          yield* decode(RawSeqArrangementReply, yield* jsonOrDie("/seq/arrangement", "GET")),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "arrangement unavailable", status: null })
+        }
+        if (raw.view === null) {
+          return yield* new ApiError({ message: "invalid arrangement response", status: null })
+        }
+        return raw.view
+      })
+
+      const seqArrangementPost = Effect.fnUntraced(function*(
+        path: SeqArrangementPath,
+        body: unknown,
+      ) {
+        const raw = normalizeSeqArrangementReply(
+          yield* decode(RawSeqArrangementReply, yield* jsonOrDie(path, "POST", body)),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "arrangement request failed", status: null })
+        }
+        if (raw.view === null) {
+          return yield* new ApiError({ message: "invalid arrangement response", status: null })
+        }
+        return raw.view
+      })
+
       const routes: Effect.Effect<ReadonlyArray<RouteRule>, ApiError> = Effect.gen(function*() {
         const raw = yield* decode(RawRoutes, yield* jsonOrDie("/routes", "GET"))
         return normalizeRoutes(raw)
@@ -351,12 +448,67 @@ export class Api extends Context.Service<
         return normalizeRoutes(raw)
       })
 
+      const favoriteBody = (input: FavoriteInput): Record<string, unknown> => ({
+        engine: input.engine,
+        bank: input.bank,
+        preset: input.preset,
+        ...(input.name === undefined ? {} : { name: input.name }),
+      })
+
+      const favorites: Effect.Effect<FavoritesView, ApiError> = Effect.gen(function*() {
+        const raw = normalizeFavoritesReply(
+          yield* decode(RawFavoritesReply, yield* jsonOrDie("/favorites", "GET")),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "favorites unavailable", status: null })
+        }
+        return { favorites: [...raw.favorites], recents: [...raw.recents] }
+      })
+
+      const toggleFavorite = Effect.fnUntraced(function*(input: FavoriteInput) {
+        const raw = normalizeFavoritesReply(
+          yield* decode(
+            RawFavoritesReply,
+            yield* jsonOrDie("/favorites/toggle", "POST", favoriteBody(input)),
+          ),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "could not update favorite", status: null })
+        }
+        return {
+          favorites: [...raw.favorites],
+          recents: [...raw.recents],
+          favorite: raw.favorite === true,
+        }
+      })
+
+      const recordRecent = Effect.fnUntraced(function*(input: FavoriteInput) {
+        const raw = normalizeFavoritesReply(
+          yield* decode(
+            RawFavoritesReply,
+            yield* jsonOrDie("/favorites/recent", "POST", favoriteBody(input)),
+          ),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "could not record recent", status: null })
+        }
+        return { favorites: [...raw.favorites], recents: [...raw.recents] }
+      })
+
       const health: Effect.Effect<HealthReport, ApiError> = Effect.gen(function*() {
         const raw = yield* decode(RawHealth, yield* jsonOrDie("/health", "GET"))
         return normalizeHealth(raw)
       })
 
       const panic: Effect.Effect<void, ApiError> = jsonOrDie("/panic", "POST", {}).pipe(Effect.asVoid)
+
+      const restoreBackup = Effect.fnUntraced(function*(backup: unknown) {
+        const raw = normalizeBackupRestoreReply(
+          yield* decode(RawBackupRestoreReply, yield* jsonOrDie("/restore", "POST", { confirm: true, backup })),
+        )
+        if (!raw.ok) return yield* new ApiError({ message: raw.error ?? "restore failed", status: null })
+        return { restored: raw.restored, restartRequired: raw.restartRequired }
+      })
 
       const snapDecode = (value: unknown): Effect.Effect<NormalizedSnapReply, ApiError> =>
         decode(RawSnapReply, value).pipe(Effect.map(normalizeSnapReply))
@@ -411,9 +563,17 @@ export class Api extends Context.Service<
         seqHistory,
         seqTiming,
         seqSetTiming,
+        seqRecord,
+        seqRecordPost,
+        seqArrangement,
+        seqArrangementPost,
         routes,
         setRoutes,
+        favorites,
+        toggleFavorite,
+        recordRecent,
         health,
+        restoreBackup,
         panic,
         snapList,
         snapPost,

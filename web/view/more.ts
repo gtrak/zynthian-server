@@ -109,7 +109,7 @@ const moreDevicePage = (h: H, model: AppModel, name: string) => {
       .div()
       .class("hint")
       .children(
-        "Assign this controller to a deck (notes are translated to that deck's channel, optionally only a note range for splits), make it follow the focused deck, or leave it on Zynthian's channel routing.",
+        "Assign this controller to decks with one or more note zones/layers (each zone translates its note range to a target deck channel), make it follow the focused deck, or leave it on Zynthian's channel routing.",
       ),
     ...deviceRoutingContent(h, model, dev, "page"),
   ]

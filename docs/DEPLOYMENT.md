@@ -32,6 +32,10 @@ Never commit real values.
 | `ZPORT` | `22` | all ops scripts | SSH port |
 | `ZPASS` | empty | `zssh.py` bootstrap | Password for first key install; required only until key auth works |
 | `VNC_PASS` | — (**required**) | `upsert-vnc.sh`, `deploy-webui.sh`, server | VNC password (≤8 chars; RFB truncates) |
+| `WEBUI_TOKEN` | unset | server | Optional shared access token; unset/empty leaves the UI open on a trusted LAN |
+| `WEBUI_DATA_DIR` | `/zynthian/zynthian-my-data` | server backup API | Allowlisted config directory exported/restored (tests override) |
+| `WEBUI_ROUTES_FILE` | `/zynthian/zynthian-my-data/webui-routes.json` | server/tests | Route-rule JSON override |
+| `WEBUI_FAVORITES_FILE` | `/zynthian/zynthian-my-data/webui-favorites.json` | server/tests | Favorites/recents JSON override |
 | `WEBUI_PORT` | `8088` | `deploy-webui.sh` | HTTP listen port written into the unit as `WEBUI_ADDR` |
 | `WEBUI_ADDR` | `0.0.0.0:8088` | server | HTTP bind address (set by the unit) |
 | `WEBUI_TLS_ADDR` | `0.0.0.0:8443` | server | HTTPS bind address |
@@ -44,6 +48,86 @@ Never commit real values.
 
 `VNC_PASS` has no fallback in the Rust VNC proxy or deploy scripts. Set it before
 deploying.
+
+## Access control (`WEBUI_TOKEN`)
+
+Auth is **opt-in and off by default**: with `WEBUI_TOKEN` unset (or empty) the
+service behaves exactly as before — no login page, every endpoint/WebSocket/
+static file open, which is the right default on a trusted LAN.
+
+Set the token in the unit (never in a committed file or in
+`ops/deploy-webui.sh` defaults) to require an access token:
+
+```ini
+# /etc/systemd/system/zynthian-webui.service.d/token.conf
+[Service]
+Environment=WEBUI_TOKEN=<long-random-token>
+```
+
+then `systemctl daemon-reload && systemctl restart zynthian-webui`.
+
+Threat model and guidance:
+
+* **Single shared token, not multi-user.** Everyone who can unlock the box
+  shares one token and one privilege level (full instrument, routing, snapshot
+  and VNC control). It stops casual/unknown clients on the network, not a user
+  who already has the token.
+* **TLS is strongly recommended for token transport.** The box serves the same
+  app over plain HTTP (`:8088`) and HTTPS (`:8443`, self-signed). Over plain
+  HTTP the token and the session cookie travel in clear text; use the HTTPS
+  listener (accept the certificate warning once, or install the certificate).
+  The session cookie is `HttpOnly; SameSite=Strict` and deliberately not
+  `Secure`, so a plain-HTTP login still works on a trusted LAN.
+* **Sessions are server-side and in memory.** A restart of
+  `zynthian-webui` logs every browser out (the session store is not persisted);
+  `POST /api/logout` revokes one session. Sessions expire after 7 days.
+* **Never log or commit the token.** The server prints only whether auth is
+  enabled; the submitted token is never echoed in a reply and `/api/*` failures
+  answer a fixed `unauthorized` / `invalid token` message.
+* **Protection scope:** every `/api/*` route (including VNC/audio control,
+  backup/restore and `GET /api/version`), every `/ws/*` upgrade (MIDI, audio,
+  VNC) and every static asset. Only `GET /api/auth/status`, `POST /api/login`
+  and `GET /login` are public. See [API.md](API.md#optional-access-control-webui_token).
+* **VNC/monitor behind the token:** the VNC WebSocket and the audio monitor
+  WebSocket are rejected with `401` before the upgrade when unauthenticated, and
+  an unauthenticated browser only ever receives the login page.
+
+Quick local verification (no box needed): start the binary with
+`WEBUI_TOKEN=secret` and check `POST /api/login` / `GET /api/auth/status` /
+`401` responses with `curl`; with the variable unset the same requests behave
+exactly as before.
+
+## PWA, offline shell and backup/restore
+
+* **Installable PWA.** `GET /manifest.webmanifest` and `/icons/icon-192.png` /
+  `/icons/icon-512.png` (regenerated with `python3 ops/gen-pwa-icons.py`) make
+  the UI installable in a standalone window. The theme/background colours match
+  the app palette.
+* **Offline shell.** `ops/build-web.sh` bundles `web/sw.ts` into the git-ignored
+  `public/sw.js` with a build hash baked into the cache name
+  (`zynthian-webui-<hash>`). The worker is registered only in a secure context
+  (HTTPS or localhost) and only behind an authenticated load; it caches the app
+  shell (`/`, `/style.css`, `/app.js`, `/audio-worklet.js`, the manifest and the
+  icons) and **never** touches `/api/*`, `/ws/*`, `/login` or `/sw.js`. With the
+  box unreachable, the cached shell still renders and a top banner reads
+  "offline — showing cached app; will reconnect when the box is reachable";
+  coming back online clears it and refreshes state. When `WEBUI_TOKEN` is set,
+  the cached shell still cannot reach data offline and returns to the login page
+  once the session is gone.
+* **Backup / restore.** `GET /api/backup` downloads the allowlisted config files
+  (`webui-decks.json`, `webui-routes.json`, `webui-seq.json`,
+  `webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`) as one
+  JSON envelope; `POST /api/restore` (from the health overlay's "Backup &
+  restore" section, which requires an explicit confirm) validates the whole
+  envelope, copies the existing files aside, stages and atomically renames the
+  new bodies, and rolls back on failure. Pre-restore copies are kept under
+  `/root/backups/restore-<unix>/` (or as `<name>.pre-restore-<unix>` next to the
+  file when `/root/backups` is not writable) — that is the undo path for a bad
+  restore. Decks need a Zynthian UI restart and Launchpad settings a
+  `zynthian-webui` restart; the reply's `restart_required` lists them.
+* **Version.** `GET /api/version` reports the crate version compiled into the
+  running binary (`{"ok":true,"version":"..."}`), so a deploy can be verified
+  against the expected build without reading the binary.
 
 ## Provisioning sequence
 
@@ -275,7 +359,10 @@ box is already wedged.
   `libseq` path (then restart/redeploy as needed). The original `zynseq.py` remains at
   `zynseq.py.orig`.
 * **Backups:** scripts write timestamped backups under `/root/backups/` (set by
-  `ops/remote/lib.sh`) before editing box files. The XRUN guard / pty drain keep their
+  `ops/remote/lib.sh`) before editing box files; a config restore keeps pre-restore
+  copies under `/root/backups/restore-<unix>/` (or `<name>.pre-restore-<unix>` next to
+  the file if that directory is not writable).  `ops/gen-pwa-icons.py` regenerates the
+  PWA icons with the Python standard library. The XRUN guard / pty drain keep their
   pristine backups as `<file>.orig` and also mirror them under `/root/backups/`.
 * **JACK wedge after maintenance:** if `jack_lsp` hangs or fails, terminate and restart
   JACK with `systemctl kill -s SIGKILL jack2.service`, reset failed units, then start

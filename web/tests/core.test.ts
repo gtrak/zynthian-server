@@ -59,6 +59,7 @@ import {
   normalizeSnapReply,
   normalizeSeqState,
   normalizeSeqPlayhead,
+  normalizeRoutes,
 } from "../core/normalize.js"
 import {
   monitorButtonText,
@@ -240,7 +241,13 @@ describe("preferences", () => {
     ])
     const props = readInitialProps(
       { getItem: (k) => store.get(k) ?? null },
-      { viewport: { width: 390, height: 844 }, hash: "", historyState: null, fullscreen: true },
+      {
+        viewport: { width: 390, height: 844 },
+        hash: "",
+        historyState: null,
+        fullscreen: true,
+        online: true,
+      },
     )
     expect(props).toEqual({
       viewport: { width: 390, height: 844 },
@@ -257,8 +264,17 @@ describe("preferences", () => {
       devFollow: [4],
       monitorMode: "balanced",
       monitorSink: "abc",
+      online: true,
     })
-    const defaults = readInitialProps({ getItem: () => null }, { viewport: { width: 1200, height: 800 }, hash: "#/seq", historyState: null, fullscreen: false })
+    const offline = readInitialProps(
+      { getItem: () => null },
+      { viewport: { width: 1200, height: 800 }, hash: "#/play", historyState: null, fullscreen: false, online: false },
+    )
+    expect(offline.online).toBe(false)
+    const defaults = readInitialProps(
+      { getItem: () => null },
+      { viewport: { width: 1200, height: 800 }, hash: "#/seq", historyState: null, fullscreen: false, online: true },
+    )
     expect(defaults.focusDeckId).toBeNull()
     expect(defaults.octave).toBe(48)
     expect(defaults.surface).toBe("keys")
@@ -338,6 +354,22 @@ describe("server normalization", () => {
     const decoded = Schema.decodeUnknownSync(RawController)({ symbol: "env2amp", default: "off", toggle: true, labels: ["off", "on"] })
     expect(normalizeController(decoded)).toMatchObject({ symbol: "env2amp", default: null, toggle: true, labels: ["off", "on"] })
   })
+  test("route normalization keeps only deck-channel zones and clamps bounds", () => {
+    expect(
+      normalizeRoutes({
+        routes: [
+          { dev: 1, lo: 0, hi: 127, chan: -1 },
+          { dev: 1, lo: 10, hi: 200, chan: 2 },
+          { dev: 1, lo: 64, hi: 63, chan: 20 },
+          { dev: 2, lo: 0, hi: 63, chan: 0 },
+        ],
+      }),
+    ).toEqual([
+      { dev: 1, lo: 10, hi: 127, chan: 2 },
+      { dev: 2, lo: 0, hi: 63, chan: 0 },
+    ])
+  })
+
   test("lp normalize sanitizes ranges and fallbacks", () => {
     const raw = Schema.decodeUnknownSync(RawLpState)({
       ok: true,

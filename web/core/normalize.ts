@@ -13,6 +13,7 @@ import {
   type Controller,
   type Deck,
   type EngineInfo,
+  type FavoritePreset,
   type HealthCheck,
   type HealthLevel,
   type HealthReport,
@@ -22,10 +23,13 @@ import {
   type PresetInfo,
   type Processor,
   type RouteRule,
+  type SeqArrangementItem,
+  type SeqArrangementView,
   type SeqDeckState,
   type SeqNote,
   type SeqPlayhead,
   type SeqPlayheadDeck,
+  type SeqRecordStatus,
   type SeqSceneSummary,
   type SeqState,
   type SeqTiming,
@@ -39,12 +43,26 @@ import {
   type MixFn,
 } from "../domain/model.js"
 import { clamp, clampNote, scaleNameOf } from "./pitch.js"
+import {
+  MAX_FAVORITES,
+  MAX_FAVORITE_FIELD_CHARS,
+  MAX_RECENTS,
+  favoriteKey,
+} from "./favorites.js"
 
 const Opt = Schema.optional
 const Null = Schema.NullOr
 
 // ---------------------------------------------------------------------------
 // Raw schemas (server field names, optional fields)
+
+export const RawBackupRestoreReply = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  restored: Opt(Schema.Array(Schema.String)),
+  restart_required: Opt(Schema.Array(Schema.String)),
+  error: Opt(Null(Schema.String)),
+})
+export type RawBackupRestoreReply = typeof RawBackupRestoreReply.Type
 
 export const RawMixer = Schema.Struct({
   level: Opt(Schema.Number),
@@ -285,6 +303,43 @@ export const RawSeqTiming = Schema.Struct({
 })
 export type RawSeqTiming = typeof RawSeqTiming.Type
 
+export const RawSeqRecordReply = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  error: Opt(Null(Schema.String)),
+  recording: Opt(Schema.Boolean),
+  phrase: Opt(Schema.Number),
+  chan: Opt(Null(Schema.Number)),
+  countIn: Opt(Schema.Number),
+  count_in: Opt(Schema.Number),
+  quantize: Opt(Schema.Number),
+  replace: Opt(Schema.Boolean),
+  recorded: Opt(Schema.Number),
+  elapsedSecs: Opt(Schema.Number),
+  elapsed_secs: Opt(Schema.Number),
+  channels: Opt(Schema.Array(Schema.Number)),
+  view: Opt(Null(RawSeqState)),
+})
+export type RawSeqRecordReply = typeof RawSeqRecordReply.Type
+
+export const RawSeqArrangementItem = Schema.Struct({
+  phrase: Opt(Schema.Number),
+  repeats: Opt(Schema.Number),
+})
+export type RawSeqArrangementItem = typeof RawSeqArrangementItem.Type
+
+export const RawSeqArrangementReply = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  error: Opt(Null(Schema.String)),
+  items: Opt(Schema.Array(RawSeqArrangementItem)),
+  loop: Opt(Schema.Boolean),
+  playing: Opt(Schema.Boolean),
+  currentIndex: Opt(Null(Schema.Number)),
+  currentRepeat: Opt(Schema.Number),
+  current_index: Opt(Null(Schema.Number)),
+  current_repeat: Opt(Schema.Number),
+})
+export type RawSeqArrangementReply = typeof RawSeqArrangementReply.Type
+
 export const RawZs3 = Schema.Struct({
   id: Opt(Schema.String),
   title: Opt(Null(Schema.String)),
@@ -343,6 +398,23 @@ export const RawRouteRule = Schema.Struct({
 export type RawRouteRule = typeof RawRouteRule.Type
 export const RawRoutes = Schema.Struct({ routes: Opt(Schema.Array(RawRouteRule)) })
 export type RawRoutes = typeof RawRoutes.Type
+
+export const RawFavorite = Schema.Struct({
+  engine: Opt(Schema.String),
+  bank: Opt(Schema.String),
+  preset: Opt(Schema.String),
+  name: Opt(Null(Schema.String)),
+})
+export type RawFavorite = typeof RawFavorite.Type
+
+export const RawFavoritesReply = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  error: Opt(Null(Schema.String)),
+  favorites: Opt(Schema.Array(RawFavorite)),
+  recents: Opt(Schema.Array(RawFavorite)),
+  favorite: Opt(Schema.Boolean),
+})
+export type RawFavoritesReply = typeof RawFavoritesReply.Type
 
 export const RawCmdReply = Schema.Struct({
   sent: Opt(Schema.Boolean),
@@ -711,6 +783,131 @@ export const normalizeSeqTimingReply = (raw: RawSeqTiming): NormalizedSeqTimingR
   timing: normalizeSeqTiming(raw),
 })
 
+const RECORD_QUANTIZE_CHOICES: ReadonlyArray<number> = [1, 2, 3, 4, 6, 8, 16]
+
+export const normalizeSeqRecordStatus = (raw: RawSeqRecordReply): SeqRecordStatus => {
+  const quantizeRaw = raw.quantize
+  const quantize =
+    typeof quantizeRaw === "number" &&
+    Number.isFinite(quantizeRaw) &&
+    RECORD_QUANTIZE_CHOICES.includes(Math.round(quantizeRaw))
+      ? Math.round(quantizeRaw)
+      : 1
+  const elapsedRaw = raw.elapsedSecs ?? raw.elapsed_secs
+  const recordedRaw = raw.recorded
+  const chanRaw = raw.chan
+  return {
+    recording: raw.recording === true,
+    phrase: timingInt(raw.phrase, 0, 0, 255),
+    chan:
+      typeof chanRaw === "number" && Number.isFinite(chanRaw)
+        ? clamp(Math.round(chanRaw), 0, 15)
+        : null,
+    countIn: timingInt(raw.countIn ?? raw.count_in, 0, 0, 4),
+    quantize,
+    replace: raw.replace === true,
+    recorded:
+      typeof recordedRaw === "number" && Number.isFinite(recordedRaw)
+        ? Math.max(0, Math.round(recordedRaw))
+        : 0,
+    elapsedSecs:
+      typeof elapsedRaw === "number" && Number.isFinite(elapsedRaw)
+        ? Math.max(0, elapsedRaw)
+        : 0,
+  }
+}
+
+export interface NormalizedSeqRecordReply {
+  readonly ok: boolean
+  readonly error: string | null
+  readonly status: SeqRecordStatus
+  readonly recorded: number
+  readonly channels: number[]
+  readonly view: SeqState | null
+}
+
+export const normalizeSeqRecordReply = (
+  raw: RawSeqRecordReply,
+): NormalizedSeqRecordReply => {
+  const status = normalizeSeqRecordStatus(raw)
+  const recorded =
+    typeof raw.recorded === "number" && Number.isFinite(raw.recorded)
+      ? Math.max(0, Math.round(raw.recorded))
+      : status.recorded
+  const channelSet = new Set<number>()
+  for (const value of raw.channels ?? []) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      channelSet.add(clamp(Math.round(value), 0, 15))
+    }
+  }
+  const channels = [...channelSet].sort((a, b) => a - b)
+  return {
+    ok: raw.ok !== false,
+    error: raw.error ?? null,
+    status: { ...status, recorded },
+    recorded,
+    channels,
+    view: raw.view === null || raw.view === undefined ? null : normalizeSeqState(raw.view),
+  }
+}
+
+const MAX_ARRANGEMENT_ITEMS = 32
+
+export const normalizeSeqArrangementItems = (
+  raw: ReadonlyArray<RawSeqArrangementItem>,
+): SeqArrangementItem[] => {
+  const items: SeqArrangementItem[] = []
+  for (const entry of raw) {
+    if (items.length >= MAX_ARRANGEMENT_ITEMS) break
+    const phraseRaw = entry.phrase
+    if (typeof phraseRaw !== "number" || !Number.isFinite(phraseRaw)) continue
+    const phrase = clamp(Math.round(phraseRaw), 0, 255)
+    const repeatsRaw = entry.repeats
+    const repeats =
+      typeof repeatsRaw === "number" && Number.isFinite(repeatsRaw)
+        ? clamp(Math.round(repeatsRaw), 1, 32)
+        : 1
+    items.push({ phrase, repeats })
+  }
+  return items
+}
+
+export const normalizeSeqArrangementView = (
+  raw: RawSeqArrangementReply,
+): SeqArrangementView => {
+  const currentIndexRaw =
+    raw.currentIndex !== undefined ? raw.currentIndex : raw.current_index
+  const currentRepeatRaw =
+    raw.currentRepeat !== undefined ? raw.currentRepeat : raw.current_repeat
+  return {
+    items: normalizeSeqArrangementItems(raw.items ?? []),
+    loop: raw.loop === true,
+    playing: raw.playing === true,
+    currentIndex:
+      typeof currentIndexRaw === "number" && Number.isFinite(currentIndexRaw)
+        ? clamp(Math.round(currentIndexRaw), 0, 255)
+        : null,
+    currentRepeat:
+      typeof currentRepeatRaw === "number" && Number.isFinite(currentRepeatRaw)
+        ? Math.max(0, Math.round(currentRepeatRaw))
+        : 0,
+  }
+}
+
+export interface NormalizedSeqArrangementReply {
+  readonly ok: boolean
+  readonly error: string | null
+  readonly view: SeqArrangementView | null
+}
+
+export const normalizeSeqArrangementReply = (
+  raw: RawSeqArrangementReply,
+): NormalizedSeqArrangementReply => ({
+  ok: raw.ok !== false,
+  error: raw.error ?? null,
+  view: raw.ok === false ? null : normalizeSeqArrangementView(raw),
+})
+
 export interface NormalizedSnapReply {
   readonly ok: boolean
   readonly error: string | null
@@ -760,7 +957,67 @@ export const normalizeRouteRule = (raw: RawRouteRule): RouteRule => ({
   chan: clamp(Math.round(raw.chan), 0, 15),
 })
 
-export const normalizeRoutes = (raw: RawRoutes): RouteRule[] => (raw.routes ?? []).map(normalizeRouteRule)
+export const normalizeRoutes = (raw: RawRoutes): RouteRule[] =>
+  (raw.routes ?? [])
+    // Pass-through rules (legacy chan -1) are not deck zones: native/unrouted
+    // mode is represented by having no zones for the capture.
+    .filter((r) => Number.isFinite(r.chan) && r.chan >= 0 && r.chan <= 15)
+    .map(normalizeRouteRule)
+
+const charLen = (value: string): number => Array.from(value).length
+
+const trimToChars = (value: string, max: number): string => {
+  const chars = Array.from(value)
+  return chars.length <= max ? value : chars.slice(0, max).join("")
+}
+
+const normalizeFavoriteEntries = (
+  raw: ReadonlyArray<RawFavorite> | undefined,
+  cap: number,
+): FavoritePreset[] => {
+  const out: FavoritePreset[] = []
+  for (const item of raw ?? []) {
+    if (out.length >= cap) break
+    const engine = (item.engine ?? "").trim()
+    const bank = (item.bank ?? "").trim()
+    const preset = (item.preset ?? "").trim()
+    if (engine === "" || bank === "" || preset === "") continue
+    if (
+      charLen(engine) > MAX_FAVORITE_FIELD_CHARS ||
+      charLen(bank) > MAX_FAVORITE_FIELD_CHARS ||
+      charLen(preset) > MAX_FAVORITE_FIELD_CHARS
+    ) {
+      continue
+    }
+    const rawName = (item.name ?? "").trim()
+    const name =
+      rawName === ""
+        ? `${bank}/${preset}`
+        : trimToChars(rawName, MAX_FAVORITE_FIELD_CHARS)
+    const entry: FavoritePreset = { engine, bank, preset, name }
+    if (out.some((existing) => favoriteKey(existing) === favoriteKey(entry))) continue
+    out.push(entry)
+  }
+  return out
+}
+
+export interface NormalizedFavoritesReply {
+  readonly ok: boolean
+  readonly error: string | null
+  readonly favorites: ReadonlyArray<FavoritePreset>
+  readonly recents: ReadonlyArray<FavoritePreset>
+  readonly favorite: boolean | null
+}
+
+export const normalizeFavoritesReply = (
+  raw: RawFavoritesReply,
+): NormalizedFavoritesReply => ({
+  ok: raw.ok !== false,
+  error: raw.error ?? null,
+  favorites: normalizeFavoriteEntries(raw.favorites, MAX_FAVORITES),
+  recents: normalizeFavoriteEntries(raw.recents, MAX_RECENTS),
+  favorite: typeof raw.favorite === "boolean" ? raw.favorite : null,
+})
 
 // ---------------------------------------------------------------------------
 // Setlist
@@ -838,6 +1095,23 @@ export const normalizeSetlistReply = (raw: RawSetlistReply): NormalizedSetlistRe
 /** Unknown or missing check levels are surfaced as `warn`, never silently `ok`. */
 export const normalizeHealthLevel = (raw: string | null | undefined): HealthLevel =>
   raw === "ok" || raw === "warn" || raw === "fail" ? raw : "warn"
+
+export interface NormalizedBackupRestoreReply {
+  readonly ok: boolean
+  readonly restored: ReadonlyArray<string>
+  readonly restartRequired: ReadonlyArray<string>
+  readonly error: string | null
+}
+
+/** `POST /api/restore` reply: restored file names plus the restart scope. */
+export const normalizeBackupRestoreReply = (
+  raw: RawBackupRestoreReply,
+): NormalizedBackupRestoreReply => ({
+  ok: raw.ok === true,
+  restored: [...(raw.restored ?? [])],
+  restartRequired: [...(raw.restart_required ?? [])],
+  error: raw.error ?? null,
+})
 
 export const normalizeHealth = (raw: RawHealth): HealthReport => {
   const checks: HealthCheck[] = (raw.checks ?? []).map((c, i) => {

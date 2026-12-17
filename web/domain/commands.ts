@@ -13,6 +13,8 @@ import {
   PadMode,
   MixFn,
   PrefKey,
+  RouteZone,
+  SeqArrangementItem,
   SheetKind,
   type MixFn as MixFnType,
   type MonitorMode as MonitorModeType,
@@ -124,15 +126,42 @@ export const CoreCmd = UiSchema.TaggedEnum({
   LpAction: { action: LpActionPayload },
   FetchLp: {},
   FetchHealth: {},
+  InspectBackupFile: {},
+  RestoreBackup: {},
   FetchRoutes: {},
+  FetchFavorites: {},
   ConfigureDevice: {
     deviceName: Schema.String,
     capture: Schema.Int,
     zmip: Schema.Int,
     mode: DeviceRouteMode,
-    lo: Schema.Int,
-    hi: Schema.Int,
     context: ConfigureContext,
+  },
+  ConfigureDeviceZones: {
+    deviceName: Schema.String,
+    capture: Schema.Int,
+    zmip: Schema.Int,
+    zones: Schema.Array(RouteZone),
+    context: ConfigureContext,
+  },
+  ToggleFavorite: {
+    engine: Schema.String,
+    bank: Schema.String,
+    preset: Schema.String,
+    name: Schema.String,
+  },
+  RecordRecent: {
+    engine: Schema.String,
+    bank: Schema.String,
+    preset: Schema.String,
+    name: Schema.String,
+  },
+  ChooseFavoritePreset: {
+    deckId: Schema.Int,
+    engine: Schema.String,
+    bank: Schema.String,
+    preset: Schema.String,
+    context: Schema.Literals(["compact", "overlay"]),
   },
   LoadEngineCatalog: {},
   RenameDeck: { deckId: Schema.Int, title: Schema.String },
@@ -172,6 +201,20 @@ export const CoreCmd = UiSchema.TaggedEnum({
   SeqUndo: { phrase: Schema.Int, chan: Schema.Int },
   SeqRedo: { phrase: Schema.Int, chan: Schema.Int },
   SeqTimingSet: { patch: SeqTimingPatch },
+  FetchSeqRecord: {},
+  SeqRecordStart: {
+    phrase: Schema.Int,
+    chan: Schema.NullOr(Schema.Int),
+    countIn: Schema.Int,
+    quantize: Schema.Int,
+    replace: Schema.Boolean,
+  },
+  SeqRecordStop: {},
+  SeqRecordCancel: {},
+  FetchSeqArrangement: {},
+  SeqArrangementSave: { items: Schema.Array(SeqArrangementItem), loop: Schema.Boolean },
+  SeqArrangementPlay: {},
+  SeqArrangementStop: {},
   FetchSnapshots: {},
   SaveSnapshot: { name: Schema.String, overwrite: Schema.Boolean },
   LoadSnapshot: { name: Schema.String },
@@ -216,7 +259,13 @@ export const coreCmdMode = (cmd: CoreCmd): CoreCmdMode => {
     cmd._tag === "SeqScenePlay" ||
     cmd._tag === "SeqSceneStop" ||
     cmd._tag === "SeqUndo" ||
-    cmd._tag === "SeqRedo"
+    cmd._tag === "SeqRedo" ||
+    cmd._tag === "SeqRecordStart" ||
+    cmd._tag === "SeqRecordStop" ||
+    cmd._tag === "SeqRecordCancel" ||
+    cmd._tag === "SeqArrangementSave" ||
+    cmd._tag === "SeqArrangementPlay" ||
+    cmd._tag === "SeqArrangementStop"
   ) {
     return "queue"
   }

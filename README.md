@@ -40,8 +40,9 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
     MIDI channel at the original event time — **the browser and Python are never in the
     note path**.
   * USB hotplug is handled automatically; capture indices are rewired after replug.
-* **Hardware MIDI keyboards** play the focused deck, with per-device routing rules that
-  can split or map note ranges to specific decks/channels.
+* **Hardware MIDI keyboards** play the focused deck, with per-device routing rules
+  supporting multiple note **zones/layers** (split or overlap ranges onto different
+  decks/channels, with stop-focuson/panic on edits).
 * **Panic** (button or Space) sends all-notes-off/all-sound-off on every channel.
 
 ### Shape the sound
@@ -53,17 +54,27 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 * **Mixer** controls every deck's level, balance, mute and solo.
 * **Snapshots and ZS3** list, save, load and step through set-list states without
   leaving the UI. Full snapshots include the sequencer state.
+* **Preset favourites & recents** persisted server-side (`webui-favorites.json`) with
+  star toggles, a favourites filter, overlay search and quick-recall lists on desktop
+  and phone, plus confirmed FX removal and bypass indicators in the rack.
 * **Persistent setlist** of snapshots and ZS3 sections (server-side `webui-setlist.json`,
   with add/remove/reorder/load/next/prev and a compact mobile page) — the same setlist
   drives hardware Launchpad setlist mode.
 
 ### Write and arrange
 
-* **Step sequencer** (one row per deck) and **piano roll** for chromatic editing, backed
-  by Zynthian's own `zynseq` engine and persisted on the box.
+* **Full-screen sequence workspace** (`#/seq`, desktop and compact — no longer a strip
+  at the bottom of the play screen): transport toolbar, readable scene cards rail,
+  large step grid / piano roll editor with internal scrolling, timing drawer and
+  optional arrangement panel.  Browser Back/Forward and `#/seq` deep links work.
 * **Scenes** (engine phrase rows in scene 0): add, duplicate, rename, remove, select and
   play/stop, with per-scene grid/roll editing, undo/redo and timing controls
   (metronome mode/volume, swing, quantise).
+* **MIDI recording** straight from the box: capture routed hardware, Launchpad and
+  browser notes at the JACK output into the selected scene, with count-in bars,
+  quantise grid, overdub or replace, and undoable takes.
+* **Song arrangement**: chain scenes with repeat counts and optional loop; play/stop
+  hands-free with automatic scene advances, persisted in `webui-seq.json`.
 * Tempo, transport, pattern length, note add/remove, two-step clear and playhead polling.
 * Step/roll edits made in the browser are visible in the native Zynthian UI and vice
   versa, because both drive the same engine through the `zynseq` shim.
@@ -82,6 +93,16 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 * **Box stability ops**: an idempotent XRUN-logging guard + ZynAddSubFX pty drain patch
   and a bounded safe recovery script (`ops/upsert-zynthian-xrun-guard.sh`,
   `ops/recover-box.sh`) keep the box responsive during XRUN bursts.
+* **Installable PWA / offline shell**: web manifest + icons, a versioned service worker
+  caching only the app shell (never API/WebSocket/login traffic), and an offline banner
+  that clears and refreshes state when the box is reachable again.
+* **Optional access token** (`WEBUI_TOKEN`): off by default for a trusted LAN; when set,
+  a self-contained login page issues an HttpOnly session cookie (or API clients use
+  `Authorization: Bearer`), all `/api/*`, `/ws/*` (MIDI/audio/VNC) and static assets are
+  protected, and a `GET /api/version` endpoint identifies the running build.
+* **Backup & restore**: download the allowlisted config files (decks, routes, seq
+  metadata, setlist, Launchpad, favourites) as one JSON envelope and restore them
+  through a validated, confirmed, atomic flow with pre-restore backups.
 * **Launchpad help** in-app: connection state, current mode/armed deck, and the complete
   button reference.
 

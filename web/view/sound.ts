@@ -13,6 +13,13 @@ import {
   selectedProcessor,
   synthOf,
 } from "../core/decks.js"
+import {
+  bankLabelOf,
+  favoriteEntryName,
+  favoriteKey,
+  filterPresetsByFavorite,
+  isFavorite,
+} from "../core/favorites.js"
 import { rackCompact } from "./rack.js"
 
 type H = Html.H<AppMessage>
@@ -72,6 +79,85 @@ const enginesPane = (h: H, model: AppModel, deck: Deck, hasSynth: boolean) => {
   return nodes
 }
 
+const favoritesNodes = (h: H, model: AppModel): unknown[] => {
+  const favs = model.favorites
+  const nodes: unknown[] = []
+  if (favs.error !== null) {
+    nodes.push(
+      h.div.class("m-card").children(
+        h.span.style({ color: "var(--danger)" }).children(favs.error),
+        h.button
+          .class("btn tiny")
+          .attrs({ type: "button" })
+          .on("click", () => AppMessage.ClickedRetryFavorites())
+          .children("retry"),
+      ),
+    )
+  }
+  nodes.push(
+    h.div.class("m-row").children(
+      h.span.class("m-sub").children("favorites"),
+      h.span.class("m-spacer"),
+      h.select
+        .id("sound-fav-filter")
+        .class("btn")
+        .attrs({ "aria-label": "preset filter" })
+        .value(model.sound.favFilter)
+        .on("change", ({ value }) =>
+          AppMessage.SelectedFavoriteFilter({
+            filter: value === "favorites" ? "favorites" : "all",
+          }),
+        )
+        .children(
+          h.option
+            .attrs({ value: "all" })
+            .selected(model.sound.favFilter === "all")
+            .children("all presets"),
+          h.option
+            .attrs({ value: "favorites" })
+            .selected(model.sound.favFilter === "favorites")
+            .children("favorites"),
+        ),
+    ),
+  )
+  const favButton = (f: AppModel["favorites"]["favorites"][number]) =>
+    h.button
+      .class("browser-item")
+      .attrs({ type: "button", "data-fav-key": favoriteKey(f) })
+      .on("click", () =>
+        AppMessage.ClickedFavoritePreset({
+          deckId: null,
+          engine: f.engine,
+          bank: f.bank,
+          preset: f.preset,
+          name: f.name,
+          context: "compact",
+        }),
+      )
+      .children(
+        h.span.class("bi-name").children(f.name),
+        h.span.class("bi-cat").children(`${f.engine} · ${f.bank}`),
+      )
+  nodes.push(
+    h.div.id("sound-fav-list").class("m-col").children(
+      favs.favorites.length === 0
+        ? h.div
+            .class("m-empty")
+            .children(favs.pending ? "loading favorites…" : "no favorites yet — tap ☆ on a preset")
+        : favs.favorites.map((f) => favButton(f)),
+    ),
+  )
+  if (favs.recents.length > 0) {
+    nodes.push(
+      h.div.id("sound-recent-list").class("m-col").children(
+        h.span.class("m-sub").children("recent"),
+        favs.recents.map((f) => favButton(f)),
+      ),
+    )
+  }
+  return nodes
+}
+
 const presetsPane = (h: H, model: AppModel): unknown[] => {
   const deck = focusDeck(model)
   if (deck === null) {
@@ -107,12 +193,16 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
   ]
   if (st._tag === "Idle" || st.deckId !== deck.id || st.synthName !== syn.name) {
     nodes.push(h.div.class("m-empty").children("loading presets…"))
+    nodes.push(...favoritesNodes(h, model))
     return nodes
   }
   if (st._tag === "Failed") {
     nodes.push(presetErrorCard(h, st.message, () => AppMessage.ClickedSoundPresetRetry()))
   }
-  if (st._tag === "Failed" && st.banks.length === 0) return nodes
+  if (st._tag === "Failed" && st.banks.length === 0) {
+    nodes.push(...favoritesNodes(h, model))
+    return nodes
+  }
   if (st._tag === "Failed") {
     nodes.push(
       h.div.class("m-col").children(
@@ -132,10 +222,18 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
           .on("input", ({ value }) => AppMessage.UpdatedSoundPresetQuery({ query: value })),
       ),
     )
+    nodes.push(...favoritesNodes(h, model))
     return nodes
   }
+  const bankLabel = bankLabelOf(st.banks, st.bank)
   const q = st.query.trim().toLowerCase()
-  const items = searchPresets(st.presets, q)
+  const items = filterPresetsByFavorite(
+    searchPresets(st.presets, q),
+    model.sound.favFilter,
+    syn.name,
+    bankLabel,
+    model.favorites.favorites,
+  )
   nodes.push(
     st.banks.length > 0
       ? h.div.class("m-banks").children(
@@ -153,18 +251,47 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
       .attrs({ type: "search", placeholder: "search presets…", autocomplete: "off" })
       .value(st.query)
       .on("input", ({ value }) => AppMessage.UpdatedSoundPresetQuery({ query: value })),
+    ...(favoritesNodes(h, model) as never[]),
     h.div.id("m-sound-preset-list").class("m-col").children(
       st._tag === "Loading"
         ? h.div.class("m-empty").children("loading presets…")
         : items.length === 0
-          ? h.div.class("m-empty").children(q ? "no presets match" : "no presets found")
-          : items.map((p) =>
-              h.button
-                .class("browser-item", syn.preset !== null && p.name === syn.preset && "on")
-                .attrs({ type: "button" })
-                .on("click", () => AppMessage.ClickedSoundPreset({ index: p.index }))
-                .children(h.span.class("bi-name").children(p.name)),
-            ),
+          ? h.div.class("m-empty").children(
+              q !== ""
+                ? "no presets match"
+                : model.sound.favFilter === "favorites"
+                  ? "no favorite presets in this bank"
+                  : "no presets found",
+            )
+          : items.map((p) => {
+              const entry = { engine: syn.name, bank: bankLabel, preset: p.name }
+              const fav = isFavorite(model.favorites.favorites, entry)
+              const on = syn.preset !== null && p.name === syn.preset
+              return h.div.class("preset-row").children(
+                  h.button
+                    .class("browser-item preset-load", on && "on")
+                    .attrs({ type: "button" })
+                    .on("click", () => AppMessage.ClickedSoundPreset({ index: p.index }))
+                    .children(h.span.class("bi-name").children(p.name)),
+                  h.button
+                    .class("preset-fav", fav && "on")
+                    .attrs({
+                      type: "button",
+                      "aria-pressed": `${fav}`,
+                      "data-fav-key": favoriteKey(entry),
+                      title: fav ? "remove favorite" : "add favorite",
+                    })
+                    .on("click", () =>
+                      AppMessage.ClickedFavoriteToggle({
+                        engine: syn.name,
+                        bank: bankLabel,
+                        preset: p.name,
+                        name: favoriteEntryName(bankLabel, p.name),
+                      }),
+                    )
+                    .children(fav ? "★" : "☆"),
+                )
+            }),
     ),
   )
   return nodes

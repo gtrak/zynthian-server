@@ -4,6 +4,8 @@
 
 import type {
   Deck,
+  SeqArrangementState,
+  SeqArrangementView,
   SeqLane,
   SeqModel,
   SeqPlayhead,
@@ -11,6 +13,8 @@ import type {
   SeqState,
   SeqStepNotes,
   SeqNote,
+  SeqRecordState,
+  SeqRecordStatus,
   SeqTiming,
   SeqTimingField,
 } from "../domain/model.js"
@@ -347,6 +351,18 @@ export const seqPollFailed = (seq: SeqModel, message: string): SeqModel => ({ ..
 /** Apply the result of a queued mutation: only the last pending edit reconciles
  * rows. A response carrying another phrase (tempo is global and answers for
  * phrase 0) merges only global fields and never overwrites the selected scene. */
+/** Reconcile a `SeqStateView` reply for the selected scene: matching phrases
+ * replace the rows; other phrases (tempo is global) merge only global fields. */
+export const applySeqEditView = (
+  seq: SeqModel,
+  state: SeqState,
+  decks: ReadonlyArray<Deck>,
+  scene = state.phrase,
+): SeqModel =>
+  state.ok && state.phrase === scene
+    ? applySeqState(seq, state, decks)
+    : { ...seq, loaded: true, error: null, tempo: state.tempo }
+
 export const seqEditSucceeded = (
   seq: SeqModel,
   state: SeqState,
@@ -357,10 +373,7 @@ export const seqEditSucceeded = (
   if (before <= 0) return seq
   const nextPending = before - 1
   if (before === 1) {
-    const reconciled =
-      state.ok && state.phrase === scene
-        ? applySeqState(seq, state, decks)
-        : { ...seq, loaded: true, error: null, tempo: state.tempo }
+    const reconciled = applySeqEditView(seq, state, decks, scene)
     return { ...reconciled, pending: 0 }
   }
   return { ...seq, pending: nextPending, error: null }
@@ -605,4 +618,331 @@ const formatTimingNumber = (value: number): string =>
 export const seqTimingFieldText = (seq: SeqModel, field: SeqTimingField): string => {
   const draft = seq.timingDrafts[field]
   return draft !== null ? draft : formatTimingNumber(seq.timing[field])
+}
+
+// ---------------------------------------------------------------------------
+// Recording controls (server-side MIDI capture)
+
+export const SEQ_RECORD_COUNTIN_CHOICES: ReadonlyArray<number> = [0, 1, 2, 4]
+export const SEQ_RECORD_QUANTIZE_CHOICES: ReadonlyArray<number> = [1, 2, 4, 8, 16]
+export const SEQ_RECORD_QUANTIZE_ALLOWED: ReadonlyArray<number> = [1, 2, 3, 4, 6, 8, 16]
+
+export const parseSeqRecordCountIn = (raw: string): number | null => {
+  const text = raw.trim()
+  if (text === "") return null
+  const n = Number(text)
+  return Number.isInteger(n) && n >= 0 && n <= 4 ? n : null
+}
+
+export const parseSeqRecordQuantize = (raw: string): number | null => {
+  const text = raw.trim()
+  if (text === "") return null
+  const n = Number(text)
+  return Number.isInteger(n) && SEQ_RECORD_QUANTIZE_ALLOWED.includes(n) ? n : null
+}
+
+export const applySeqRecordStatus = (
+  state: SeqRecordState,
+  status: SeqRecordStatus,
+): SeqRecordState => ({
+  ...state,
+  recording: status.recording,
+  phrase: status.phrase,
+  chan: status.chan,
+  countIn: status.countIn,
+  quantize: status.quantize,
+  replace: status.replace,
+  recorded: status.recorded,
+  elapsedSecs: status.elapsedSecs,
+  error: null,
+})
+
+export const seqRecordFetched = (
+  state: SeqRecordState,
+  status: SeqRecordStatus,
+): SeqRecordState => applySeqRecordStatus(state, status)
+
+export const seqRecordRequested = (state: SeqRecordState): SeqRecordState => ({
+  ...state,
+  pending: state.pending + 1,
+  error: null,
+})
+
+const seqRecordCompleted = (
+  state: SeqRecordState,
+  status: SeqRecordStatus,
+): SeqRecordState => ({
+  ...applySeqRecordStatus(state, status),
+  pending: Math.max(0, state.pending - 1),
+})
+
+export const seqRecordStarted = (
+  state: SeqRecordState,
+  status: SeqRecordStatus,
+): SeqRecordState => seqRecordCompleted(state, status)
+
+export const seqRecordStopped = (
+  state: SeqRecordState,
+  status: SeqRecordStatus,
+): SeqRecordState => seqRecordCompleted(state, status)
+
+export const seqRecordCancelled = (
+  state: SeqRecordState,
+  status: SeqRecordStatus,
+): SeqRecordState => seqRecordCompleted(state, status)
+
+export const seqRecordActionFailed = (
+  state: SeqRecordState,
+  message: string,
+): SeqRecordState => ({
+  ...state,
+  pending: Math.max(0, state.pending - 1),
+  error: message,
+})
+
+export const seqRecordFailed = (state: SeqRecordState, message: string): SeqRecordState => ({
+  ...state,
+  error: message,
+})
+
+export const seqRecordCountInUpdated = (
+  state: SeqRecordState,
+  raw: string,
+): SeqRecordState => {
+  const value = parseSeqRecordCountIn(raw)
+  return value === null
+    ? { ...state, error: "count-in must be 0..4 bars" }
+    : { ...state, countIn: value, error: null }
+}
+
+export const seqRecordQuantizeUpdated = (
+  state: SeqRecordState,
+  raw: string,
+): SeqRecordState => {
+  const value = parseSeqRecordQuantize(raw)
+  return value === null
+    ? { ...state, error: "invalid quantize grid" }
+    : { ...state, quantize: value, error: null }
+}
+
+export const seqRecordStatusText = (record: SeqRecordState): string => {
+  if (record.error !== null) return `error — ${record.error}`
+  if (record.recording) return `rec ${record.elapsedSecs.toFixed(1)}s · ${record.recorded} notes`
+  if (record.recorded > 0) return `last take: ${record.recorded} notes`
+  return "idle"
+}
+
+/** Apply a recording stop reply: always update the recorder status; reconcile
+ * the returned scene view through the existing seq edit completion path. */
+export const seqRecordStoppedApplied = (
+  seq: SeqModel,
+  status: SeqRecordStatus,
+  view: SeqState | null,
+  decks: ReadonlyArray<Deck>,
+  scene: number,
+): SeqModel => {
+  const nextSeq = view === null ? seq : applySeqEditView(seq, view, decks, scene)
+  return { ...nextSeq, record: seqRecordStopped(seq.record, status) }
+}
+
+// ---------------------------------------------------------------------------
+// Song arrangement
+
+export const MAX_ARRANGEMENT_ITEMS = 32
+export const MAX_ARRANGEMENT_REPEATS = 32
+
+export const parseSeqArrangementRepeats = (raw: string): number | null => {
+  const text = raw.trim()
+  if (text === "") return null
+  const n = Number(text)
+  return Number.isInteger(n) && n >= 1 && n <= MAX_ARRANGEMENT_REPEATS ? n : null
+}
+
+export const applySeqArrangementView = (
+  state: SeqArrangementState,
+  view: SeqArrangementView,
+): SeqArrangementState => ({
+  ...state,
+  loaded: true,
+  items: view.items.map((item) => ({ phrase: item.phrase, repeats: item.repeats })),
+  loop: view.loop,
+  playing: view.playing,
+  currentIndex: view.currentIndex,
+  currentRepeat: view.currentRepeat,
+  error: null,
+})
+
+export const seqArrangementAdd = (
+  state: SeqArrangementState,
+  phrase: number,
+): SeqArrangementState => {
+  if (state.items.length >= MAX_ARRANGEMENT_ITEMS) {
+    return { ...state, error: `arrangement is full (max ${MAX_ARRANGEMENT_ITEMS} items)` }
+  }
+  const normalized = Number.isInteger(phrase) && phrase >= 0 && phrase <= 255 ? phrase : 0
+  return {
+    ...state,
+    items: [...state.items, { phrase: normalized, repeats: 1 }],
+    error: null,
+  }
+}
+
+export const seqArrangementRemove = (
+  state: SeqArrangementState,
+  index: number,
+): SeqArrangementState => {
+  if (!Number.isInteger(index) || index < 0 || index >= state.items.length) return state
+  return { ...state, items: state.items.filter((_, i) => i !== index), error: null }
+}
+
+export const seqArrangementMove = (
+  state: SeqArrangementState,
+  index: number,
+  delta: number,
+): SeqArrangementState => {
+  if (delta !== -1 && delta !== 1) return state
+  if (!Number.isInteger(index) || index < 0 || index >= state.items.length) return state
+  const target = index + delta
+  if (target < 0 || target >= state.items.length) return state
+  const items = state.items.slice()
+  const moved = items.splice(index, 1)[0]
+  if (moved === undefined) return state
+  items.splice(target, 0, moved)
+  return { ...state, items, error: null }
+}
+
+export const seqArrangementSetPhrase = (
+  state: SeqArrangementState,
+  index: number,
+  phrase: number,
+): SeqArrangementState => {
+  if (!Number.isInteger(index) || index < 0 || index >= state.items.length) return state
+  if (!Number.isInteger(phrase) || phrase < 0 || phrase > 255) {
+    return { ...state, error: "scene index out of range" }
+  }
+  if (state.items[index]?.phrase === phrase) return state
+  return {
+    ...state,
+    items: state.items.map((item, i) => (i === index ? { ...item, phrase } : item)),
+    error: null,
+  }
+}
+
+export const seqArrangementSetRepeats = (
+  state: SeqArrangementState,
+  index: number,
+  repeats: number,
+): SeqArrangementState => {
+  if (!Number.isInteger(index) || index < 0 || index >= state.items.length) return state
+  if (!Number.isInteger(repeats) || repeats < 1 || repeats > MAX_ARRANGEMENT_REPEATS) {
+    return { ...state, error: `repeats must be 1..${MAX_ARRANGEMENT_REPEATS}` }
+  }
+  if (state.items[index]?.repeats === repeats) return state
+  return {
+    ...state,
+    items: state.items.map((item, i) => (i === index ? { ...item, repeats } : item)),
+    error: null,
+  }
+}
+
+export const seqArrangementSetLoop = (
+  state: SeqArrangementState,
+  loop: boolean,
+): SeqArrangementState => (state.loop === loop ? state : { ...state, loop, error: null })
+
+export const seqArrangementSaveRequested = (
+  state: SeqArrangementState,
+): SeqArrangementState => ({
+  ...state,
+  pending: state.pending + 1,
+  error: null,
+})
+
+export const seqArrangementSaveSucceeded = (
+  state: SeqArrangementState,
+  view: SeqArrangementView,
+): SeqArrangementState => {
+  const pending = Math.max(0, state.pending - 1)
+  if (pending > 0) {
+    // Keep newer optimistic edits; the last queued reply reconciles them.
+    return {
+      ...state,
+      pending,
+      playing: view.playing,
+      currentIndex: view.currentIndex,
+      currentRepeat: view.currentRepeat,
+      error: null,
+    }
+  }
+  return { ...applySeqArrangementView(state, view), pending }
+}
+
+export const seqArrangementPlayRequested = (
+  state: SeqArrangementState,
+): SeqArrangementState => ({
+  ...state,
+  pending: state.pending + 1,
+  error: null,
+})
+
+export const seqArrangementStopRequested = (
+  state: SeqArrangementState,
+): SeqArrangementState => ({
+  ...state,
+  pending: state.pending + 1,
+  error: null,
+})
+
+export const seqArrangementPlayed = (
+  state: SeqArrangementState,
+  view: SeqArrangementView,
+): SeqArrangementState => ({
+  ...applySeqArrangementView(state, view),
+  pending: Math.max(0, state.pending - 1),
+})
+
+export const seqArrangementStopped = (
+  state: SeqArrangementState,
+  view: SeqArrangementView,
+): SeqArrangementState => ({
+  ...applySeqArrangementView(state, view),
+  pending: Math.max(0, state.pending - 1),
+})
+
+export const seqArrangementPolled = (
+  state: SeqArrangementState,
+  view: SeqArrangementView,
+): SeqArrangementState => applySeqArrangementView(state, view)
+
+export const seqArrangementActionFailed = (
+  state: SeqArrangementState,
+  operation: "fetch" | "save" | "play" | "stop",
+  message: string,
+): SeqArrangementState =>
+  operation === "fetch"
+    ? { ...state, error: message }
+    : { ...state, pending: Math.max(0, state.pending - 1), error: message }
+
+export const seqArrangementPollFailed = (
+  state: SeqArrangementState,
+  message: string,
+): SeqArrangementState => ({ ...state, error: message })
+
+export const seqArrangementSelectedPhrase = (view: SeqArrangementView): number | null => {
+  if (view.currentIndex === null) return null
+  return view.items[view.currentIndex]?.phrase ?? null
+}
+
+export const seqArrangementStatusText = (state: SeqArrangementState): string => {
+  if (state.error !== null) return `error — ${state.error}`
+  if (state.playing) {
+    const index = state.currentIndex
+    const item = index !== null ? state.items[index] : undefined
+    if (item !== undefined && index !== null) {
+      return `playing ${index + 1}/${state.items.length} · repeat ${state.currentRepeat}/${item.repeats}`
+    }
+    return "playing"
+  }
+  if (state.items.length === 0) return state.loaded ? "no items" : "loading…"
+  return `${state.items.length} item${state.items.length === 1 ? "" : "s"}${state.loop ? " · loop" : ""}`
 }

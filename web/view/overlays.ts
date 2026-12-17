@@ -11,10 +11,25 @@ import {
   isLaunchpadName,
   physicalDevices,
   searchEngines,
+  searchPresets,
   synthOf,
   type PhysicalDevice,
 } from "../core/decks.js"
+import {
+  bankLabelOf,
+  favoriteEntryName,
+  favoriteKey,
+  favoritesForEngine,
+  isFavorite,
+} from "../core/favorites.js"
+import {
+  MAX_ROUTE_ZONES,
+  routeDraftOf,
+  rulesForDev,
+  validateRouteDraft,
+} from "../core/routes.js"
 import { isCompactViewport } from "../core/navigation.js"
+import { backupConfirmText, backupStatusText } from "../core/backup.js"
 import { lpHelpBody } from "./sheets.js"
 import { setlistPanelBody } from "./setlist.js"
 import { snapshotPanelBody } from "./snapshots.js"
@@ -81,9 +96,24 @@ const presetsOverlay = (h: H, model: AppModel) => {
   if (overlay._tag !== "Presets") return null
   const deck = decksOf(model).find((d) => d.id === overlay.deckId) ?? null
   const syn = synthOf(deck)
+  const engineName = syn?.name ?? ""
+  const bankLabel = bankLabelOf(overlay.banks, overlay.bank)
+  const favs = model.favorites
+  const engineFavs = favoritesForEngine(favs.favorites, engineName)
+  const engineRecents = favoritesForEngine(favs.recents, engineName)
   const head = h.div.class("modal-head").children(
     h.b().children(`Presets — ${syn?.name ?? "instrument"}`),
     h.span.class("spacer"),
+    h.button
+      .id("browser-fav-toggle")
+      .class("btn", overlay.favOnly && "on")
+      .attrs({
+        type: "button",
+        title: "show favorites only",
+        "aria-pressed": `${overlay.favOnly}`,
+      })
+      .on("click", () => AppMessage.ClickedOverlayFavToggle())
+      .children(overlay.favOnly ? "★ favorites" : "☆ favorites"),
     h.button
       .class("btn")
       .attrs({ type: "button" })
@@ -99,6 +129,52 @@ const presetsOverlay = (h: H, model: AppModel) => {
         .children(b.name),
     ),
   )
+  const favChips = (id: string, entries: typeof engineFavs) =>
+    entries.length === 0
+      ? null
+      : h.div.id(id).class("fav-chips").children(
+          entries.map((f) =>
+            h.button
+              .class("browser-chip")
+              .attrs({ type: "button", "data-fav-key": favoriteKey(f) })
+              .on("click", () =>
+                AppMessage.ClickedFavoritePreset({
+                  deckId: overlay.deckId,
+                  engine: f.engine,
+                  bank: f.bank,
+                  preset: f.preset,
+                  name: f.name,
+                  context: "overlay",
+                }),
+              )
+              .children(f.name),
+          ),
+        )
+  const favNodes: unknown[] = []
+  if (favs.error !== null) {
+    favNodes.push(
+      h.div.class("hint").style({ color: "var(--danger)" }).children(favs.error),
+      h.div.class("snap-actions").children(
+        h.button
+          .class("btn tiny")
+          .attrs({ type: "button" })
+          .on("click", () => AppMessage.ClickedRetryFavorites())
+          .children("retry favorites"),
+      ),
+    )
+  }
+  const favList = favChips("browser-fav-list", engineFavs)
+  const recentList = favChips("browser-recent-list", engineRecents)
+  if (favList !== null) favNodes.push(favList)
+  if (recentList !== null) favNodes.push(recentList)
+
+  const q = overlay.query.trim().toLowerCase()
+  let visible = searchPresets(overlay.presets, q)
+  if (overlay.favOnly) {
+    visible = visible.filter((p) =>
+      isFavorite(favs.favorites, { engine: engineName, bank: bankLabel, preset: p.name }),
+    )
+  }
   const listChildren: unknown[] = []
   if (overlay.error !== null) {
     listChildren.push(
@@ -115,45 +191,81 @@ const presetsOverlay = (h: H, model: AppModel) => {
     )
   } else if (overlay.loading && overlay.presets.length === 0) {
     listChildren.push(h.div.class("hint").children("loading presets…"))
-  } else if (overlay.presets.length === 0) {
-    listChildren.push(h.div.class("hint").children("no presets found"))
+  } else if (visible.length === 0) {
+    listChildren.push(
+      h.div.class("hint").children(
+        overlay.presets.length === 0
+          ? "no presets found"
+          : q !== "" || overlay.favOnly
+            ? "no presets match"
+            : "no presets found",
+      ),
+    )
   } else {
-    for (const p of overlay.presets) {
+    for (const p of visible) {
+      const entry = { engine: engineName, bank: bankLabel, preset: p.name }
+      const key = favoriteKey(entry)
+      const fav = isFavorite(favs.favorites, entry)
+      const on = syn?.preset !== null && p.name === syn?.preset
       listChildren.push(
-        h.button
-          .class("browser-item", syn?.preset !== null && p.name === syn?.preset && "on")
-          .attrs({ type: "button" })
-          .on("click", () => AppMessage.ClickedOverlayPreset({ index: p.index }))
-          .children(p.name),
+        h.div.class("preset-row").children(
+            h.button
+              .class("browser-item preset-load", on && "on")
+              .attrs({ type: "button" })
+              .on("click", () => AppMessage.ClickedOverlayPreset({ index: p.index }))
+              .children(h.span.class("bi-name").children(p.name)),
+            h.button
+              .class("preset-fav", fav && "on")
+              .attrs({
+                type: "button",
+                "aria-pressed": `${fav}`,
+                "data-fav-key": key,
+                title: fav ? "remove favorite" : "add favorite",
+              })
+              .on("click", () =>
+                AppMessage.ClickedFavoriteToggle({
+                  engine: engineName,
+                  bank: bankLabel,
+                  preset: p.name,
+                  name: favoriteEntryName(bankLabel, p.name),
+                }),
+              )
+              .children(fav ? "★" : "☆"),
+          ),
       )
     }
   }
   const list = h.div.class("browser-list").children(...(listChildren as never[]))
-  return h.div.class("modal split").children(head, h.div.class("cols").children(banks, list))
+  return h.div.class("modal split").children(
+    head,
+    h.input
+      .class("search")
+      .attrs({ type: "search", placeholder: "search presets…", autocomplete: "off" })
+      .value(overlay.query)
+      .on("input", ({ value }) => AppMessage.UpdatedOverlayPresetQuery({ query: value })),
+    favNodes.length > 0 ? h.div.class("fav-bar").children(...(favNodes as never[])) : null,
+    h.div.class("cols").children(banks, list),
+  )
 }
 
 export const deviceRows = (h: H, model: AppModel, dev: PhysicalDevice, context: "overlay" | "page"): unknown[] => {
   const rules = model.routes._tag === "Ready" ? model.routes.rules : []
   const ds = decksOf(model).filter((d) => d.midiChan !== null)
+  void context
   return dev.zmips.map((zmip, i) => {
     const capture = dev.caps[i] ?? 0
-    const rule = rules.find((r) => r.dev === capture)
+    const devRules = rulesForDev(rules, capture)
     const follows = model.devFollow.includes(zmip)
-    const draft = model.routeDrafts.find((d) => d.dev === capture)
-    const lo = draft?.lo ?? String(rule?.lo ?? 0)
-    const hi = draft?.hi ?? String(rule?.hi ?? 127)
-    const currentValue = rule !== undefined ? `deck:${rule.chan}` : follows ? "follow" : "native"
-    const currentMode: DeviceRouteMode = rule !== undefined
-      ? DeviceRouteModeSchema.Deck({ chan: rule.chan })
-      : follows
-        ? DeviceRouteModeSchema.Follow()
-        : DeviceRouteModeSchema.Native()
+    const draft = routeDraftOf(model, capture)
+    const zones = draft?.zones ?? []
+    const currentValue = draft !== null || devRules.length > 0 ? "zones" : follows ? "follow" : "native"
     const onSelect = (value: string): AppMessage => {
-      const mode: DeviceRouteMode = value === "follow"
-        ? DeviceRouteModeSchema.Follow()
-        : value.startsWith("deck:")
-          ? DeviceRouteModeSchema.Deck({ chan: Number(value.slice(5)) })
-          : DeviceRouteModeSchema.Native()
+      const mode: DeviceRouteMode =
+        value === "follow"
+          ? DeviceRouteModeSchema.Follow()
+          : value === "zones"
+            ? DeviceRouteModeSchema.Zones()
+            : DeviceRouteModeSchema.Native()
       return AppMessage.SelectedDeviceRouteMode({
         deviceName: dev.name,
         capture,
@@ -163,50 +275,124 @@ export const deviceRows = (h: H, model: AppModel, dev: PhysicalDevice, context: 
     }
     const select = h.select
       .class("btn")
+      .attrs({ "aria-label": `routing mode for ${dev.name}` })
       .value(currentValue)
       .on("change", ({ value }) => onSelect(value))
       .children(
         h.option.attrs({ value: "native" }).selected(currentValue === "native").children("by MIDI channel"),
         h.option.attrs({ value: "follow" }).selected(currentValue === "follow").children("follow focus"),
-        ds.map((d) =>
+        h.option.attrs({ value: "zones" }).selected(currentValue === "zones").children("zones → decks"),
+      )
+    const rows: unknown[] = []
+    if (currentValue === "zones") {
+      const validation = validateRouteDraft(draft)
+      const error = !validation.ok ? validation.error : model.routeDraftError
+      zones.forEach((zone, zi) => {
+        const loInput = h.input
+          .class("seq-note")
+          .attrs({
+            type: "number",
+            min: "0",
+            max: "127",
+            title: "lowest note",
+            "aria-label": `zone ${zi + 1} lowest note`,
+          })
+          .value(zone.lo)
+          .on("input", ({ value }) =>
+            AppMessage.UpdatedRouteLo({ dev: capture, zone: zi, value }),
+          )
+        const hiInput = h.input
+          .class("seq-note")
+          .attrs({
+            type: "number",
+            min: "0",
+            max: "127",
+            title: "highest note",
+            "aria-label": `zone ${zi + 1} highest note`,
+          })
+          .value(zone.hi)
+          .on("input", ({ value }) =>
+            AppMessage.UpdatedRouteHi({ dev: capture, zone: zi, value }),
+          )
+        const deckOptions = ds.map((d) =>
           h.option
             .attrs({ value: `deck:${d.midiChan}` })
-            .selected(rule !== undefined && rule.chan === d.midiChan)
+            .selected(zone.chan === d.midiChan)
             .children(`→ ${deckTitle(d)}`),
+        )
+        const hasDeck = ds.some((d) => d.midiChan === zone.chan)
+        const deckSelect = h.select
+          .class("btn")
+          .attrs({ "aria-label": `zone ${zi + 1} target deck` })
+          .value(`deck:${zone.chan}`)
+          .on("change", ({ value }) =>
+            AppMessage.SelectedRouteZoneDeck({
+              dev: capture,
+              zone: zi,
+              chan: Number(value.slice(5)),
+            }),
+          )
+          .children(
+            hasDeck
+              ? deckOptions
+              : [
+                  h.option
+                    .attrs({ value: `deck:${zone.chan}` })
+                    .selected(true)
+                    .children(`channel ${zone.chan}`),
+                  ...deckOptions,
+                ],
+          )
+        rows.push(
+          h.div.class("zone-row").children(
+            h.span.class("range").children(
+              "notes ",
+              loInput,
+              "–",
+              hiInput,
+            ),
+            deckSelect,
+            h.button
+              .class("mini danger")
+              .attrs({
+                type: "button",
+                title: "remove zone",
+                "aria-label": `remove zone ${zi + 1}`,
+              })
+              .disabled(zones.length <= 1)
+              .on("click", () => AppMessage.ClickedRouteRemoveZone({ dev: capture, zone: zi }))
+              .children("✕"),
+          ),
+        )
+      })
+      rows.push(
+        h.div.class("zone-actions").children(
+          h.button
+            .class("mini")
+            .attrs({ type: "button", title: "add zone" })
+            .disabled(zones.length >= MAX_ROUTE_ZONES)
+            .on("click", () => AppMessage.ClickedRouteAddZone({ dev: capture }))
+            .children("＋ zone"),
+          h.button
+            .class("mini on")
+            .attrs({ type: "button", title: "apply routing zones" })
+            .disabled(!validation.ok)
+            .on("click", () =>
+              AppMessage.ClickedRouteApply({ deviceName: dev.name, capture, zmip }),
+            )
+            .children("apply"),
+          !validation.ok
+            ? h.span.class("snap-warn").children(validation.error)
+            : error !== null && error !== ""
+              ? h.span.class("snap-warn").children(error)
+              : null,
         ),
       )
-    const loInput = h.input
-      .class("seq-note")
-      .attrs({ type: "number", min: "0", max: "127", title: "lowest note" })
-      .value(lo)
-      .on("input", ({ value }) => AppMessage.UpdatedRouteLo({ dev: capture, value }))
-    const hiInput = h.input
-      .class("seq-note")
-      .attrs({ type: "number", min: "0", max: "127", title: "highest note" })
-      .value(hi)
-      .on("input", ({ value }) => AppMessage.UpdatedRouteHi({ dev: capture, value }))
-    void context
+    }
     return h.div.class("dev-row").children(
       h.span.class("bi-name").children(`${dev.name}${dev.zmips.length > 1 ? ` · port ${i + 1}` : ""}`),
       select,
-      h.span.class("range").children(
-        "notes ",
-        loInput,
-        "–",
-        hiInput,
-        h.button
-          .class("mini")
-          .attrs({ type: "button" })
-          .on("click", () =>
-            AppMessage.SelectedDeviceRouteMode({
-              deviceName: dev.name,
-              capture,
-              zmip,
-              mode: currentMode,
-            }),
-          )
-          .children("apply"),
-      ),
+      ...(rows as never[]),
     )
   })
 }
@@ -251,7 +437,7 @@ const deviceRouteOverlay = (h: H, model: AppModel, name: string) => {
       .div()
       .class("hint")
       .children(
-        "Assign this controller to a deck (its notes are translated to that deck's channel, any note or CC, optionally only a note range for splits), make it follow the focused deck, or leave it on Zynthian's channel routing.",
+        "Assign this controller to decks with one or more note zones/layers (each zone translates its note range to a target deck channel; overlapping ranges layer notes), make it follow the focused deck, or leave it on Zynthian's channel routing.",
       ),
     h.div.class("browser-list one").children(...(body as never[])),
   )
@@ -447,8 +633,80 @@ export const setlistOverlayNode = (h: H, model: AppModel) => {
     )
 }
 
+/**
+ * Backup & restore section of the health panel: download the allowlisted config
+ * files, pick a backup file, confirm, and read the restore result (shared by
+ * the desktop overlay and the compact More → About page).
+ */
+export const backupPanelBody = (h: H, model: AppModel): unknown => {
+  const backup = model.backup
+  const busy = backup.phase === "reading" || backup.phase === "restoring"
+  const confirming = backup.phase === "confirming" && backup.summary !== null
+  return h.div.class("snap-section backup-section").children(
+    h.div.class("snap-sec-head").children(
+      h.b().children("Backup & restore"),
+      h.span.class("hint").children("decks, routes, sequencer, setlist, launchpad and favorites"),
+    ),
+    h.div.class("backup-row").children(
+      h.a
+        .id("backup-download")
+        .class("btn")
+        .attrs({
+          href: "/api/backup",
+          download: "zynthian-webui-backup.json",
+          title: "download the config files as one JSON backup",
+        })
+        .children("download backup"),
+      h.input
+        .id("backup-file")
+        .attrs({
+          type: "file",
+          accept: ".json,application/json",
+          "aria-label": "Backup file to restore",
+        })
+        .on("change", ({ files }) => {
+          const file = files[0]
+          return file === undefined
+            ? AppMessage.SelectedBackupFile({ name: null, size: null })
+            : AppMessage.SelectedBackupFile({ name: file.name, size: file.size })
+        }),
+      h.button
+        .id("backup-restore")
+        .class("btn")
+        .attrs({ type: "button" })
+        .disabled(busy || backup.fileName === null)
+        .on("click", () => AppMessage.ClickedBackupRestore())
+        .children("restore…"),
+    ),
+    confirming && backup.summary !== null
+      ? h.div.class("snap-save-row backup-confirm").children(
+          h.span.class("snap-warn").children(backupConfirmText(backup.summary)),
+          h.button
+            .id("backup-confirm")
+            .class("btn danger")
+            .attrs({ type: "button" })
+            .disabled(busy)
+            .on("click", () => AppMessage.ClickedBackupConfirm())
+            .children("confirm restore"),
+          h.button
+            .id("backup-cancel")
+            .class("btn")
+            .attrs({ type: "button" })
+            .disabled(busy)
+            .on("click", () => AppMessage.ClickedBackupCancel())
+            .children("cancel"),
+        )
+      : null,
+    h.div
+      .id("backup-status")
+      .class("backup-status", backup.phase === "error" && "err", backup.phase === "done" && "ok")
+      .children(backupStatusText(backup)),
+  )
+}
+
 /** Shared health check list + Retry/Panic actions (desktop panel and compact About page). */
 export const healthPanelBody = (h: H, model: AppModel, showPanic: boolean): unknown[] => {
+  const backup = backupPanelBody(h, model)
   const state = model.health
   const actions = h.div.class("health-actions").children(
     h.button
@@ -467,10 +725,10 @@ export const healthPanelBody = (h: H, model: AppModel, showPanic: boolean): unkn
       : null,
   )
   if (state._tag === "Idle" || state._tag === "Loading") {
-    return [h.div.class("health-loading").children("checking health…"), actions]
+    return [h.div.class("health-loading").children("checking health…"), actions, backup]
   }
   if (state._tag === "Failed") {
-    return [h.div.class("snap-msg err health-error").children(state.message), actions]
+    return [h.div.class("snap-msg err health-error").children(state.message), actions, backup]
   }
   const report = state.report
   return [
@@ -488,6 +746,7 @@ export const healthPanelBody = (h: H, model: AppModel, showPanic: boolean): unkn
       ),
     ),
     actions,
+    backup,
   ]
 }
 

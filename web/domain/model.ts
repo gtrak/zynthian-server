@@ -102,6 +102,40 @@ export const HealthState = UiSchema.TaggedEnum({
 export type HealthState = typeof HealthState.Type
 
 // ---------------------------------------------------------------------------
+// Backup & restore (health overlay panel)
+
+export const BackupPhase = Schema.Literals(["idle", "reading", "confirming", "restoring", "done", "error"])
+export type BackupPhase = typeof BackupPhase.Type
+
+/** Client-side summary of a chosen backup file (the server re-validates). */
+export const BackupSummary = Schema.Struct({
+  createdAt: Schema.NullOr(Schema.Int),
+  files: Schema.Array(Schema.String),
+})
+export type BackupSummary = typeof BackupSummary.Type
+
+export const BackupState = Schema.Struct({
+  fileName: Schema.NullOr(Schema.String),
+  fileSize: Schema.NullOr(Schema.Int),
+  phase: BackupPhase,
+  summary: Schema.NullOr(BackupSummary),
+  message: Schema.NullOr(Schema.String),
+  restored: Schema.Array(Schema.String),
+  restartRequired: Schema.Array(Schema.String),
+})
+export type BackupState = typeof BackupState.Type
+
+export const EMPTY_BACKUP: BackupState = {
+  fileName: null,
+  fileSize: null,
+  phase: "idle",
+  summary: null,
+  message: null,
+  restored: [],
+  restartRequired: [],
+}
+
+// ---------------------------------------------------------------------------
 // Zynthian / server data (canonical shape; raw API payloads are normalized)
 
 export const MixerData = Schema.Struct({
@@ -195,6 +229,13 @@ export const Catalog = Schema.Struct({
 })
 export type Catalog = typeof Catalog.Type
 
+export const RouteZone = Schema.Struct({
+  lo: Schema.Int,
+  hi: Schema.Int,
+  chan: Schema.Int,
+})
+export type RouteZone = typeof RouteZone.Type
+
 export const RouteRule = Schema.Struct({
   dev: Schema.Int,
   lo: Schema.Int,
@@ -203,19 +244,53 @@ export const RouteRule = Schema.Struct({
 })
 export type RouteRule = typeof RouteRule.Type
 
-export const RouteDraft = Schema.Struct({
-  dev: Schema.Int,
+export const RouteZoneDraft = Schema.Struct({
   lo: Schema.String,
   hi: Schema.String,
+  chan: Schema.Int,
+})
+export type RouteZoneDraft = typeof RouteZoneDraft.Type
+
+export const RouteDraft = Schema.Struct({
+  dev: Schema.Int,
+  zones: Schema.Array(RouteZoneDraft),
 })
 export type RouteDraft = typeof RouteDraft.Type
 
 export const DeviceRouteMode = UiSchema.TaggedEnum({
   Native: {},
   Follow: {},
-  Deck: { chan: Schema.Int },
+  Zones: {},
 })
 export type DeviceRouteMode = typeof DeviceRouteMode.Type
+
+// Preset favorites / recents (`GET /api/favorites`), keyed by
+// case-sensitive engine/bank/preset.
+export const FavoritePreset = Schema.Struct({
+  engine: Schema.String,
+  bank: Schema.String,
+  preset: Schema.String,
+  name: Schema.String,
+})
+export type FavoritePreset = typeof FavoritePreset.Type
+
+export const FavoritesView = Schema.Struct({
+  favorites: Schema.Array(FavoritePreset),
+  recents: Schema.Array(FavoritePreset),
+})
+export type FavoritesView = typeof FavoritesView.Type
+
+export const FavoritesState = Schema.Struct({
+  loaded: Schema.Boolean,
+  favorites: Schema.Array(FavoritePreset),
+  recents: Schema.Array(FavoritePreset),
+  error: Schema.NullOr(Schema.String),
+  pending: Schema.Boolean,
+})
+export type FavoritesState = typeof FavoritesState.Type
+
+export const FavoriteFilter = Schema.Literals(["all", "favorites"])
+export type FavoriteFilter = typeof FavoriteFilter.Type
 
 // ---------------------------------------------------------------------------
 // Launchpad mirror state (`GET /api/lp/state`)
@@ -414,6 +489,100 @@ export const EMPTY_SEQ_TIMING_DRAFTS: SeqTimingDrafts = {
   quantize: null,
 }
 
+// ---- server-side MIDI recording ------------------------------------------
+
+/** Status object returned by `GET/POST /api/seq/record` (camelCase wire shape). */
+export const SeqRecordStatus = Schema.Struct({
+  recording: Schema.Boolean,
+  phrase: Schema.Int,
+  chan: Schema.NullOr(Schema.Int),
+  countIn: Schema.Int,
+  quantize: Schema.Int,
+  replace: Schema.Boolean,
+  recorded: Schema.Int,
+  elapsedSecs: Schema.Number,
+})
+export type SeqRecordStatus = typeof SeqRecordStatus.Type
+
+export const DEFAULT_SEQ_RECORD_STATUS: SeqRecordStatus = {
+  recording: false,
+  phrase: 0,
+  chan: null,
+  countIn: 0,
+  quantize: 1,
+  replace: false,
+  recorded: 0,
+  elapsedSecs: 0,
+}
+
+/** UI state for the recorder controls (`pending` counts in-flight actions). */
+export const SeqRecordState = Schema.Struct({
+  recording: Schema.Boolean,
+  phrase: Schema.Int,
+  chan: Schema.NullOr(Schema.Int),
+  countIn: Schema.Int,
+  quantize: Schema.Int,
+  replace: Schema.Boolean,
+  recorded: Schema.Int,
+  elapsedSecs: Schema.Number,
+  pending: Schema.Int,
+  error: Schema.NullOr(Schema.String),
+})
+export type SeqRecordState = typeof SeqRecordState.Type
+
+export const EMPTY_SEQ_RECORD: SeqRecordState = {
+  recording: false,
+  phrase: 0,
+  chan: null,
+  countIn: 0,
+  quantize: 1,
+  replace: false,
+  recorded: 0,
+  elapsedSecs: 0,
+  pending: 0,
+  error: null,
+}
+
+// ---- song arrangement -----------------------------------------------------
+
+export const SeqArrangementItem = Schema.Struct({
+  phrase: Schema.Int,
+  repeats: Schema.Int,
+})
+export type SeqArrangementItem = typeof SeqArrangementItem.Type
+
+export const SeqArrangementView = Schema.Struct({
+  items: Schema.Array(SeqArrangementItem),
+  loop: Schema.Boolean,
+  playing: Schema.Boolean,
+  currentIndex: Schema.NullOr(Schema.Int),
+  currentRepeat: Schema.Int,
+})
+export type SeqArrangementView = typeof SeqArrangementView.Type
+
+export const SeqArrangementState = Schema.Struct({
+  loaded: Schema.Boolean,
+  items: Schema.Array(SeqArrangementItem),
+  loop: Schema.Boolean,
+  playing: Schema.Boolean,
+  currentIndex: Schema.NullOr(Schema.Int),
+  currentRepeat: Schema.Int,
+  pending: Schema.Int,
+  error: Schema.NullOr(Schema.String),
+})
+export type SeqArrangementState = typeof SeqArrangementState.Type
+
+export const EMPTY_SEQ_ARRANGEMENT: SeqArrangementState = {
+  loaded: false,
+  items: [],
+  loop: false,
+  playing: false,
+  currentIndex: null,
+  currentRepeat: 0,
+  pending: 0,
+  error: null,
+}
+
 export const SeqSceneDialog = UiSchema.TaggedEnum({
   None: {},
   Rename: { index: Schema.Int, value: Schema.String, error: Schema.NullOr(Schema.String) },
@@ -459,6 +628,8 @@ export const SeqModel = Schema.Struct({
   timing: SeqTiming,
   timingLoaded: Schema.Boolean,
   timingDrafts: SeqTimingDrafts,
+  record: SeqRecordState,
+  arrangement: SeqArrangementState,
 })
 export type SeqModel = typeof SeqModel.Type
 
@@ -485,6 +656,8 @@ export const EMPTY_SEQ: SeqModel = {
   timing: DEFAULT_SEQ_TIMING,
   timingLoaded: false,
   timingDrafts: EMPTY_SEQ_TIMING_DRAFTS,
+  record: EMPTY_SEQ_RECORD,
+  arrangement: EMPTY_SEQ_ARRANGEMENT,
 }
 
 // ---------------------------------------------------------------------------
@@ -660,6 +833,8 @@ export const BrowserOverlay = UiSchema.TaggedEnum({
     banks: Schema.Array(BankInfo),
     bank: Schema.Int,
     presets: Schema.Array(PresetInfo),
+    query: Schema.String,
+    favOnly: Schema.Boolean,
     loading: Schema.Boolean,
     error: Schema.NullOr(Schema.String),
   },
@@ -730,6 +905,7 @@ export const SoundState = Schema.Struct({
   engineError: Schema.NullOr(Schema.String),
   presets: SoundPresetState,
   fx: SoundFxState,
+  favFilter: FavoriteFilter,
 })
 export type SoundState = typeof SoundState.Type
 
@@ -811,8 +987,11 @@ export const AppModel = Schema.Struct({
   setlistOpen: Schema.Boolean,
   health: HealthState,
   healthOpen: Schema.Boolean,
+  backup: BackupState,
   routes: RoutesState,
   routeDrafts: Schema.Array(RouteDraft),
+  routeDraftError: Schema.NullOr(Schema.String),
+  favorites: FavoritesState,
   lp: LpState,
   seq: SeqModel,
   seqScene: Schema.Int,
@@ -824,9 +1003,17 @@ export const AppModel = Schema.Struct({
   audioOutputs: AudioOutputsState,
   midiConnected: Schema.Boolean,
   seqClearArmed: Schema.Boolean,
-  seqCollapsed: Schema.Boolean,
+  // Browser connectivity (`navigator.onLine` + the online/offline events).
+  online: Schema.Boolean,
 })
 export type AppModel = typeof AppModel.Type
+
+/** Reply of `POST /api/restore`: replaced files plus the restart scope. */
+export const BackupRestoreResult = Schema.Struct({
+  restored: Schema.Array(Schema.String),
+  restartRequired: Schema.Array(Schema.String),
+})
+export type BackupRestoreResult = typeof BackupRestoreResult.Type
 
 // ---------------------------------------------------------------------------
 // Initial props (parsed from browser storage in the entry module; pure defaults
@@ -847,6 +1034,7 @@ export const InitialProps = Schema.Struct({
   devFollow: Schema.Array(Schema.Int),
   monitorMode: MonitorMode,
   monitorSink: Schema.String,
+  online: Schema.Boolean,
 })
 export type InitialProps = typeof InitialProps.Type
 
@@ -865,6 +1053,7 @@ export const DEFAULT_PROPS: InitialProps = {
   devFollow: [],
   monitorMode: "auto",
   monitorSink: "",
+  online: true,
 }
 
 export const EMPTY_MODEL = (props: InitialProps): AppModel => ({
@@ -902,14 +1091,18 @@ export const EMPTY_MODEL = (props: InitialProps): AppModel => ({
     engineError: null,
     presets: { _tag: "Idle" },
     fx: { add: { _tag: "Closed" }, busy: false, error: null, pendingRemove: null },
+    favFilter: "all",
   },
   snapshot: { _tag: "Closed" },
   setlist: { _tag: "Closed" },
   setlistOpen: false,
   health: { _tag: "Idle" },
   healthOpen: false,
+  backup: EMPTY_BACKUP,
   routes: { _tag: "Idle" },
   routeDrafts: [],
+  routeDraftError: null,
+  favorites: { loaded: false, favorites: [], recents: [], error: null, pending: false },
   lp: EMPTY_LP,
   seq: EMPTY_SEQ,
   seqScene: 0,
@@ -921,5 +1114,5 @@ export const EMPTY_MODEL = (props: InitialProps): AppModel => ({
   audioOutputs: { _tag: "Hidden" },
   midiConnected: false,
   seqClearArmed: false,
-  seqCollapsed: false,
+  online: props.online,
 })

@@ -67,8 +67,9 @@ or served to the browser.
 
 * **`jack.rs`** — raw `libjack` bindings: MIDI input tap ports, `webui:midi_out` and
   per-device outputs, audio capture of the master bus, and a lock-free/fixed-table
-  realtime callback. MIDI transforms (including Launchpad pad-note routing to the armed
-  deck) happen here at event time.
+  realtime callback. MIDI transforms (Launchpad pad-note routing to the armed deck and
+  up to 8 multi-zone/layered route rules per capture) happen here at event time; a
+  lock-free record queue copies MIDI written to `midi_out` while recording is armed.
 * **`midi.rs`** — discovers JACK MIDI devices and their stable `jack_port_get_aliases`
   labels, assigns fixed tap slots (`webui:in1..in8`) densely in numeric capture order,
   re-resolves persisted per-device routes after replug/service restart, and releases held
@@ -82,6 +83,14 @@ or served to the browser.
   addon socket (`/run/zynthian-bridge/seq.sock`), the `/api/seq/*` mapping onto `zynseq`'s
   phrase/pattern layout (scene = phrase index in scene 0; deck lane = channel), plus scene
   CRUD/play, ordered batches, undo/redo bookkeeping, timing and `webui-seq.json` metadata.
+* **`seq_record.rs`** — server-side MIDI take recorder: drains the JACK record queue
+  (plus raw native-routed hardware taps), tracks held notes, applies count-in and
+  quantise, and finalises takes into deck patterns with undo snapshots.
+* **`seq_arrangement.rs`** — persisted song arrangement chain (scenes + repeats + loop)
+  in `webui-seq.json` and a bounded runner that advances scenes on cycle boundaries and
+  stops cleanly on external transport stop/update.
+* **`favorites_api.rs`** — persistent preset favourites/recents (`webui-favorites.json`,
+  keyed by engine/bank/preset) with atomic writes and `.bak` fallback.
 * **`health_api.rs`** — bounded `/api/health` probes (JACK, bridge ping, ctrldev/driver
   state age, decks, routes, audio, power) and `/api/panic` fail-safe note release.
 * **`setlist_api.rs`** — persistent performance setlist (`webui-setlist.json`, max 128
@@ -89,6 +98,11 @@ or served to the browser.
   browser setlist view and Launchpad setlist mode via late-attached `AppState`.
 * **`snapshot_api.rs`** — orchestrates full snapshots and ZS3 through the ctrldev SysEx
   driver, with bounded timeouts and strict snapshot-name validation.
+* **`auth.rs`** — optional `WEBUI_TOKEN` auth layer (constant-time token check,
+  `/dev/urandom` in-memory sessions via HttpOnly cookie or Bearer, inline login page,
+  `401` for protected API/WS/static paths when enabled; pass-through when unset).
+* **`backup_api.rs`** — allowlisted config backup export, validated atomic restore with
+  pre-restore copies and live route table reload, and `/api/version`.
 * **`main.rs`** — topcoat HTTP/WebSocket server, state assembly (`/api/state`), ctrldev
   SysEx command/reply plumbing, JSON persistence of decks and routes, and service routines
   to restore saved decks on boot.
@@ -132,7 +146,8 @@ uses a maintenance window) and provide a `--revert` path.
 | `/zynthian/zynthian-my-data/webui-launchpad.json` | Rust | Launchpad surface settings |
 | `/zynthian/zynthian-my-data/webui-routes.json` | Rust | per-device MIDI routing rules |
 | `/zynthian/zynthian-my-data/webui-setlist.json` | Rust | setlist items and last-active id (`+ .bak`) |
-| `/zynthian/zynthian-my-data/webui-seq.json` | Rust | scene names/active scene and timing settings (`+ .bak`) |
+| `/zynthian/zynthian-my-data/webui-seq.json` | Rust | scene names/active scene, timing settings and arrangement (`+ .bak`) |
+| `/zynthian/zynthian-my-data/webui-favorites.json` | Rust | preset favourites and recent recalls (`+ .bak`) |
 | `/zynthian/zynthian-my-data/snapshots/` | Zynthian | full snapshots (`.zss`), including sequencer state |
 | `/tmp/zynthian-webui/` | ctrldev | live state/catalog/response files (runtime) |
 
@@ -165,3 +180,97 @@ uses a maintenance window) and provide a `--revert` path.
 
 For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
 [DEPLOYMENT.md](DEPLOYMENT.md).
+
+## Productisation layer (auth, PWA shell, backup/restore)
+
+## Access control (`src/auth.rs`)
+
+* **Off by default.** `WEBUI_TOKEN` unset/empty → `AuthConfig::enabled()` is
+  false and the layer calls `next.run` for every request, so routing, pages and
+  static files are byte-for-byte the previous behaviour.  A non-empty value is
+  used verbatim (no trimming) and never logged.
+* **One shared token.** Authentication is a single shared secret, not a user
+  model.  Comparison is a constant-time XOR fold over the full byte length
+  (`constant_time_eq`) used for both the login body and `Authorization: Bearer`
+  headers; tokens in query strings are ignored.
+* **Server-side opaque sessions.** `POST /api/login` mints a 128-bit session id
+  from `/dev/urandom` (hex), stored as `Mutex<HashMap<String, Instant>>` with a
+  7-day TTL, pruned on every lookup/login and capped at 64 sessions (oldest
+  evicted).  The cookie is `webui_session=<id>; HttpOnly; SameSite=Strict;
+  Path=/; Max-Age=604800`; `POST /api/logout` revokes it and sends `Max-Age=0`.
+  Because sessions live in memory, restarting the process logs everyone out.
+* **One pure decision function.** `decide(method, path, accepts_html,
+  authenticated) -> AuthAction` is the whole policy (allowlist, 401 for API,
+  401 for WS upgrades, login page for `/`, redirect or 401 for other static
+  paths) and is unit-tested together with a router-level test that dispatches
+  real requests through the layer.
+* **State sharing.** One `Arc<AuthConfig>` is registered on the router context
+  (`.with(auth)`), so the layer, the auth handlers and the status endpoint see
+  one session store.
+* **SPA behaviour.** The API client (`web/services/api.ts`) sends the browser
+  back to `/` when any call answers `401`, so an expired session lands on the
+  login page instead of showing errors; the page itself is server-rendered and
+  needs no SPA code.
+
+## PWA shell and offline state
+
+* **Manifest and icons.** `public/manifest.webmanifest` (standalone display,
+  palette-matched colours) plus `public/icons/icon-192.png` and
+  `icon-512.png` generated by `ops/gen-pwa-icons.py` (stdlib only); both icons
+  keep the glyph inside the maskable safe zone and are declared
+  `any maskable`.  `src/main.rs` links the manifest, theme colour, favicon and
+  apple touch icon in the page `<head>`.
+* **Service worker.** `web/sw.ts` is bundled by `ops/build-web.sh` into the
+  git-ignored `public/sw.js` with `__WEBUI_BUILD__` defined to a 12-hex hash of
+  the built assets, so each deploy gets a fresh `zynthian-webui-<hash>` cache
+  and `activate` deletes the previous ones.  `install` caches the app shell
+  (`/`, `/style.css`, `/app.js`, `/audio-worklet.js`, the manifest and the
+  icons) and calls `skipWaiting()`; `activate` claims clients.  `fetch` ignores
+  non-GET and cross-origin requests and passes `/api/*`, `/ws/*`, `/login` and
+  `/sw.js` straight to the network; navigations are network-first with the
+  cached `/` shell as fallback, other same-origin assets are cache-first with a
+  background refresh that never stores error responses.  Registration
+  (`web/main.ts`) happens only in a secure context (HTTPS or localhost) and
+  swallows rejections quietly.
+* **Offline state in the SPA.** `AppModel.online` (initial value from
+  `navigator.onLine` through `readInitialProps`) is driven by
+  `AppMessage.OnlineChanged` from the Platform service's `onlineEvents`
+  (`window` `online`/`offline`).  While offline, `web/app.ts` mounts
+  `#offline-banner` at the top of the shell ("offline — showing cached app;
+  will reconnect when the box is reachable"); coming back online removes it and
+  emits `RefreshAll` so state, sequencer and Launchpad views catch up.  A failed
+  box state poll also flips `online` false (covers offline reloads where
+  `navigator.onLine` is misleading) and the next successful poll clears it.
+
+## Backup, restore and version (`src/backup_api.rs`)
+
+* **Allowlist only.** Exactly six data files can be exported or replaced
+  (`webui-decks.json`, `webui-routes.json`, `webui-seq.json`,
+  `webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`) under
+  the data directory (`/zynthian/zynthian-my-data`, `WEBUI_DATA_DIR` for
+  tests).  Certificates, secrets, `.bak` copies and any other path can never be
+  read or written; unknown keys in an uploaded envelope are rejected.
+* **Export.** `GET /api/backup` reads the allowlisted files that exist (missing
+  ones skipped, unreadable/invalid JSON fails with a clear 500) and returns the
+  `zynthian-webui-backup` envelope as `zynthian-webui-backup.json` with
+  `Cache-Control: no-store`.
+* **Validated, atomic import.** `POST /api/restore` requires
+  `{"confirm":true,"backup":<envelope>}`, validates format/version/allowlist/
+  shapes and the 2 MiB content budget before touching any file, copies each
+  existing target aside, stages every new body in a temp file and renames them
+  into place; a failed rename rolls the already-replaced files back.  A restore
+  of `webui-routes.json` reloads the live route table (RT table republished,
+  ctrldev unroute re-applied off the request path); decks and Launchpad
+  settings are reported in `restart_required` because the Zynthian UI driver
+  and the running Launchpad task own them.
+* **UI.** The health overlay (desktop) and More → About (compact) share
+  `backupPanelBody`: download link, file picker, restore button, confirm prompt
+  and status line (`#backup-download`, `#backup-file`, `#backup-restore`,
+  `#backup-confirm`, `#backup-status`).  File text is read through the Platform
+  service only when the operator asks to inspect or restore, pure helpers in
+  `web/core/backup.ts` summarize/validate it for the confirm step, and the
+  reducer (`SelectedBackupFile` → `ClickedBackupRestore` → `BackupFileInspected`
+  → `ClickedBackupConfirm` → `BackupRestored`/`BackupRestoreFailed`) keeps every
+  state transition testable; a bad file becomes a readable error, never a crash.
+* **Version.** `GET /api/version` returns `{"ok":true,"version":
+  env!("CARGO_PKG_VERSION")}` — protected when auth is enabled.

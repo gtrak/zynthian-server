@@ -9,7 +9,12 @@ import { AppNoDeps } from "../app.js"
 import { DEFAULT_PROPS } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import { CoreCommand, CoreQueuedCommand, CoreSilentCommand } from "../services/commands.js"
-import { bootstrappedMsg, seqStateFixture } from "./fixtures.js"
+import {
+  bootstrappedMsg,
+  seqArrangementViewFixture,
+  seqRecordStatusFixture,
+  seqStateFixture,
+} from "./fixtures.js"
 
 const resolveSilent = (story: Story.Story<any, any, any, any>, times = 1) => {
   for (let i = 0; i < times; i++) story.resolve(CoreSilentCommand, Component.noop)
@@ -82,6 +87,10 @@ describe("App Story (Elm update loop)", () => {
             bank: 0,
           }))
           expect(s.model.sound.presets).toMatchObject({ _tag: "Ready", presets: [{ index: 0, name: "Brass" }] })
+          // The compact Sound pane also requests favorites once.
+          expect(s.pending.length).toBe(1)
+          s.resolve(CoreCommand, AppMessage.FavoritesLoaded({ favorites: [], recents: [] }))
+          expect(s.model.favorites.loaded).toBe(true)
           s.expectNone()
 
           // Switch subtab: replace history + state tab.
@@ -91,11 +100,17 @@ describe("App Story (Elm update loop)", () => {
           s.resolve(CoreSilentCommand, Component.noop)
           s.expectNone()
 
-          // Navigate to Seq via tab; navigation pushes history and releases notes.
+          // Navigate to Seq via tab; navigation pushes history and requests the
+          // route-entry workspace fetches.
           s.send(AppMessage.ClickedNavTab({ tab: "seq" }))
           expect(s.model.location.hash).toBe("#/seq")
           expect(s.model.location.from).toBe("#/sound/params")
           s.resolve(CoreSilentCommand, Component.noop)
+          s.resolve(CoreCommand, AppMessage.SeqRecordFetched({ status: seqRecordStatusFixture() }))
+          s.resolve(
+            CoreCommand,
+            AppMessage.SeqArrangementFetched({ view: seqArrangementViewFixture() }),
+          )
           s.expectNone()
 
           // Sequencer transport toggles optimistically and queues a SeqEdit command.

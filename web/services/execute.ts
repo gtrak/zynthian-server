@@ -4,11 +4,12 @@
 import { Effect } from "effect"
 import { AppMessage } from "../domain/messages.js"
 import type { CoreCmd, SeqRequest, SeqTimingPatch, SetlistAddTarget } from "../domain/commands.js"
-import type { ApiState, AudioOutputsState, BankInfo, HealthReport, PresetInfo, SnapshotView, ZynthianState } from "../domain/model.js"
+import type { ApiState, AudioOutputsState, BackupRestoreResult, BankInfo, HealthReport, PresetInfo, SnapshotView, ZynthianState } from "../domain/model.js"
 import { ApiError, Api, type SeqPath, type SetlistPath, type SnapPath } from "./api.js"
-import { Platform } from "./platform.js"
+import { Platform, PlatformError } from "./platform.js"
 import { Midi } from "./midi.js"
 import { MonitorService } from "./monitor.js"
+import { inspectBackupText, parseJsonText } from "../core/backup.js"
 
 export interface Services {
   readonly api: Api["Service"]
@@ -47,6 +48,39 @@ const stateAfterCmd = (api: Api["Service"], body: Readonly<Record<string, unknow
 
 const snapViewOf = (api: Api["Service"], view: SnapshotView | null): Effect.Effect<SnapshotView, ApiError> =>
   view !== null ? Effect.succeed(view) : api.snapList
+
+const favoriteBankMatch = (
+  banks: ReadonlyArray<BankInfo>,
+  label: string,
+): BankInfo | null => {
+  const wanted = label.trim()
+  if (wanted === "") return null
+  const exact = banks.find((b) => b.name.trim() === wanted)
+  if (exact !== undefined) return exact
+  const lower = wanted.toLowerCase()
+  const insensitive = banks.find((b) => b.name.trim().toLowerCase() === lower)
+  if (insensitive !== undefined) return insensitive
+  // Recents recorded while the bank catalog was unavailable fall back to the
+  // bank index string (e.g. "0" or "bank 0").
+  const indexMatch = /^(?:bank\s+)?(\d+)$/i.exec(wanted)
+  if (indexMatch !== null) {
+    const index = Number(indexMatch[1])
+    return banks.find((b) => b.index === index) ?? null
+  }
+  return null
+}
+
+const favoritePresetMatch = (
+  presets: ReadonlyArray<PresetInfo>,
+  name: string,
+): PresetInfo | null => {
+  const wanted = name.trim()
+  if (wanted === "") return null
+  const exact = presets.find((p) => p.name === wanted)
+  if (exact !== undefined) return exact
+  const lower = wanted.toLowerCase()
+  return presets.find((p) => p.name.trim().toLowerCase() === lower) ?? null
+}
 
 /** Body for `POST /api/setlist/add`: a snapshot name or the current ZS3. */
 const setlistAddBody = (target: SetlistAddTarget): Record<string, unknown> =>
@@ -262,6 +296,59 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
         )
       })
 
+    case "InspectBackupFile":
+      return Effect.gen(function*() {
+        const { platform } = yield* coreServices
+        const read = yield* platform.readFileInput("backup-file").pipe(
+          Effect.match({
+            onSuccess: (file) => ({ file, error: null as string | null }),
+            onFailure: (e: PlatformError) => ({ file: null, error: e.message }),
+          }),
+        )
+        if (read.error !== null) return AppMessage.BackupFileRejected({ message: read.error })
+        if (read.file === null) {
+          return AppMessage.BackupFileRejected({ message: "choose a backup file first" })
+        }
+        const inspected = inspectBackupText(read.file.text)
+        if (inspected.summary === null) {
+          return AppMessage.BackupFileRejected({
+            message: inspected.error ?? "not a zynthian-webui backup file",
+          })
+        }
+        return AppMessage.BackupFileInspected({ summary: inspected.summary })
+      })
+
+    case "RestoreBackup":
+      return Effect.gen(function*() {
+        const { api, platform } = yield* coreServices
+        const read = yield* platform.readFileInput("backup-file").pipe(
+          Effect.match({
+            onSuccess: (file) => ({ file, error: null as string | null }),
+            onFailure: (e: PlatformError) => ({ file: null, error: e.message }),
+          }),
+        )
+        if (read.error !== null) return AppMessage.BackupRestoreFailed({ message: read.error })
+        if (read.file === null) {
+          return AppMessage.BackupRestoreFailed({ message: "choose a backup file first" })
+        }
+        const parsed = parseJsonText(read.file.text)
+        if (!parsed.ok) {
+          return AppMessage.BackupRestoreFailed({
+            message: `backup file is not valid JSON: ${parsed.message}`,
+          })
+        }
+        return yield* api.restoreBackup(parsed.value).pipe(
+          Effect.match({
+            onSuccess: (result: BackupRestoreResult) =>
+              AppMessage.BackupRestored({
+                restored: [...result.restored],
+                restartRequired: [...result.restartRequired],
+              }),
+            onFailure: (e: ApiError) => AppMessage.BackupRestoreFailed({ message: e.message }),
+          }),
+        )
+      })
+
     case "FetchRoutes":
       return Effect.gen(function*() {
         const { api } = yield* coreServices
@@ -273,19 +360,107 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
         )
       })
 
+    case "FetchFavorites":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.favorites.pipe(
+          Effect.match({
+            onSuccess: (view) =>
+              AppMessage.FavoritesLoaded({
+                favorites: [...view.favorites],
+                recents: [...view.recents],
+              }),
+            onFailure: (e) => AppMessage.FavoritesLoadFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "ToggleFavorite":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api
+          .toggleFavorite({
+            engine: cmd.engine,
+            bank: cmd.bank,
+            preset: cmd.preset,
+            name: cmd.name,
+          })
+          .pipe(
+            Effect.match({
+              onSuccess: (result) =>
+                AppMessage.FavoriteToggled({
+                  favorite: result.favorite,
+                  favorites: [...result.favorites],
+                  recents: [...result.recents],
+                }),
+              onFailure: (e) => AppMessage.FavoriteToggleFailed({ message: e.message }),
+            }),
+          )
+      })
+
+    case "RecordRecent":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api
+          .recordRecent({
+            engine: cmd.engine,
+            bank: cmd.bank,
+            preset: cmd.preset,
+            name: cmd.name,
+          })
+          .pipe(
+            Effect.match({
+              onSuccess: (view) =>
+                AppMessage.RecentRecorded({
+                  favorites: [...view.favorites],
+                  recents: [...view.recents],
+                }),
+              onFailure: (e) => AppMessage.RecentRecordFailed({ message: e.message }),
+            }),
+          )
+      })
+
+    case "ChooseFavoritePreset":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* Effect.gen(function*() {
+          yield* api.cmd({ cmd: "banks", chain_id: cmd.deckId })
+          const banks = (yield* api.catalog("banks")).banks
+          const bank = favoriteBankMatch(banks, cmd.bank)
+          if (bank === null) {
+            return AppMessage.FavoritePresetFailed({
+              message: `bank “${cmd.bank}” not found for this instrument`,
+            })
+          }
+          yield* api.cmd({ cmd: "presets", chain_id: cmd.deckId, bank: bank.index })
+          const presets = (yield* api.catalog("presets")).presets
+          const preset = favoritePresetMatch(presets, cmd.preset)
+          if (preset === null) {
+            return AppMessage.FavoritePresetFailed({
+              message: `preset “${cmd.preset}” not found in bank “${bank.name || cmd.bank}”`,
+            })
+          }
+          const state = yield* stateAfterCmd(api, {
+            cmd: "set_preset",
+            chain_id: cmd.deckId,
+            bank: bank.index,
+            index: preset.index,
+          })
+          return AppMessage.FavoritePresetChosen({ state, context: cmd.context })
+        }).pipe(
+          Effect.match({
+            onSuccess: (m) => m,
+            onFailure: (e: ApiError) => AppMessage.FavoritePresetFailed({ message: e.message }),
+          }),
+        )
+      })
+
     case "ConfigureDevice":
       return Effect.gen(function*() {
         const { api } = yield* coreServices
         return yield* Effect.gen(function*() {
-          const routeBody =
-            cmd.mode._tag === "Deck"
-              ? { dev: cmd.capture, chan: cmd.mode.chan, lo: cmd.lo, hi: cmd.hi }
-              : { dev: cmd.capture, clear: true }
-          const rules = yield* api.setRoutes(routeBody)
-          if (cmd.mode._tag === "Deck") {
-            yield* api.cmd({ cmd: "unroute", zmip: cmd.zmip, route: false })
-            yield* api.cmd({ cmd: "follow", on: false, zmip: cmd.zmip })
-          } else if (cmd.mode._tag === "Follow") {
+          const rules = yield* api.setRoutes({ dev: cmd.capture, clear: true })
+          if (cmd.mode._tag === "Follow") {
             yield* api.cmd({ cmd: "unroute", zmip: cmd.zmip, route: true })
             yield* api.cmd({ cmd: "follow", on: true, zmip: cmd.zmip })
           } else {
@@ -298,6 +473,35 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
             capture: cmd.capture,
             zmip: cmd.zmip,
             mode: cmd.mode,
+            context: cmd.context,
+            rules: [...rules],
+            state,
+          })
+        }).pipe(
+          Effect.match({
+            onSuccess: (m) => m,
+            onFailure: (e) =>
+              AppMessage.DeviceConfigureFailed({ deviceName: cmd.deviceName, message: e.message }),
+          }),
+        )
+      })
+
+    case "ConfigureDeviceZones":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* Effect.gen(function*() {
+          const rules = yield* api.setRoutes({
+            dev: cmd.capture,
+            zones: cmd.zones.map((z) => ({ lo: z.lo, hi: z.hi, chan: z.chan })),
+          })
+          yield* api.cmd({ cmd: "unroute", zmip: cmd.zmip, route: false })
+          yield* api.cmd({ cmd: "follow", on: false, zmip: cmd.zmip })
+          const state = yield* fetchOrNull(api.state)
+          return AppMessage.DeviceConfigured({
+            deviceName: cmd.deviceName,
+            capture: cmd.capture,
+            zmip: cmd.zmip,
+            mode: { _tag: "Zones" },
             context: cmd.context,
             rules: [...rules],
             state,
@@ -722,6 +926,115 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
           Effect.match({
             onSuccess: (timing) => AppMessage.SeqTimingLoaded({ timing }),
             onFailure: (e) => AppMessage.SeqTimingSetFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "FetchSeqRecord":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqRecord.pipe(
+          Effect.match({
+            onSuccess: (status) => AppMessage.SeqRecordFetched({ status }),
+            onFailure: (e) => AppMessage.SeqRecordFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqRecordStart":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api
+          .seqRecordPost({
+            action: "start",
+            phrase: cmd.phrase,
+            chan: cmd.chan,
+            countIn: cmd.countIn,
+            quantize: cmd.quantize,
+            replace: cmd.replace,
+          })
+          .pipe(
+            Effect.match({
+              onSuccess: (r) => AppMessage.SeqRecordStarted({ status: r.status }),
+              onFailure: (e) => AppMessage.SeqRecordActionFailed({ message: e.message }),
+            }),
+          )
+      })
+
+    case "SeqRecordStop":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqRecordPost({ action: "stop" }).pipe(
+          Effect.match({
+            onSuccess: (r) =>
+              AppMessage.SeqRecordStopped({
+                status: r.status,
+                recorded: r.recorded,
+                channels: r.channels,
+                view: r.view,
+              }),
+            onFailure: (e) => AppMessage.SeqRecordActionFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqRecordCancel":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqRecordPost({ action: "cancel" }).pipe(
+          Effect.match({
+            onSuccess: (r) => AppMessage.SeqRecordCancelled({ status: r.status }),
+            onFailure: (e) => AppMessage.SeqRecordActionFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "FetchSeqArrangement":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqArrangement.pipe(
+          Effect.match({
+            onSuccess: (view) => AppMessage.SeqArrangementFetched({ view }),
+            onFailure: (e) =>
+              AppMessage.SeqArrangementActionFailed({ operation: "fetch", message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqArrangementSave":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api
+          .seqArrangementPost("/seq/arrangement", { items: cmd.items, loop: cmd.loop })
+          .pipe(
+            Effect.match({
+              onSuccess: (view) => AppMessage.SeqArrangementSaved({ view }),
+              onFailure: (e) =>
+                AppMessage.SeqArrangementActionFailed({ operation: "save", message: e.message }),
+            }),
+          )
+      })
+
+    case "SeqArrangementPlay":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqArrangementPost("/seq/arrangement/play", {}).pipe(
+          Effect.match({
+            onSuccess: (view) => AppMessage.SeqArrangementPlayed({ view }),
+            onFailure: (e) =>
+              AppMessage.SeqArrangementActionFailed({ operation: "play", message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqArrangementStop":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqArrangementPost("/seq/arrangement/stop", {}).pipe(
+          Effect.match({
+            onSuccess: (view) => AppMessage.SeqArrangementStopped({ view }),
+            onFailure: (e) =>
+              AppMessage.SeqArrangementActionFailed({ operation: "stop", message: e.message }),
           }),
         )
       })

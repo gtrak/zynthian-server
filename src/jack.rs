@@ -74,6 +74,9 @@ pub enum DeviceKind {
 /// Sentinel in the note maps meaning "this incoming note is not a pad".
 pub const UNMAPPED: u8 = 0xFF;
 
+/// Maximum number of route rules (note zones / layers) compiled per capture.
+pub const MAX_ZONES: usize = 8;
+
 /// One per-device route rule compiled for the realtime callback.
 #[derive(Clone, Copy, Debug)]
 pub struct RtRoute {
@@ -87,64 +90,141 @@ impl RtRoute {
     pub const OFF: RtRoute = RtRoute { enabled: false, chan: 0, lo: 0, hi: 127 };
 }
 
+/// All rules for one capture index (up to `MAX_ZONES` zones/layers).
+#[derive(Clone, Copy, Debug)]
+pub struct RtRouteSlot {
+    pub len: u8,
+    pub rules: [RtRoute; MAX_ZONES],
+}
+
+impl Default for RtRouteSlot {
+    fn default() -> Self {
+        Self { len: 0, rules: [RtRoute::OFF; MAX_ZONES] }
+    }
+}
+
 /// Lock-free per-capture-index routing table.  `main.rs` republishes it from
 /// the persisted `RouteRule`s; the JACK callback transforms matching tap
 /// events (channel rewrite + optional note range) in the same cycle, with no
-/// async queue in the note path.
+/// async queue in the note path.  A capture may carry several zones/layers
+/// (note splits or overlapping layers).
 #[derive(Clone, Debug)]
 pub struct RtRouteTable {
-    pub by_capture: [RtRoute; 256],
+    pub by_capture: [RtRouteSlot; 256],
 }
 
 impl Default for RtRouteTable {
     fn default() -> Self {
-        Self { by_capture: [RtRoute::OFF; 256] }
+        Self { by_capture: [RtRouteSlot::default(); 256] }
     }
 }
 
 impl RtRouteTable {
+    /// Replace all zones for `capture` with this single rule.
     pub fn set(&mut self, capture: u8, chan: u8, lo: u8, hi: u8) {
-        self.by_capture[capture as usize] = RtRoute {
-            enabled: true,
-            chan: chan & 0x0F,
-            lo,
-            hi,
+        self.by_capture[capture as usize] = RtRouteSlot {
+            len: 1,
+            rules: [
+                RtRoute { enabled: true, chan: chan & 0x0F, lo, hi },
+                RtRoute::OFF,
+                RtRoute::OFF,
+                RtRoute::OFF,
+                RtRoute::OFF,
+                RtRoute::OFF,
+                RtRoute::OFF,
+                RtRoute::OFF,
+            ],
         };
+    }
+
+    /// Append one zone/layer rule; returns false when the capture is full.
+    pub fn add(&mut self, capture: u8, chan: u8, lo: u8, hi: u8) -> bool {
+        let slot = &mut self.by_capture[capture as usize];
+        let len = usize::from(slot.len).min(MAX_ZONES);
+        if len >= MAX_ZONES {
+            return false;
+        }
+        slot.rules[len] = RtRoute { enabled: true, chan: chan & 0x0F, lo, hi };
+        slot.len = (len + 1) as u8;
+        true
     }
 
     /// Rewrite the channel of a channel-voice message for a routed capture.
     /// Note-On with velocity 0 is normalized to Note-Off (same pitch/channel),
-    /// matching the Launchpad transform path.  Returns the bytes (padded to 3,
-    /// with the true length) or `None` when the capture has no rule / the note
-    /// is outside its split range.
+    /// matching the Launchpad transform path.  Returns the first matching
+    /// output (kept for single-rule callers/tests); use [`Self::transform_all`]
+    /// for every matching zone/layer.
     pub fn transform(&self, capture: u8, bytes: &[u8]) -> Option<([u8; 3], u8)> {
-        let r = self.by_capture[capture as usize];
-        if !r.enabled || bytes.is_empty() {
-            return None;
+        let mut out = [([0u8; 3], 0u8); MAX_ZONES];
+        if self.transform_all(capture, bytes, &mut out) == 0 {
+            None
+        } else {
+            Some(out[0])
+        }
+    }
+
+    /// Collect all transformed outputs for a channel-voice message addressed
+    /// to `capture` (ascending zone order, capped at `MAX_ZONES`).
+    ///
+    /// Note-On/Off messages are matched against each zone's `lo..=hi` note
+    /// range and emit one rewritten message per matching zone, so overlapping
+    /// layers deliberately duplicate notes onto their target channels.  Note-On
+    /// with velocity 0 is normalized to Note-Off per zone.
+    ///
+    /// Other channel messages (CC, pitch-bend, aftertouch, program change) have
+    /// no note to match against: if the capture has any zone they are emitted
+    /// **once**, rewritten to the first zone's channel.  Zones are note
+    /// splits/layers, so duplicating a CC or pitch-bend across every layer
+    /// would double-apply continuous controls; the first zone is the
+    /// capture's primary destination.  Non-channel status (SysEx/clock) and a
+    /// capture with no rules produce no output.
+    pub fn transform_all(
+        &self,
+        capture: u8,
+        bytes: &[u8],
+        out: &mut [([u8; 3], u8); MAX_ZONES],
+    ) -> usize {
+        let slot = self.by_capture[capture as usize];
+        let zones = usize::from(slot.len).min(MAX_ZONES);
+        if zones == 0 || bytes.is_empty() {
+            return 0;
         }
         let status = bytes[0];
         let kind = status & 0xF0;
         if !(0x80..=0xE0).contains(&kind) {
-            return None;
+            return 0;
         }
         let len: usize = if kind == 0xC0 || kind == 0xD0 { 2 } else { 3 };
         if bytes.len() < len {
-            return None;
+            return 0;
         }
         if kind == 0x80 || kind == 0x90 {
             let note = bytes[1] & 0x7F;
-            if note < r.lo || note > r.hi {
-                return None;
+            let mut count = 0usize;
+            for r in &slot.rules[..zones] {
+                if !r.enabled || note < r.lo || note > r.hi {
+                    continue;
+                }
+                let mut msg = [0u8; 3];
+                msg[..len].copy_from_slice(&bytes[..len]);
+                msg[0] = if kind == 0x90 && (bytes[2] & 0x7F) == 0 {
+                    0x80 | r.chan
+                } else {
+                    kind | r.chan
+                };
+                out[count] = (msg, len as u8);
+                count += 1;
             }
+            return count;
         }
-        let mut out = [0u8; 3];
-        out[..len].copy_from_slice(&bytes[..len]);
-        out[0] = if kind == 0x90 && (bytes[2] & 0x7F) == 0 {
-            0x80 | r.chan
-        } else {
-            kind | r.chan
+        let Some(first) = slot.rules[..zones].iter().find(|r| r.enabled) else {
+            return 0;
         };
-        Some((out, len as u8))
+        let mut msg = [0u8; 3];
+        msg[..len].copy_from_slice(&bytes[..len]);
+        msg[0] = kind | first.chan;
+        out[0] = (msg, len as u8);
+        1
     }
 }
 
@@ -415,6 +495,11 @@ struct Shared {
     /// Set while at least one client is monitoring; lets the RT callback skip
     /// the whole audio path when nobody is listening.
     audio_wanted: std::sync::atomic::AtomicBool,
+    /// Armed by `seq_record`; while true every channel message actually
+    /// written to `midi_out` is copied into `record_q` (lock-free).
+    record_on: std::sync::atomic::AtomicBool,
+    record_q: ArrayQueue<MidiPacket>,
+    record_dropped: std::sync::atomic::AtomicU32,
 }
 
 unsafe impl Sync for Shared {}
@@ -521,6 +606,9 @@ impl JackBridge {
             audio_q: ArrayQueue::new(64),
             audio_seq: std::sync::atomic::AtomicU32::new(0),
             audio_wanted: std::sync::atomic::AtomicBool::new(false),
+            record_on: std::sync::atomic::AtomicBool::new(false),
+            record_q: ArrayQueue::new(2048),
+            record_dropped: std::sync::atomic::AtomicU32::new(0),
         });
 
         let rc = unsafe {
@@ -653,6 +741,28 @@ impl JackBridge {
     /// Pop one captured audio block.
     pub fn poll_audio(&self) -> Option<AudioBlock> {
         self.shared.audio_q.pop()
+    }
+
+    /// Arm or disarm the RT MIDI record capture.  Disarming (and arming)
+    /// drains anything left from a previous take so a later take never sees
+    /// stale events.
+    pub fn set_recording(&self, on: bool) {
+        while self.shared.record_q.pop().is_some() {}
+        self.shared
+            .record_on
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Pop one captured channel message written to `midi_out` while recording.
+    pub fn poll_record(&self) -> Option<MidiPacket> {
+        self.shared.record_q.pop()
+    }
+
+    /// Number of recorded packets dropped because the record queue was full.
+    pub fn record_dropped(&self) -> u32 {
+        self.shared
+            .record_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn send_synth(&self, bytes: &[u8]) -> bool {
@@ -850,10 +960,29 @@ impl Drop for JackBridge {
     }
 }
 
+/// True for a channel-voice MIDI message (note/CC/etc.), false for SysEx and
+/// other system messages: only channel messages are recorded.
+fn is_channel_midi(pkt: &MidiPacket) -> bool {
+    pkt.len > 0 && pkt.data[0] >= 0x80 && pkt.data[0] < 0xF0
+}
+
+/// Push a copy into the lock-free record queue; full means the async
+/// recorder fell behind, which is never a reason to block the RT thread.
+fn push_record(shared: &Shared, pkt: MidiPacket) {
+    if shared.record_q.push(pkt).is_err() {
+        shared
+            .record_dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
     let shared = unsafe { &*(arg as *const Shared) };
 
     // --- outgoing: chrome events -> synth / devices -----------------------
+    let recording = shared
+        .record_on
+        .load(std::sync::atomic::Ordering::Relaxed);
     unsafe {
         let buf = jack_port_get_buffer(shared.midi_out, nframes);
         jack_midi_clear_buffer(buf);
@@ -864,7 +993,12 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
         while written < 256 {
             match shared.tx_synth.pop() {
                 Some(pkt) => {
-                    jack_midi_event_write(buf, 0, pkt.data.as_ptr(), pkt.len as usize);
+                    if jack_midi_event_write(buf, 0, pkt.data.as_ptr(), pkt.len as usize) == 0
+                        && recording
+                        && is_channel_midi(&pkt)
+                    {
+                        push_record(shared, pkt);
+                    }
                     written += 1;
                 }
                 None => break,
@@ -961,15 +1095,20 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
                 if jack_midi_event_get(&mut ev, buf, i) == 0 && ev.size > 0 && ev.size <= MIDI_PACKET {
                     let slice = std::slice::from_raw_parts(ev.buffer, ev.size);
                     if let Some(pkt) = MidiPacket::new(slice) {
-                        if rt_count < rt_out.len() {
-                            if let Some(note) = table.rt_note(tap, pkt.as_slice()) {
+                        if let Some(note) = table.rt_note(tap, pkt.as_slice()) {
+                            if rt_count < rt_out.len() {
                                 rt_out[rt_count] = (note, 3, ev.time);
                                 rt_count += 1;
-                            } else if table.kind_of_capture(capture) == DeviceKind::None {
-                                if let Some((note, len)) = routes.transform(capture, pkt.as_slice()) {
-                                    rt_out[rt_count] = (note, len, ev.time);
-                                    rt_count += 1;
+                            }
+                        } else if table.kind_of_capture(capture) == DeviceKind::None {
+                            let mut zone_out = [([0u8; 3], 0u8); MAX_ZONES];
+                            let n = routes.transform_all(capture, pkt.as_slice(), &mut zone_out);
+                            for item in zone_out.iter().take(n) {
+                                if rt_count >= rt_out.len() {
+                                    break;
                                 }
+                                rt_out[rt_count] = (item.0, item.1, ev.time);
+                                rt_count += 1;
                             }
                         }
                         let _ = shared.rx.push(TapEvent { dev: capture, pkt });
@@ -994,6 +1133,13 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
                     // events) and fails when the port buffer is full: stop.
                     if jack_midi_event_write(buf, *time, note.as_ptr(), *len as usize) != 0 {
                         break;
+                    }
+                    if recording {
+                        if let Some(pkt) = MidiPacket::new(&note[..*len as usize]) {
+                            if is_channel_midi(&pkt) {
+                                push_record(shared, pkt);
+                            }
+                        }
                     }
                 }
             }
@@ -1121,5 +1267,68 @@ mod route_tests {
         assert_eq!(table.transform(3, &[0xC0, 5]), Some(([0xC0, 5, 0], 2)));
         assert_eq!(table.transform(2, &[0x90, 60, 100]), None);
         assert_eq!(table.transform(3, &[0xF0, 1, 2]), None);
+    }
+
+    #[test]
+    fn zones_split_note_ranges_across_channels() {
+        let mut table = RtRouteTable::default();
+        assert!(table.add(3, 0, 0, 63));
+        assert!(table.add(3, 1, 64, 127));
+        let mut out = [([0u8; 3], 0u8); MAX_ZONES];
+        assert_eq!(table.transform_all(3, &[0x90, 40, 100], &mut out), 1);
+        assert_eq!(out[0], ([0x90, 40, 100], 3));
+        assert_eq!(table.transform_all(3, &[0x90, 90, 100], &mut out), 1);
+        assert_eq!(out[0], ([0x91, 90, 100], 3));
+        // Velocity-0 Note-On is normalized to Note-Off in the split zone.
+        assert_eq!(table.transform_all(3, &[0x91, 90, 0], &mut out), 1);
+        assert_eq!(out[0], ([0x81, 90, 0], 3));
+        // 2-byte program change still goes out once on the first zone's channel.
+        assert_eq!(table.transform_all(3, &[0xC2, 5], &mut out), 1);
+        assert_eq!(out[0], ([0xC0, 5, 0], 2));
+    }
+
+    #[test]
+    fn overlapping_layers_emit_one_output_per_matching_zone() {
+        let mut table = RtRouteTable::default();
+        assert!(table.add(3, 1, 0, 127));
+        assert!(table.add(3, 2, 48, 72));
+        let mut out = [([0u8; 3], 0u8); MAX_ZONES];
+        let n = table.transform_all(3, &[0x90, 60, 100], &mut out);
+        assert_eq!(n, 2);
+        assert_eq!(out[0], ([0x91, 60, 100], 3));
+        assert_eq!(out[1], ([0x92, 60, 100], 3));
+        // Outside the layer's range only the full-range zone matches.
+        let n = table.transform_all(3, &[0x90, 20, 100], &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(out[0], ([0x91, 20, 100], 3));
+        // First matching output is what the legacy single-rule API returns.
+        assert_eq!(table.transform(3, &[0x90, 60, 100]), Some(([0x91, 60, 100], 3)));
+    }
+
+    #[test]
+    fn non_note_messages_emit_once_using_the_first_zone_channel() {
+        let mut table = RtRouteTable::default();
+        assert!(table.add(3, 4, 0, 63));
+        assert!(table.add(3, 9, 64, 127));
+        let mut out = [([0u8; 3], 0u8); MAX_ZONES];
+        assert_eq!(table.transform_all(3, &[0xB0, 7, 100], &mut out), 1);
+        assert_eq!(out[0], ([0xB4, 7, 100], 3));
+        assert_eq!(table.transform_all(3, &[0xE0, 0, 64], &mut out), 1);
+        assert_eq!(out[0], ([0xE4, 0, 64], 3));
+    }
+
+    #[test]
+    fn no_zone_capture_is_inert_and_zone_count_is_capped() {
+        let mut table = RtRouteTable::default();
+        let mut out = [([0u8; 3], 0u8); MAX_ZONES];
+        assert_eq!(table.transform_all(5, &[0x90, 60, 100], &mut out), 0);
+        assert_eq!(table.transform(5, &[0x90, 60, 100]), None);
+        for i in 0..MAX_ZONES {
+            assert!(table.add(7, i as u8, 0, 127));
+        }
+        assert!(!table.add(7, 8, 0, 127));
+        assert_eq!(table.transform_all(7, &[0x90, 60, 100], &mut out), MAX_ZONES);
+        assert_eq!(out[0].0[0], 0x90);
+        assert_eq!(out[MAX_ZONES - 1].0[0], 0x97);
     }
 }

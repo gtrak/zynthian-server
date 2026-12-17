@@ -30,6 +30,7 @@ const props = readInitialProps(storage, {
   hash: initialHash,
   historyState,
   fullscreen: document.fullscreenElement !== null,
+  online: navigator.onLine,
 })
 
 interface RootLike {
@@ -312,6 +313,17 @@ declare global {
   }
 }
 
+// Offline app-shell support: a service worker needs a secure context (HTTPS or
+// localhost), and a rejected registration only means no offline shell — no
+// console noise, no reload loops.
+const registerServiceWorker = (): void => {
+  if (!("serviceWorker" in navigator)) return
+  const { protocol, hostname } = window.location
+  const secureContext = protocol === "https:" || hostname === "localhost" || hostname === "127.0.0.1"
+  if (!secureContext) return
+  navigator.serviceWorker.register("/sw.js").catch(() => undefined)
+}
+
 const program = Effect.scoped(
   Effect.gen(function*() {
     const container = document.getElementById("app")
@@ -331,3 +343,4 @@ const program = Effect.scoped(
 )
 
 Effect.runFork(program)
+registerServiceWorker()

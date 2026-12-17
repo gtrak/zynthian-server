@@ -1,0 +1,25 @@
+{
+  "name": "Zynthian Web UI",
+  "short_name": "Zynthian",
+  "description": "Web instrument UI for a headless Zynthian box: canvas keyboard, Launchpad mirror, step sequencer, mixer, snapshots and built-in VNC.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#10131a",
+  "theme_color": "#1a1f2b",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

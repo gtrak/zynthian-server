@@ -13,11 +13,16 @@ use topcoat::{
     view::{View, view},
 };
 
+mod auth;
+mod backup_api;
+mod favorites_api;
 mod health_api;
 mod jack;
 mod launchpad;
 mod midi;
 mod seq_api;
+mod seq_arrangement;
+mod seq_record;
 mod seq_rpc;
 mod seq_scenes;
 mod setlist_api;
@@ -52,6 +57,10 @@ pub struct AppState {
     pub cmd_seq: Arc<AtomicUsize>,
     /// Hardware-first Launchpad surface (`launchpad.rs`).
     pub lp: Arc<launchpad::LpHandle>,
+    /// Server-side MIDI recorder (`seq_record.rs`).
+    pub record: Arc<seq_record::RecordHandle>,
+    /// Song arrangement runner (`seq_arrangement.rs`).
+    pub arrangement: Arc<seq_arrangement::ArrangementHandle>,
     pub audio_tx: tokio::sync::broadcast::Sender<Arc<jack::AudioBlock>>,
     pub audio_listeners: AtomicUsize,
     pub tap_tx: tokio::sync::broadcast::Sender<jack::TapEvent>,
@@ -63,16 +72,74 @@ pub struct AppState {
 
 const ROUTES_FILE: &str = "/zynthian/zynthian-my-data/webui-routes.json";
 
+pub(crate) fn routes_path() -> std::path::PathBuf {
+    match std::env::var("WEBUI_ROUTES_FILE") {
+        Ok(path) if !path.trim().is_empty() => std::path::PathBuf::from(path.trim()),
+        _ => std::path::PathBuf::from(ROUTES_FILE),
+    }
+}
+
+fn routes_sibling(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "webui-routes.json".into());
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn parse_route_rules(raw: &str) -> Option<Vec<RouteRule>> {
+    serde_json::from_str::<Vec<RouteRule>>(raw).ok()
+}
+
+/// Loads the persisted route rules (used at start-up and after a backup
+/// restore, see `backup_api::reload_routes`).
+pub(crate) fn load_routes_at(path: &std::path::Path) -> Vec<RouteRule> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Some(rules) = parse_route_rules(&raw) {
+            return rules;
+        }
+        // Corrupt main document: keep serving the last valid backup.
+        if let Ok(bak) = std::fs::read_to_string(routes_sibling(path, ".bak")) {
+            if let Some(rules) = parse_route_rules(&bak) {
+                return rules;
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn load_routes() -> Vec<RouteRule> {
-    std::fs::read_to_string(ROUTES_FILE)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_routes_at(&routes_path())
+}
+
+/// Serialize + atomically replace `path`, keeping the previous valid flat
+/// route array next to it as `<name>.bak` (best effort).
+fn save_routes_at(path: &std::path::Path, routes: &[RouteRule]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("could not create route dir {}: {e}", dir.display()))?;
+        }
+    }
+    if let Ok(previous) = std::fs::read_to_string(path) {
+        if parse_route_rules(&previous).is_some() {
+            let _ = std::fs::write(routes_sibling(path, ".bak"), previous.as_bytes());
+        }
+    }
+    let text = serde_json::to_string_pretty(routes)
+        .map_err(|e| format!("could not serialize route rules: {e}"))?;
+    let tmp = routes_sibling(path, ".tmp");
+    std::fs::write(&tmp, text.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("could not replace {}: {e}", path.display()))?;
+    Ok(())
 }
 
 fn save_routes(routes: &[RouteRule]) {
-    if let Ok(s) = serde_json::to_string_pretty(routes) {
-        let _ = std::fs::write(ROUTES_FILE, s);
+    if let Err(e) = save_routes_at(&routes_path(), routes) {
+        eprintln!("routes: {e}");
     }
 }
 
@@ -103,11 +170,11 @@ fn reconcile_route_devices(rules: &mut [RouteRule], devices: &[midi::MidiDevice]
     changed
 }
 
-fn rt_route_table(rules: &[RouteRule]) -> jack::RtRouteTable {
+pub(crate) fn rt_route_table(rules: &[RouteRule]) -> jack::RtRouteTable {
     let mut table = jack::RtRouteTable::default();
     for r in rules {
-        if r.chan >= 0 && r.chan <= 15 {
-            table.set(r.dev, r.chan as u8, r.lo, r.hi);
+        if (0..=15).contains(&r.chan) {
+            table.add(r.dev, r.chan as u8, r.lo, r.hi);
         }
     }
     table
@@ -242,12 +309,28 @@ async fn main() {
         .unwrap_or(0) as usize;
     let cmd_seq = Arc::new(AtomicUsize::new(last_id + 1));
     let seq = Arc::new(seq_rpc::SeqRpc::from_env());
+    let record = Arc::new(seq_record::RecordHandle::new(
+        bridge.clone(),
+        seq.clone(),
+    ));
+    let arrangement = Arc::new(seq_arrangement::ArrangementHandle::new(seq.clone()));
     let lp = launchpad::spawn(bridge.clone(), seq.clone(), cmd_seq.clone());
+    // Optional access token (`WEBUI_TOKEN`): unset/empty keeps the trusted-LAN
+    // behaviour; a non-empty value puts every request behind the auth layer.
+    // The config goes into the router context (shared with the auth handlers).
+    let auth = Arc::new(auth::AuthConfig::from_env());
+    if auth.enabled() {
+        println!("auth: WEBUI_TOKEN is set — login required (session cookie or bearer token)");
+    } else {
+        println!("auth: disabled (set WEBUI_TOKEN to require an access token)");
+    }
     let state = Arc::new(AppState {
         bridge: bridge.clone(),
         seq,
         cmd_seq,
         lp,
+        record,
+        arrangement,
         audio_tx: audio_tx.clone(),
         audio_listeners: AtomicUsize::new(0),
         tap_tx: tap_tx.clone(),
@@ -258,6 +341,7 @@ async fn main() {
     // keeps only a `Weak` reference (see `launchpad::LpHandle::attach`), so
     // setlist loads reuse `setlist_api` without a circular ownership cycle.
     state.lp.attach(&state);
+    seq_record::spawn(state.clone());
 
     // Pump captured audio from the RT queue into the broadcast channel.
     tokio::spawn({
@@ -431,6 +515,13 @@ async fn main() {
     let router = module_router!()
         .discover()
         .public_dir(public)
+        // Pathless layer: wraps every request (matched routes and the 404/405
+        // terminal alike), so unauthenticated static files never leak.
+        .layer(topcoat::router::LayerFn::new(
+            None::<&topcoat::router::Path>,
+            auth::layer,
+        ))
+        .with(auth)
         .with(state)
         .build();
 
@@ -480,7 +571,10 @@ async fn home(cx: &Cx) -> Result<impl View> {
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
                 <title>"zynthian webui"</title>
-                <link rel="icon" href="data:,"/>
+                <link rel="manifest" href="/manifest.webmanifest"/>
+                <meta name="theme-color" content="#1a1f2b"/>
+                <link rel="icon" type="image/png" href="/icons/icon-192.png"/>
+                <link rel="apple-touch-icon" href="/icons/icon-192.png"/>
                 <link rel="stylesheet" href="/style.css"/>
             </head>
             <body>
@@ -532,7 +626,7 @@ async fn home(cx: &Cx) -> Result<impl View> {
                             <option value="safe">"safe"</option>
                         </select>
                         <button id="mixer-btn" class="btn" title="mixer">"mixer"</button>
-                        <button id="seq-btn" class="btn" title="step sequencer">"steps"</button>
+                        <button id="seq-btn" class="btn" title="sequence">"sequence"</button>
                         <button id="snap-btn" class="btn" title="snapshots and ZS3">"snapshots"</button>
                         <button id="setlist-btn" class="btn" title="performance setlist">"setlist"</button>
                         <button id="screen-btn" class="btn" title="zynthian UI over VNC">"screen"</button>
@@ -557,8 +651,9 @@ async fn home(cx: &Cx) -> Result<impl View> {
                         </section>
                         <aside id="screen-pane" class="hidden"></aside>
                     </main>
-                    <section id="seq" class="panel">
-                        <div class="seq-head">
+                    <section id="seq" class="seq-workspace">
+                        <header class="seq-toolbar">
+                            <button id="seq-close" class="btn" type="button" title="back to play">"← back"</button>
                             <button id="seq-play" class="btn" title="play/stop">"▶"</button>
                             <label class="bpm">"bpm "
                                 <input id="seq-bpm" type="number" min="30" max="300" value="120"/>
@@ -575,11 +670,29 @@ async fn home(cx: &Cx) -> Result<impl View> {
                                 <button id="seq-steps-btn" class="tab on" type="button" role="tab" aria-selected="true">"Steps"</button>
                                 <button id="seq-roll-btn" class="tab" type="button" role="tab" aria-selected="false" title="piano roll (focused deck)">"Roll"</button>
                             </div>
+                            <button id="seq-undo" class="btn tiny" type="button" title="undo on the focused deck">"undo"</button>
+                            <button id="seq-redo" class="btn tiny" type="button" title="redo on the focused deck">"redo"</button>
                             <button id="seq-clear" class="btn" title="clear pattern">"clear"</button>
-                            <span class="spacer"></span>
+                            <button id="seq-timing-btn" class="btn" type="button" title="timing controls">"timing"</button>
+                            <button id="seq-scenes-refresh" class="btn tiny" type="button" title="refresh scenes and timing">"↻"</button>
                             <span id="seq-hint" class="hint">"one row per deck — tap steps to build a pattern"</span>
+                        </header>
+                        <div id="seq-timing" class="seq-timing hidden"></div>
+                        <div class="seq-body">
+                            <aside class="seq-rail">
+                                <div id="seq-scenes" class="seq-scenes">
+                                    <div class="seq-rail-head"><span class="seq-rail-title">"Scenes"</span></div>
+                                    <div class="seq-scene-list" role="tablist" aria-label="Scenes"></div>
+                                    <div class="seq-scene-actions"></div>
+                                </div>
+                            </aside>
+                            <div class="seq-editor">
+                                <div class="seq-editor-head"></div>
+                                <div class="seq-grid-scroll">
+                                    <div id="seq-grid" class="seq-grid"></div>
+                                </div>
+                            </div>
                         </div>
-                        <div id="seq-grid" class="seq-grid"></div>
                     </section>
                     <section id="m-sound" class="m-screen" aria-label="Sound">
                         <div class="m-subtabs" role="tablist" aria-label="Sound sections">
@@ -755,19 +868,202 @@ fn panic_channel(bridge: &Arc<jack::JackBridge>, chan: u8) {
 }
 
 /// Existing rules on `dev` whose deck channel disappears or changes when the
-/// rule is replaced by `new_chan` (`None` = rule removed / pass-through).
-fn old_route_channels(rules: &[RouteRule], dev: u8, new_chan: Option<i32>) -> Vec<u8> {
+/// capture's zone list is replaced by `new_chans` (`[]` = cleared / no zones).
+/// Pass-through rules (`chan == -1`) never owned a deck channel.
+fn old_route_channels(rules: &[RouteRule], dev: u8, new_chans: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     for rule in rules.iter().filter(|r| r.dev == dev) {
-        if !(0..=15).contains(&rule.chan) || new_chan == Some(rule.chan) {
+        if !(0..=15).contains(&rule.chan) {
             continue;
         }
         let chan = rule.chan as u8;
-        if !out.contains(&chan) {
-            out.push(chan);
+        if new_chans.contains(&chan) || out.contains(&chan) {
+            continue;
         }
+        out.push(chan);
     }
     out
+}
+
+/// One validated note zone from `POST /api/routes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteZone {
+    pub lo: u8,
+    pub hi: u8,
+    /// Target deck channel `0..=15` (legacy single-rule requests may pass -1
+    /// for pass-through; zones reject anything outside 0..=15).
+    pub chan: i32,
+}
+
+/// Validated route change for one capture device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteUpdate {
+    /// Remove every rule for the capture (`clear: true` or `zones: []`).
+    Clear,
+    /// Atomically replace the capture's rules with these zones.
+    Set(Vec<RouteZone>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedRouteRequest {
+    dev: u8,
+    update: RouteUpdate,
+}
+
+fn route_int(value: &serde_json::Value, name: &str) -> Result<i64, String> {
+    value
+        .as_i64()
+        .ok_or_else(|| format!("{name} must be an integer"))
+}
+
+fn route_bound(value: Option<&serde_json::Value>, name: &str) -> Result<u8, String> {
+    let raw = value.ok_or_else(|| format!("{name} is required"))?;
+    let n = route_int(raw, name)?;
+    if !(0..=127).contains(&n) {
+        return Err(format!("{name} must be 0..127"));
+    }
+    Ok(n as u8)
+}
+
+fn optional_route_bound(
+    value: Option<&serde_json::Value>,
+    name: &str,
+) -> Result<Option<u8>, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(raw) => route_bound(Some(raw), name).map(Some),
+    }
+}
+
+/// Parse and validate a `POST /api/routes` body.
+///
+/// Precedence: `clear: true` clears all rules; otherwise a present `zones`
+/// array atomically replaces them (`[]` clears); otherwise a legacy
+/// `lo`/`hi`/`chan` body replaces them with one rule.  Zone lists are capped at
+/// `jack::MAX_ZONES`, need `lo <= hi`, `chan` in `0..=15`, and must not repeat
+/// an exact `(lo, hi, chan)` tuple (overlapping ranges with different channels
+/// are allowed layers).
+fn parse_route_request(raw: &str) -> Result<ParsedRouteRequest, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "route request must be a JSON object".to_string())?;
+    let dev = obj
+        .get("dev")
+        .ok_or_else(|| "dev is required".to_string())
+        .and_then(|v| route_int(v, "dev"))?;
+    if !(0..=255).contains(&dev) {
+        return Err("dev must be 0..255".to_string());
+    }
+    let dev = dev as u8;
+    let clear = match obj.get("clear") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(clear)) => *clear,
+        Some(_) => return Err("clear must be a boolean".to_string()),
+    };
+    if clear {
+        return Ok(ParsedRouteRequest { dev, update: RouteUpdate::Clear });
+    }
+    if let Some(zones_value) = obj.get("zones").filter(|v| !v.is_null()) {
+        let arr = zones_value
+            .as_array()
+            .ok_or_else(|| "zones must be an array".to_string())?;
+        if arr.len() > jack::MAX_ZONES {
+            return Err(format!(
+                "at most {} zones per capture",
+                jack::MAX_ZONES
+            ));
+        }
+        let mut zones: Vec<RouteZone> = Vec::with_capacity(arr.len());
+        for (i, zone) in arr.iter().enumerate() {
+            let z = zone
+                .as_object()
+                .ok_or_else(|| format!("zone {i} must be an object"))?;
+            let lo = route_bound(z.get("lo"), &format!("zone {i} lo"))?;
+            let hi = route_bound(z.get("hi"), &format!("zone {i} hi"))?;
+            let chan_value = z
+                .get("chan")
+                .ok_or_else(|| format!("zone {i} chan is required"))?;
+            let chan = route_int(chan_value, &format!("zone {i} chan"))?;
+            if !(0..=15).contains(&chan) {
+                return Err(format!("zone {i} chan must be 0..15"));
+            }
+            if lo > hi {
+                return Err(format!("zone {i}: lo must be <= hi"));
+            }
+            let zone = RouteZone { lo, hi, chan: chan as i32 };
+            if zones.iter().any(|prev| {
+                prev.lo == zone.lo && prev.hi == zone.hi && prev.chan == zone.chan
+            }) {
+                return Err(format!(
+                    "duplicate zone (lo {}, hi {}, chan {})",
+                    zone.lo, zone.hi, zone.chan
+                ));
+            }
+            zones.push(zone);
+        }
+        let update = if zones.is_empty() {
+            RouteUpdate::Clear
+        } else {
+            RouteUpdate::Set(zones)
+        };
+        return Ok(ParsedRouteRequest { dev, update });
+    }
+    // Legacy single-rule body: `chan` selects the target deck (-1 stays a
+    // pass-through rule for backward compatibility).
+    let chan_value = obj
+        .get("chan")
+        .ok_or_else(|| "chan, zones or clear is required".to_string())?;
+    let chan = route_int(chan_value, "chan")?;
+    if !(-1..=15).contains(&chan) {
+        return Err("chan must be -1..15".to_string());
+    }
+    let lo = optional_route_bound(obj.get("lo"), "lo")?.unwrap_or(0);
+    let hi = optional_route_bound(obj.get("hi"), "hi")?.unwrap_or(127);
+    if lo > hi {
+        return Err("lo must be <= hi".to_string());
+    }
+    Ok(ParsedRouteRequest {
+        dev,
+        update: RouteUpdate::Set(vec![RouteZone { lo, hi, chan: chan as i32 }]),
+    })
+}
+
+fn new_route_channels(update: &RouteUpdate) -> Vec<u8> {
+    match update {
+        RouteUpdate::Clear => Vec::new(),
+        RouteUpdate::Set(zones) => zones
+            .iter()
+            .filter(|z| (0..=15).contains(&z.chan))
+            .map(|z| z.chan as u8)
+            .collect(),
+    }
+}
+
+/// Replace all rules for `dev` in-place; returns the old deck channels that
+/// disappeared or changed (for the panic flush).
+fn apply_route_update(
+    rules: &mut Vec<RouteRule>,
+    dev: u8,
+    update: &RouteUpdate,
+    device_label: Option<&str>,
+) -> Vec<u8> {
+    let new_chans = new_route_channels(update);
+    let panic_chans = old_route_channels(rules, dev, &new_chans);
+    rules.retain(|r| r.dev != dev);
+    if let RouteUpdate::Set(zones) = update {
+        for z in zones {
+            rules.push(RouteRule {
+                dev,
+                lo: z.lo,
+                hi: z.hi,
+                chan: z.chan,
+                device: device_label.map(str::to_string),
+            });
+        }
+    }
+    panic_chans
 }
 
 // ---------------------------------------------------------------------------
@@ -1043,56 +1339,37 @@ async fn api_routes_get(cx: &Cx) -> Result<topcoat::router::content::Json<serde_
     Ok(topcoat::router::content::Json(serde_json::json!({ "routes": rules })))
 }
 
-#[derive(serde::Deserialize)]
-struct RouteReq {
-    dev: u8,
-    #[serde(default)]
-    lo: Option<u8>,
-    #[serde(default)]
-    hi: Option<u8>,
-    #[serde(default)]
-    chan: Option<i32>,
-    #[serde(default)]
-    clear: bool,
-}
-
 #[route(POST "/api/routes")]
-async fn api_routes_set(
-    cx: &Cx,
-    topcoat::router::content::Json(req): topcoat::router::content::Json<RouteReq>,
-) -> Result<topcoat::router::content::Json<serde_json::Value>> {
+async fn api_routes_set(cx: &Cx, body: String) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    let parsed = match parse_route_request(&body) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": message })),
+            ));
+        }
+    };
     // Resolve the stable device label before taking the rules lock (JACK port
     // queries block and must not run under our state mutex).
-    let device_label = if !req.clear && req.chan.is_some() {
+    let device_label = if matches!(parsed.update, RouteUpdate::Set(_)) {
         let devices = midi::devices(&state.bridge);
         devices
             .iter()
-            .find(|d| d.index == u32::from(req.dev))
+            .find(|d| d.index == u32::from(parsed.dev))
             .map(|d| d.name.clone())
     } else {
         None
     };
     let (out, panic_chans) = {
         let mut rules = state.routes.lock().unwrap_or_else(|e| e.into_inner());
-        let new_chan = if req.clear { None } else { req.chan };
-        let panic_chans = if req.clear || req.chan.is_some() {
-            old_route_channels(&rules, req.dev, new_chan)
-        } else {
-            Vec::new()
-        };
-        if req.clear {
-            rules.retain(|r| r.dev != req.dev);
-        } else if let Some(chan) = req.chan {
-            rules.retain(|r| r.dev != req.dev);
-            rules.push(RouteRule {
-                dev: req.dev,
-                lo: req.lo.unwrap_or(0),
-                hi: req.hi.unwrap_or(127),
-                chan,
-                device: device_label,
-            });
-        }
+        let panic_chans = apply_route_update(
+            &mut rules,
+            parsed.dev,
+            &parsed.update,
+            device_label.as_deref(),
+        );
         save_routes(&rules);
         state.bridge.set_rt_routes(rt_route_table(&rules));
         (rules.clone(), panic_chans)
@@ -1101,7 +1378,31 @@ async fn api_routes_set(
         panic_channel(&state.bridge, chan);
     }
     reapply_device_routes(&state).await;
-    Ok(topcoat::router::content::Json(serde_json::json!({ "routes": out })))
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "routes": out })),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Preset favorites/recents: persisted in `/zynthian/zynthian-my-data/webui-favorites.json`.
+
+#[route(GET "/api/favorites")]
+async fn api_favorites(cx: &Cx) -> Result<JsonReply> {
+    let _ = cx;
+    Ok(favorites_api::reply(favorites_api::get()))
+}
+
+#[route(POST "/api/favorites/toggle")]
+async fn api_favorites_toggle(cx: &Cx, body: String) -> Result<JsonReply> {
+    let _ = cx;
+    Ok(favorites_api::reply(favorites_api::toggle(&body)))
+}
+
+#[route(POST "/api/favorites/recent")]
+async fn api_favorites_recent(cx: &Cx, body: String) -> Result<JsonReply> {
+    let _ = cx;
+    Ok(favorites_api::reply(favorites_api::record_recent(&body)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,6 +1606,9 @@ async fn api_seq_tempo(cx: &Cx, Json(req): Json<seq_api::TempoReq>) -> Result<Js
 #[route(POST "/api/seq/transport")]
 async fn api_seq_transport(cx: &Cx, Json(req): Json<seq_api::TransportReq>) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    if req.action == "stop" || req.action == "toggle" {
+        state.record.cancel_if_recording().await;
+    }
     Ok(seq_api::reply(seq_api::transport(&state.seq, &req.action).await))
 }
 
@@ -1363,6 +1667,7 @@ async fn api_seq_scene_duplicate(cx: &Cx, body: String) -> Result<JsonReply> {
 #[route(POST "/api/seq/scene/remove")]
 async fn api_seq_scene_remove(cx: &Cx, body: String) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    state.record.cancel_if_recording().await;
     Ok(seq_api::reply(seq_scenes::remove(&state.seq, &body).await))
 }
 
@@ -1375,12 +1680,14 @@ async fn api_seq_scene_rename(cx: &Cx, body: String) -> Result<JsonReply> {
 #[route(POST "/api/seq/scene/play")]
 async fn api_seq_scene_play(cx: &Cx, body: String) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    state.record.cancel_if_recording().await;
     Ok(seq_api::reply(seq_scenes::play(&state.seq, &body).await))
 }
 
 #[route(POST "/api/seq/scene/stop")]
 async fn api_seq_scene_stop(cx: &Cx) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    state.record.cancel_if_recording().await;
     Ok(seq_api::reply(seq_scenes::stop(&state.seq).await))
 }
 
@@ -1408,9 +1715,54 @@ async fn api_seq_set_timing(cx: &Cx, body: String) -> Result<JsonReply> {
     Ok(seq_api::reply(seq_api::set_timing(&state.seq, &body).await))
 }
 
+// Recording: server-side capture into the selected scene/phrase.
+#[route(GET "/api/seq/record")]
+async fn api_seq_record(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(state.record.get()))
+}
+
+#[route(POST "/api/seq/record")]
+async fn api_seq_record_post(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(state.record.post(&body).await))
+}
+
+// Song arrangement: persisted scene chain + bounded playback runner.
+#[route(GET "/api/seq/arrangement")]
+async fn api_seq_arrangement(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_arrangement::get(&state.arrangement)))
+}
+
+#[route(POST "/api/seq/arrangement")]
+async fn api_seq_arrangement_post(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(
+        seq_arrangement::save(&state.arrangement, &body).await,
+    ))
+}
+
+#[route(POST "/api/seq/arrangement/play")]
+async fn api_seq_arrangement_play(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(
+        seq_arrangement::play(&state.arrangement, &body).await,
+    ))
+}
+
+#[route(POST "/api/seq/arrangement/stop")]
+async fn api_seq_arrangement_stop(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_arrangement::stop(&state.arrangement).await))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEMP_ROUTES: AtomicUsize = AtomicUsize::new(0);
 
     fn rule(dev: u8, chan: i32) -> RouteRule {
         RouteRule {
@@ -1422,15 +1774,188 @@ mod tests {
         }
     }
 
+    fn zone(lo: u8, hi: u8, chan: i32) -> RouteZone {
+        RouteZone { lo, hi, chan }
+    }
+
+    fn temp_routes_file(tag: &str) -> std::path::PathBuf {
+        let n = TEMP_ROUTES.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "webui-routes-test-{}-{n}-{tag}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("webui-routes.json")
+    }
+
     #[test]
-    fn old_route_channels_cover_removed_and_changed_deck_rules() {
+    fn old_route_channels_cover_removed_and_changed_deck_rules_and_zones() {
         let rules = vec![rule(1, 2)];
-        assert_eq!(old_route_channels(&rules, 1, Some(2)), Vec::<u8>::new());
-        assert_eq!(old_route_channels(&rules, 1, Some(3)), vec![2]);
-        assert_eq!(old_route_channels(&rules, 1, None), vec![2]);
-        assert_eq!(old_route_channels(&rules, 2, None), Vec::<u8>::new());
+        assert_eq!(old_route_channels(&rules, 1, &[2]), Vec::<u8>::new());
+        assert_eq!(old_route_channels(&rules, 1, &[3]), vec![2]);
+        assert_eq!(old_route_channels(&rules, 1, &[]), vec![2]);
+        assert_eq!(old_route_channels(&rules, 2, &[]), Vec::<u8>::new());
         // Pass-through rules (chan -1) never owned a deck channel.
         let passthrough = vec![rule(1, -1)];
-        assert_eq!(old_route_channels(&passthrough, 1, Some(3)), Vec::<u8>::new());
+        assert_eq!(old_route_channels(&passthrough, 1, &[3]), Vec::<u8>::new());
+        // Zone changes compare the full old/new channel sets.
+        let zones = vec![
+            rule(1, 2),
+            RouteRule { dev: 1, lo: 0, hi: 63, chan: 2, device: None },
+            RouteRule { dev: 1, lo: 64, hi: 127, chan: 5, device: None },
+            rule(2, 7),
+        ];
+        assert_eq!(old_route_channels(&zones, 1, &[2, 4]), vec![5]);
+        assert_eq!(old_route_channels(&zones, 1, &[2, 5]), Vec::<u8>::new());
+        assert_eq!(old_route_channels(&zones, 1, &[]), vec![2, 5]);
+    }
+
+    #[test]
+    fn parse_route_request_keeps_legacy_clear_and_zones_compatible() {
+        // Legacy single rule.
+        let legacy = parse_route_request(r#"{"dev":1,"lo":10,"hi":60,"chan":2}"#).unwrap();
+        assert_eq!(legacy.dev, 1);
+        assert_eq!(legacy.update, RouteUpdate::Set(vec![zone(10, 60, 2)]));
+        // Clear removes everything, even when stale fields are present.
+        let clear = parse_route_request(r#"{"dev":1,"clear":true}"#).unwrap();
+        assert_eq!(clear.update, RouteUpdate::Clear);
+        let clear_zones = parse_route_request(r#"{"dev":1,"zones":[]}"#).unwrap();
+        assert_eq!(clear_zones.update, RouteUpdate::Clear);
+        // Zones override lo/hi/chan.
+        let zones = parse_route_request(
+            r#"{"dev":1,"clear":false,"chan":9,"lo":1,"hi":2,"zones":[{"lo":0,"hi":63,"chan":0},{"lo":64,"hi":127,"chan":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            zones.update,
+            RouteUpdate::Set(vec![zone(0, 63, 0), zone(64, 127, 1)])
+        );
+        // Overlapping layers are allowed (same range, different channel).
+        let layers = parse_route_request(
+            r#"{"dev":2,"zones":[{"lo":48,"hi":72,"chan":0},{"lo":48,"hi":72,"chan":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            layers.update,
+            RouteUpdate::Set(vec![zone(48, 72, 0), zone(48, 72, 1)])
+        );
+        // Legacy pass-through (-1) remains accepted.
+        let passthrough = parse_route_request(r#"{"dev":1,"chan":-1}"#).unwrap();
+        assert_eq!(passthrough.update, RouteUpdate::Set(vec![zone(0, 127, -1)]));
+    }
+
+    #[test]
+    fn parse_route_request_rejects_invalid_bodies() {
+        let bad = [
+            "not json",
+            "[]",
+            "{}",
+            r#"{"dev":1}"#,
+            r#"{"dev":256,"chan":0}"#,
+            r#"{"dev":1,"clear":"yes"}"#,
+            r#"{"dev":1,"lo":64,"hi":63,"chan":0}"#,
+            r#"{"dev":1,"lo":0,"hi":128,"chan":0}"#,
+            r#"{"dev":1,"chan":16}"#,
+            r#"{"dev":1,"chan":-2}"#,
+            r#"{"dev":1,"zones":{}}"#,
+            r#"{"dev":1,"zones":[{"lo":0,"hi":63}]}"#,
+            r#"{"dev":1,"zones":[{"lo":0,"hi":63,"chan":-1}]}"#,
+            r#"{"dev":1,"zones":[{"lo":0,"hi":63,"chan":16}]}"#,
+            r#"{"dev":1,"zones":[{"lo":64,"hi":63,"chan":0}]}"#,
+            r#"{"dev":1,"zones":[{"lo":0,"hi":63,"chan":0},{"lo":0,"hi":63,"chan":0}]}"#,
+        ];
+        for raw in bad {
+            assert!(parse_route_request(raw).is_err(), "should reject {raw}");
+        }
+        // More than MAX_ZONES rules is rejected.
+        let zones: Vec<String> = (0..=jack::MAX_ZONES)
+            .map(|i| format!(r#"{{"lo":{},"hi":{},"chan":{}}}"#, i, 127, i % 16))
+            .collect();
+        let too_many = format!(r#"{{"dev":1,"zones":[{}]}}"#, zones.join(","));
+        assert!(parse_route_request(&too_many).is_err());
+    }
+
+    #[test]
+    fn apply_route_update_replaces_zones_and_reports_panics() {
+        let mut rules = vec![
+            RouteRule { dev: 1, lo: 0, hi: 63, chan: 2, device: None },
+            RouteRule { dev: 1, lo: 64, hi: 127, chan: 5, device: None },
+            rule(2, 7),
+        ];
+        let update = RouteUpdate::Set(vec![zone(0, 63, 2), zone(64, 127, 4)]);
+        let panics = apply_route_update(&mut rules, 1, &update, Some("LPK25"));
+        assert_eq!(panics, vec![5]);
+        let dev1: Vec<_> = rules.iter().filter(|r| r.dev == 1).collect();
+        assert_eq!(dev1.len(), 2);
+        assert_eq!(dev1[0].lo, 0);
+        assert_eq!(dev1[0].hi, 63);
+        assert_eq!(dev1[0].chan, 2);
+        assert_eq!(dev1[0].device.as_deref(), Some("LPK25"));
+        assert_eq!(dev1[1].chan, 4);
+        assert_eq!(dev1[1].device.as_deref(), Some("LPK25"));
+        // Other captures are untouched.
+        assert_eq!(rules.iter().filter(|r| r.dev == 2).count(), 1);
+        // Clearing removes every zone for the capture (no panic needed when
+        // the channels are re-used by a later rule; here they disappear).
+        let panics = apply_route_update(&mut rules, 1, &RouteUpdate::Clear, None);
+        assert_eq!(panics, vec![2, 4]);
+        assert!(rules.iter().all(|r| r.dev != 1));
+    }
+
+    #[test]
+    fn rt_route_table_compiles_multiple_zones_per_capture() {
+        let rules = vec![
+            RouteRule { dev: 1, lo: 0, hi: 63, chan: 0, device: None },
+            RouteRule { dev: 1, lo: 64, hi: 127, chan: 1, device: None },
+            RouteRule { dev: 1, lo: 0, hi: 127, chan: 2, device: None },
+            rule(2, -1),
+        ];
+        let table = rt_route_table(&rules);
+        let mut out = [([0u8; 3], 0u8); jack::MAX_ZONES];
+        assert_eq!(table.transform_all(1, &[0x90, 40, 100], &mut out), 2);
+        assert_eq!(out[0], ([0x90, 40, 100], 3));
+        assert_eq!(out[1], ([0x92, 40, 100], 3));
+        // Pass-through rules do not compile into the RT table.
+        assert_eq!(table.transform_all(2, &[0x90, 60, 100], &mut out), 0);
+    }
+
+    #[test]
+    fn route_file_persists_flat_array_atomically_with_backup() {
+        let path = temp_routes_file("atomic");
+        let first = vec![
+            RouteRule { dev: 1, lo: 0, hi: 63, chan: 0, device: Some("LPK25".into()) },
+            RouteRule { dev: 1, lo: 64, hi: 127, chan: 1, device: Some("LPK25".into()) },
+        ];
+        save_routes_at(&path, &first).expect("save first");
+        assert!(!routes_sibling(&path, ".tmp").exists());
+        assert!(!routes_sibling(&path, ".bak").exists());
+        let loaded = load_routes_at(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].hi, 63);
+        assert_eq!(loaded[1].chan, 1);
+        assert_eq!(loaded[0].device.as_deref(), Some("LPK25"));
+        let first_text = std::fs::read_to_string(&path).expect("first text");
+
+        let second = vec![rule(2, 3)];
+        save_routes_at(&path, &second).expect("save second");
+        assert!(!routes_sibling(&path, ".tmp").exists());
+        assert_eq!(
+            std::fs::read_to_string(routes_sibling(&path, ".bak")).expect("bak"),
+            first_text
+        );
+        assert_eq!(load_routes_at(&path).len(), 1);
+
+        // A corrupt main document falls back to the last valid backup.
+        std::fs::write(&path, b"{not json").expect("corrupt main");
+        let recovered = load_routes_at(&path);
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].chan, 0);
+
+        // A corrupt file must not clobber a good backup.
+        save_routes_at(&path, &second).expect("save over corrupt");
+        assert_eq!(
+            std::fs::read_to_string(routes_sibling(&path, ".bak")).expect("bak kept"),
+            first_text
+        );
     }
 }

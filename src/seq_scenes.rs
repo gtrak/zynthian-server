@@ -4,12 +4,14 @@
 //! deck layout).  Phrase 0 is the default scene and the original API keeps
 //! operating on it; the new `/api/seq/scene/*` routes manage the other rows.
 //!
-//! Product metadata (scene names and the last launcher-selected scene) lives
-//! in `/zynthian/zynthian-my-data/webui-seq.json` (override `WEBUI_SEQ_FILE`
+//! Product metadata (scene names, the last launcher-selected scene and the
+//! song arrangement chain) lives in
+//! `/zynthian/zynthian-my-data/webui-seq.json` (override `WEBUI_SEQ_FILE`
 //! for tests):
 //!
 //! ```json
-//! {"names": ["Scene 1", "Verse"], "active": 1}
+//! {"names": ["Scene 1", "Verse"], "active": 1,
+//!  "arrangement": [{"phrase": 0, "repeats": 2}], "arrangementLoop": false}
 //! ```
 //!
 //! libzynseq remains the source of truth for which phrase rows exist: names
@@ -30,15 +32,16 @@
 //! copy before storing the new name at that index.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::seq_api::{
-    self, SeqApiError, all_attached_pattern_ids, bad_request, body_optional_string, body_u8,
-    deck_channels, ensure_pattern, parse_json_object, pattern_events, phrase_any_deck_playing,
-    phrase_count, phrase_deck_pattern, phrase_has_new_pattern, phrase_sequence_playing,
-    to_value,
+    self, SeqApiError, SeqStateView, all_attached_pattern_ids, bad_request, body_optional_string,
+    body_u8, deck_channels, ensure_pattern, parse_json_object, pattern_events,
+    phrase_any_deck_playing, phrase_count, phrase_deck_pattern, phrase_has_new_pattern,
+    phrase_sequence_playing, to_value,
 };
 use crate::seq_rpc::{SeqError, SeqRpc};
 
@@ -48,6 +51,14 @@ const SEQ_FILE: &str = "/zynthian/zynthian-my-data/webui-seq.json";
 pub const MAX_SCENES: usize = 16;
 /// Longest scene name kept in the metadata document.
 pub const MAX_SCENE_NAME_CHARS: usize = 64;
+/// Upper bound for the persisted song arrangement chain.
+pub const MAX_ARRANGEMENT_ITEMS: usize = 32;
+/// Upper bound for an arrangement item's repeat count.
+pub const MAX_ARRANGEMENT_REPEATS: u8 = 32;
+
+/// Serializes read-modify-write cycles on the combined metadata document so
+/// scene metadata writes and arrangement writes never clobber each other.
+static SEQ_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn seq_file_path() -> PathBuf {
     match std::env::var("WEBUI_SEQ_FILE") {
@@ -59,12 +70,23 @@ fn seq_file_path() -> PathBuf {
 // ---------------------------------------------------------------------------
 // Metadata model, parsing and persistence
 
+/// One arrangement item: scene phrase index plus repeat count (`1..=32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ArrangementItem {
+    pub phrase: u8,
+    pub repeats: u8,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SeqMetadata {
     /// Stored names by phrase index; an empty string means "not set" and
     /// resolves to the default `Scene N`.
     pub names: Vec<String>,
     pub active: u8,
+    /// Song arrangement chain (empty when never configured).
+    pub arrangement: Vec<ArrangementItem>,
+    /// Whether the arrangement loops from the last item back to the first.
+    pub arrangement_loop: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -128,7 +150,42 @@ pub fn parse_metadata(raw: &str) -> Option<SeqMetadata> {
         .and_then(Value::as_u64)
         .filter(|n| *n <= u64::from(u8::MAX))
         .unwrap_or(0) as u8;
-    Some(SeqMetadata { names, active })
+    let mut arrangement = Vec::new();
+    if let Some(items) = obj.get("arrangement").and_then(Value::as_array) {
+        for item in items.iter().take(MAX_ARRANGEMENT_ITEMS) {
+            let Some(item) = item.as_object() else {
+                continue;
+            };
+            let Some(phrase) = item
+                .get("phrase")
+                .and_then(Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+            else {
+                continue;
+            };
+            let repeats = item
+                .get("repeats")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            if !(1..=u64::from(MAX_ARRANGEMENT_REPEATS)).contains(&repeats) {
+                continue;
+            }
+            arrangement.push(ArrangementItem {
+                phrase,
+                repeats: repeats as u8,
+            });
+        }
+    }
+    let arrangement_loop = obj
+        .get("arrangementLoop")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(SeqMetadata {
+        names,
+        active,
+        arrangement,
+        arrangement_loop,
+    })
 }
 
 /// Read metadata from an explicit path; corrupt main falls back to `.bak` and
@@ -162,11 +219,7 @@ fn io_error(action: &str, path: &Path, err: &std::io::Error) -> SeqApiError {
 
 /// Serialize + atomically replace `path`, keeping the previous valid document
 /// next to it as `<name>.bak`.
-fn write_metadata_at(
-    path: &Path,
-    names: &[String],
-    active: u8,
-) -> Result<(), SeqApiError> {
+fn write_metadata_at(path: &Path, meta: &SeqMetadata) -> Result<(), SeqApiError> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)
@@ -179,16 +232,38 @@ fn write_metadata_at(
             let _ = std::fs::write(sibling(path, ".bak"), previous.as_bytes());
         }
     }
-    let text = serde_json::to_string_pretty(&json!({"names": names, "active": active}))
-        .map_err(|e| seq_api::internal_error(format!("could not serialize scene metadata: {e}")))?;
+    let text = serde_json::to_string_pretty(&json!({
+        "names": meta.names,
+        "active": meta.active,
+        "arrangement": meta.arrangement,
+        "arrangementLoop": meta.arrangement_loop,
+    }))
+    .map_err(|e| seq_api::internal_error(format!("could not serialize scene metadata: {e}")))?;
     let tmp = sibling(path, ".tmp");
     std::fs::write(&tmp, text.as_bytes()).map_err(|e| io_error("write", &tmp, &e))?;
     std::fs::rename(&tmp, path).map_err(|e| io_error("replace", path, &e))?;
     Ok(())
 }
 
-fn write_metadata(names: &[String], active: u8) -> Result<(), SeqApiError> {
-    write_metadata_at(&seq_file_path(), names, active)
+/// Read-modify-write the metadata document under the serialization lock.
+/// Every mutation goes through this helper so scene writes keep the
+/// arrangement fields and arrangement writes keep the scene fields.
+pub(crate) fn update_metadata_at<F>(path: &Path, update: F) -> Result<SeqMetadata, SeqApiError>
+where
+    F: FnOnce(&mut SeqMetadata) -> Result<(), SeqApiError>,
+{
+    let _guard = SEQ_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = read_metadata_at(path);
+    update(&mut meta)?;
+    write_metadata_at(path, &meta)?;
+    Ok(meta)
+}
+
+pub(crate) fn update_metadata<F>(update: F) -> Result<SeqMetadata, SeqApiError>
+where
+    F: FnOnce(&mut SeqMetadata) -> Result<(), SeqApiError>,
+{
+    update_metadata_at(&seq_file_path(), update)
 }
 
 // ---------------------------------------------------------------------------
@@ -414,7 +489,6 @@ pub async fn add(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
         )));
     }
     let new_index = u8::try_from(count).map_err(|_| bad_request("scene index overflow"))?;
-    let meta = read_metadata();
     let name = name_opt.unwrap_or_else(|| default_scene_name(count));
 
     rpc.insert_phrase(seq_api::SEQ_SCENE, new_index).await?;
@@ -431,8 +505,12 @@ pub async fn add(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
         ensure_pattern(rpc, new_index, chan).await?;
     }
 
-    let (names, active) = names_for_add(&meta, count, &name);
-    write_metadata(&names, active)?;
+    update_metadata(|meta| {
+        let (names, active) = names_for_add(meta, count, &name);
+        meta.names = names;
+        meta.active = active;
+        Ok(())
+    })?;
     let view = scenes_view(rpc).await?;
     mutation_reply(&view, Some(new_index))
 }
@@ -520,8 +598,12 @@ pub async fn duplicate(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
         }
     }
 
-    let (names, active) = names_for_duplicate(&meta, count, new_index, &new_name);
-    write_metadata(&names, active)?;
+    update_metadata(|meta| {
+        let (names, active) = names_for_duplicate(meta, count, new_index, &new_name);
+        meta.names = names;
+        meta.active = active;
+        Ok(())
+    })?;
     let new_index_u8 =
         u8::try_from(new_index).map_err(|_| bad_request("scene index overflow"))?;
     let view = scenes_view(rpc).await?;
@@ -548,7 +630,6 @@ pub async fn remove(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
                 .await?;
         }
     }
-    let meta = read_metadata();
     rpc.remove_phrase(seq_api::SEQ_SCENE, index).await?;
     let after = rpc.get_state().await?;
     let after_count = phrase_count(&after);
@@ -557,8 +638,12 @@ pub async fn remove(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
             "removePhrase({index}) changed phrase count {count} -> {after_count}"
         ))));
     }
-    let (names, active) = names_for_remove(&meta, count, usize::from(index));
-    write_metadata(&names, active)?;
+    update_metadata(|meta| {
+        let (names, active) = names_for_remove(meta, count, usize::from(index));
+        meta.names = names;
+        meta.active = active;
+        Ok(())
+    })?;
     let view = scenes_view(rpc).await?;
     mutation_reply(&view, None)
 }
@@ -577,9 +662,12 @@ pub async fn rename(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
     if usize::from(index) >= count {
         return Err(scene_out_of_range(usize::from(index), count));
     }
-    let meta = read_metadata();
-    let (names, active) = names_for_rename(&meta, count, usize::from(index), &name);
-    write_metadata(&names, active)?;
+    update_metadata(|meta| {
+        let (names, active) = names_for_rename(meta, count, usize::from(index), &name);
+        meta.names = names;
+        meta.active = active;
+        Ok(())
+    })?;
     let view = scenes_view(rpc).await?;
     mutation_reply(&view, None)
 }
@@ -590,6 +678,26 @@ pub async fn rename(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
 pub async fn play(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
     let obj = parse_json_object(body, "scene play")?;
     let index = body_u8(&obj, "index")?;
+    let view = play_phrase(rpc, index).await?;
+    to_value(&view).map_err(SeqApiError::Seq)
+}
+
+
+/// Shared scene-launch logic (used by `/api/seq/scene/play`, the recorder and
+/// the arrangement runner): validates `index`, stops/resets other playing
+/// deck lanes, starts every live deck lane of `index` at 0 and records it as
+/// the active scene in metadata.
+pub(crate) async fn play_phrase(rpc: &SeqRpc, index: u8) -> Result<SeqStateView, SeqApiError> {
+    play_phrase_started(rpc, index).await.map(|(view, _)| view)
+}
+
+/// Scene launch that also reports the instant the transport/play-state batch
+/// returned, so the recorder can align quantize/count-in with the engine's
+/// playback start rather than with the later state-view read.
+pub(crate) async fn play_phrase_started(
+    rpc: &SeqRpc,
+    index: u8,
+) -> Result<(SeqStateView, Instant), SeqApiError> {
     let before = rpc.get_state().await?;
     let count = phrase_count(&before);
     if usize::from(index) >= count {
@@ -630,21 +738,33 @@ pub async fn play(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
         json!([seq_api::TRANSPORT_CLIENT_WEBUI]),
     ));
     rpc.call_batch(&calls).await?;
+    let started_at = Instant::now();
 
-    let meta = read_metadata();
-    let names = resolve_names(&meta, count);
-    write_metadata(&names, index)?;
+    update_metadata(|meta| {
+        let names = resolve_names(meta, count);
+        meta.names = names;
+        meta.active = index;
+        Ok(())
+    })?;
 
     let view = seq_api::state_view_for_phrase(rpc, index)
         .await
         .map_err(SeqApiError::Seq)?;
-    to_value(&view).map_err(SeqApiError::Seq)
+    Ok((view, started_at))
 }
 
 /// `POST /api/seq/scene/stop`: stop every known scene/deck sequence for live
 /// deck channels and release the web UI transport client; returns the state
 /// view of the active (last launched) phrase.
 pub async fn stop(rpc: &SeqRpc) -> Result<Value, SeqApiError> {
+    let view = stop_playback(rpc).await?;
+    Ok(json!({"ok": true, "view": view}))
+}
+
+/// Shared scene-stop logic (also used by the arrangement runner): stops all
+/// playing deck sequences, releases the web UI transport client and returns
+/// the active phrase's state view.
+pub(crate) async fn stop_playback(rpc: &SeqRpc) -> Result<SeqStateView, SeqApiError> {
     let before = rpc.get_state().await?;
     let count = phrase_count(&before);
     let channels = deck_channels();
@@ -668,10 +788,9 @@ pub async fn stop(rpc: &SeqRpc) -> Result<Value, SeqApiError> {
 
     let meta = read_metadata();
     let active = resolve_active(&meta, count);
-    let view = seq_api::state_view_for_phrase(rpc, active)
+    seq_api::state_view_for_phrase(rpc, active)
         .await
-        .map_err(SeqApiError::Seq)?;
-    Ok(json!({"ok": true, "view": view}))
+        .map_err(SeqApiError::Seq)
 }
 
 // ---------------------------------------------------------------------------
@@ -723,15 +842,23 @@ mod tests {
         }
     }
 
+    fn metadata(names: &[&str], active: u8) -> SeqMetadata {
+        SeqMetadata {
+            names: names.iter().map(|s| s.to_string()).collect(),
+            active,
+            ..SeqMetadata::default()
+        }
+    }
+
     #[test]
     fn read_metadata_falls_back_to_bak_then_defaults() {
         let path = temp_file("fallback");
         assert_eq!(read_metadata_at(&path), SeqMetadata::default());
 
-        write_metadata_at(&path, &["Verse".to_string()], 1).expect("write");
+        write_metadata_at(&path, &metadata(&["Verse"], 1)).expect("write");
         let backup = sibling(&path, ".bak");
         // First write has no backup; create one via a second write.
-        write_metadata_at(&path, &["Verse".to_string(), "Chorus".to_string()], 1)
+        write_metadata_at(&path, &metadata(&["Verse", "Chorus"], 1))
             .expect("second write");
         assert!(backup.exists());
 
@@ -748,15 +875,23 @@ mod tests {
     #[test]
     fn write_metadata_is_atomic_and_keeps_valid_backup() {
         let path = temp_file("atomic");
-        let first = vec!["Scene 1".to_string(), "Verse".to_string()];
-        write_metadata_at(&path, &first, 0).expect("first write");
+        let first = metadata(&["Scene 1", "Verse"], 0);
+        write_metadata_at(&path, &first).expect("first write");
         let first_text = std::fs::read_to_string(&path).expect("read");
         assert!(!sibling(&path, ".tmp").exists());
         assert!(!sibling(&path, ".bak").exists());
         let doc: Value = serde_json::from_str(&first_text).expect("json");
-        assert_eq!(doc, json!({"names": first, "active": 0}));
+        assert_eq!(
+            doc,
+            json!({
+                "names": first.names,
+                "active": 0,
+                "arrangement": [],
+                "arrangementLoop": false
+            })
+        );
 
-        write_metadata_at(&path, &["Scene 1".to_string(), "Chorus".to_string()], 1)
+        write_metadata_at(&path, &metadata(&["Scene 1", "Chorus"], 1))
             .expect("second write");
         assert_eq!(
             std::fs::read_to_string(sibling(&path, ".bak")).expect("bak"),
@@ -766,7 +901,7 @@ mod tests {
 
         // A corrupt main file is replaced without clobbering the good backup.
         std::fs::write(&path, b"{not json").expect("corrupt");
-        write_metadata_at(&path, &["Solo".to_string()], 0).expect("third write");
+        write_metadata_at(&path, &metadata(&["Solo"], 0)).expect("third write");
         assert_eq!(
             std::fs::read_to_string(sibling(&path, ".bak")).expect("bak"),
             first_text
@@ -776,10 +911,75 @@ mod tests {
     }
 
     #[test]
+    fn arrangement_metadata_defaults_to_empty_and_round_trips() {
+        let legacy = parse_metadata(
+            &json!({"names": ["Scene 1"], "active": 1}).to_string(),
+        )
+        .expect("legacy doc");
+        assert!(legacy.arrangement.is_empty());
+        assert!(!legacy.arrangement_loop);
+
+        let doc = parse_metadata(
+            &json!({
+                "names": ["Scene 1", "Verse"],
+                "active": 1,
+                "arrangement": [
+                    {"phrase": 0, "repeats": 2},
+                    {"phrase": "bad"},
+                    {"phrase": 1, "repeats": 0},
+                    {"phrase": 1, "repeats": 4}
+                ],
+                "arrangementLoop": true
+            })
+            .to_string(),
+        )
+        .expect("doc");
+        assert_eq!(
+            doc.arrangement,
+            vec![
+                ArrangementItem { phrase: 0, repeats: 2 },
+                ArrangementItem { phrase: 1, repeats: 4 }
+            ]
+        );
+        assert!(doc.arrangement_loop);
+
+        let path = temp_file("arrangement");
+        write_metadata_at(&path, &doc).expect("write");
+        assert_eq!(read_metadata_at(&path), doc);
+
+        // A scene-side update keeps the arrangement fields.
+        update_metadata_at(&path, |meta| {
+            meta.names = vec!["Intro".to_string(), "Verse".to_string()];
+            meta.active = 0;
+            Ok(())
+        })
+        .expect("scene update");
+        let after_scene = read_metadata_at(&path);
+        assert_eq!(after_scene.arrangement, doc.arrangement);
+        assert!(after_scene.arrangement_loop);
+        assert_eq!(after_scene.active, 0);
+
+        // An arrangement-side update keeps the scene fields.
+        update_metadata_at(&path, |meta| {
+            meta.arrangement = vec![ArrangementItem { phrase: 1, repeats: 1 }];
+            meta.arrangement_loop = false;
+            Ok(())
+        })
+        .expect("arrangement update");
+        let after_arr = read_metadata_at(&path);
+        assert_eq!(after_arr.names, vec!["Intro".to_string(), "Verse".to_string()]);
+        assert_eq!(after_arr.active, 0);
+        assert_eq!(after_arr.arrangement, vec![ArrangementItem { phrase: 1, repeats: 1 }]);
+        assert!(!after_arr.arrangement_loop);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
     fn resolve_names_pads_defaults_and_ignores_extra_stored_names() {
         let meta = SeqMetadata {
             names: vec!["Intro".to_string(), String::new(), "Bridge".to_string()],
             active: 0,
+            ..SeqMetadata::default()
         };
         assert_eq!(
             resolve_names(&meta, 2),
@@ -802,6 +1002,7 @@ mod tests {
         let meta = SeqMetadata {
             names: vec![],
             active: 3,
+            ..SeqMetadata::default()
         };
         assert_eq!(resolve_active(&meta, 0), 0);
         assert_eq!(resolve_active(&meta, 3), 0);
@@ -813,6 +1014,7 @@ mod tests {
         let meta = SeqMetadata {
             names: vec!["Intro".to_string()],
             active: 0,
+            ..SeqMetadata::default()
         };
         let (names, active) = names_for_add(&meta, 2, "Outro");
         assert_eq!(names, vec!["Intro".to_string(), "Scene 2".to_string(), "Outro".to_string()]);
@@ -824,6 +1026,7 @@ mod tests {
         let meta = SeqMetadata {
             names: vec!["Intro".to_string(), "Verse".to_string(), "Bridge".to_string()],
             active: 2,
+            ..SeqMetadata::default()
         };
         let (names, active) = names_for_duplicate(&meta, 3, 0, "Intro copy");
         assert_eq!(
@@ -862,6 +1065,7 @@ mod tests {
         let meta = SeqMetadata {
             names: vec!["Intro".to_string(), "Verse".to_string(), "Bridge".to_string()],
             active: 2,
+            ..SeqMetadata::default()
         };
         let (names, active) = names_for_remove(&meta, 3, 1);
         assert_eq!(names, vec!["Intro".to_string(), "Bridge".to_string()]);
@@ -877,6 +1081,7 @@ mod tests {
         let meta = SeqMetadata {
             names: vec!["Intro".to_string()],
             active: 0,
+            ..SeqMetadata::default()
         };
         let (names, active) = names_for_rename(&meta, 2, 1, "Verse");
         assert_eq!(names, vec!["Intro".to_string(), "Verse".to_string()]);

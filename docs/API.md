@@ -1,142 +1,200 @@
-# HTTP and WebSocket API
+# HTTP API — sequencer backend (`/api/seq/*`)
 
-All endpoints are served by `zynthian-webui` on the same origin as the SPA
-(`http://<box>:8088`, `https://<box>:8443`). JSON responses use
-`Content-Type: application/json`. Errors from orchestrated endpoints return a JSON body
-`{"ok": false, "error": "..."}` with an appropriate 4xx/5xx status.
+This document covers the engine-backed sequencer API served by the Rust
+`zynthian-webui` process over the `zynthian-bridge` RPC socket
+(`/run/zynthian-bridge/seq.sock`, libzynseq).  Other endpoints (`/api/state`,
+`/api/cmd`, `/api/routes`, `/api/favorites*`, `/api/lp/*`, `/api/health`,
+`/api/panic`, `/api/snapshots*`, `/api/zs3/*`, `/api/setlist*`) keep their
+module docs (`main.rs`, `favorites_api.rs`, `health_api.rs`, `snapshot_api.rs`,
+`setlist_api.rs`); the multi-zone routing and favorites endpoints are
+documented below.  Access control, backup/restore and the version endpoint are
+documented first.
 
-Examples below use `BASE` and are safe to adapt:
+## Optional access control (`WEBUI_TOKEN`)
 
-```bash
-export BASE=https://zynthian.local:8443
-# add -k only for a self-signed certificate during testing
-```
+`WEBUI_TOKEN` is opt-in.  **Unset or empty** → auth is disabled: there is no
+login page and every endpoint, WebSocket and static file behaves exactly as it
+does without the feature (trusted-LAN default).  **Non-empty** → the value is
+used verbatim (no trimming, never logged) and every request must carry
+credentials except the public allowlist.
 
-## State and control
-
-### `GET /api/state`
-
-Returns the current box state:
-
-```json
-{
-  "midi_slot": "ZynMidiRouter:dev3_in",
-  "audio_listeners": 0,
-  "devices": [
-    {
-      "index": 1,
-      "name": "Launchpad X LPX DAW",
-      "capture_port": "system:midi_capture_1",
-      "playback_port": "system:midi_playback_1",
-      "connected_to": ["webui:in1"]
-    }
-  ],
-  "ports": ["system:midi_capture_1", "..."],
-  "zynthian": { "chains": [], "id": 42 }
-}
-```
-
-`midi_slot` is the JACK port name of the router input our virtual MIDI device is wired
-to (`null` if not found). `zynthian` mirrors the ctrldev state snapshot: chains/decks,
-engines, presets, controllers, effects, mixer values and snapshot metadata. Some fields
-are optional; treat unknown fields as additive.
-
-### `POST /api/cmd`
-
-Generic ctrldev command relay. The server stamps a request `id`, sends the JSON command to
-the ctrldev driver over SysEx, waits up to ~3 seconds for the tagged state file and returns:
-
-```json
-{ "sent": true, "id": 42, "zynthian": { "...": "state after the command" } }
-```
-
-Common commands (see `addons/zynthian-bridge/zynthian_ctrldev_webui.py` for the complete
-list and fields):
-
-| `cmd` | Example body | Purpose |
+| route | auth | reply |
 |---|---|---|
-| `add_chain` | `{"cmd":"add_chain","engine":"ZY"}` | create a deck |
-| `remove_chain` | `{"cmd":"remove_chain","chain_id":4}` | delete a deck |
-| `set_preset` | `{"cmd":"set_preset","chain_id":1,"index":5}` | load preset by index (or `"name"`) |
-| `set_param` | `{"cmd":"set_param","chain_id":1,"symbol":"cutoff","value":0.4}` | set a controller |
-| `add_fx` / `remove_fx` | `{"cmd":"add_fx","chain_id":1,"engine":"Reverb","slot":1}` | manage effects |
-| `mixer` | `{"cmd":"mixer","chain_id":1,"level":0.8,"balance":0.0,"mute":false,"solo":false}` | set a strip |
-| `rename` | `{"cmd":"rename","chain_id":1,"title":"Lead"}` | rename a deck |
-| `route` | `{"cmd":"route","chain_id":1,"midi_inputs":["webui:midi_out"]}` | route MIDI inputs |
-| `lp_own` | `{"cmd":"lp_own"}` | take Launchpad ownership from Zynthian |
+| `GET /api/auth/status` | public | `{"ok":true,"enabled":bool,"authenticated":bool}` — `authenticated` is true when this request carries a live session cookie or the bearer token, and always true while auth is disabled |
+| `POST /api/login` | public | body `{"token":"..."}` (JSON only, token kept verbatim). Success: `{"ok":true}` with `Set-Cookie: webui_session=<32 hex>; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`. Failure: `401 {"ok":false,"error":"invalid token"}`; malformed body: `400 {"ok":false,"error":"..."}`. The submitted token is never echoed. |
+| `POST /api/logout` | protected | removes the session and answers `{"ok":true}` with `Set-Cookie: webui_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0` |
+| `GET /login` | public | self-contained login page (inline CSS/JS, no external assets, "Enter access token", password field, error line); an already authenticated request is `302` to `/` |
+| `GET /api/version` | **protected** | `{"ok":true,"version":"<crate version>"}` |
 
-Snapshots and ZS3 have dedicated routes below (they use a per-request response file and
-bounded timeouts).
+Credentials accepted on every other request:
 
-### `GET /api/catalog/{kind}`
+* `Cookie: webui_session=<id>` — an opaque server-side session created by
+  `POST /api/login`.  Sessions live in memory only (a restart logs everyone
+  out), have a 7-day TTL, are pruned on every lookup/login, and are capped at
+  64 (the oldest is evicted first).
+* `Authorization: Bearer <token>` — compared in constant time against
+  `WEBUI_TOKEN` (fixed-length XOR fold, no early exit).  For API clients only;
+  browsers use the cookie.
 
-Returns a catalog JSON file refreshed by the ctrldev driver. `kind` is `engines`, `banks`,
-or `presets`. Unknown kinds return `null`; `banks`/`presets` can also be `null` until a
-deck has selected an engine/bank (the SPA treats that as an empty catalogue). Requesting a
-catalog refreshes it via `/api/cmd` or the browser's actions; inspect the live response
-for exact contents.
+Tokens in URL query strings are **never** accepted.  Unauthenticated responses:
 
-## Health and panic
+| unauthenticated request | response |
+|---|---|
+| `/api/*` (except the allowlist) | `401 {"ok":false,"error":"unauthorized"}` |
+| `/ws/*` | `401` before the WebSocket upgrade — the browser handshake fails cleanly and no handler runs |
+| `GET /` | `200` login page |
+| other static paths | `302 /login` when `Accept` includes `text/html`, otherwise `401` (assets are never served, so `/app.js`, `/style.css`, API data, VNC and audio cannot leak) |
 
-### `GET /api/health`
+`GET /api/version` is protected when auth is enabled (it is reachable from
+inside the app, which is already authenticated).  See
+[DEPLOYMENT.md](DEPLOYMENT.md#access-control-webui_token) for the threat model
+and TLS guidance.
 
-Bounded health report (all box probes time out within 700 ms; no lock is held across a
-probe). `level` is `ok`, `warn` or `fail`; top-level `ok` is true when no check failed.
+## Backup, restore and version
 
-```json
-{
-  "ok": true,
-  "summary": "ok with 1 warning: routes",
-  "ts": 1797470072,
-  "checks": [
-    { "id": "jack", "label": "JACK", "level": "ok", "detail": "2 device(s), 99 port(s), webui client present" },
-    { "id": "bridge", "label": "Bridge", "level": "ok", "detail": "zynthian-bridge ping ok" },
-    { "id": "ctrldev", "label": "Controller", "level": "ok", "detail": "age 49s, 5 device(s), zmip 1" },
-    { "id": "decks", "label": "Decks", "level": "ok", "detail": "6 deck(s): ..." },
-    { "id": "routes", "label": "Routes", "level": "warn", "detail": "no device routes (native MIDI channel routing)" },
-    { "id": "audio", "label": "Audio", "level": "ok", "detail": "1 listener(s)" },
-    { "id": "power", "label": "Power", "level": "ok", "detail": "throttled=0x0" }
-  ]
-}
+Allowlisted data files under the data directory
+(`/zynthian/zynthian-my-data`, override `WEBUI_DATA_DIR` for tests):
+
+`webui-decks.json`, `webui-routes.json`, `webui-seq.json`,
+`webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`.
+
+Never exported or written: certificates, secrets, environment files, `.bak`
+copies, vendor data, snapshots, or any path outside that list.
+
+### `GET /api/backup`
+
+Reads the allowlisted files that exist (missing ones are skipped; an unreadable
+file or invalid JSON fails with `500 {"ok":false,"error":"..."}` naming the file)
+and answers the envelope as a download:
+
+```
+Content-Type: application/json
+Content-Disposition: attachment; filename="zynthian-webui-backup.json"
+Cache-Control: no-store
+
+{"format":"zynthian-webui-backup","version":1,"createdAt":<unix secs>,
+ "files":{"webui-routes.json": [...], "webui-setlist.json": {...}, ...}}
 ```
 
-Checks are `jack`, `bridge`, `ctrldev`, `decks`, `routes`, `audio` and `power`. The box
-power probe runs `vcgencmd get_throttled`; missing tools degrade to `warn`, never crash.
+Each `files` value is the file's own JSON: `webui-routes.json` is the flat
+`RouteRule` array, `webui-decks.json` is the `{"decks":[...]}` document the
+ctrldev driver reads, and `webui-seq.json` / `webui-setlist.json` /
+`webui-launchpad.json` / `webui-favorites.json` are objects.
 
-### `POST /api/panic`
+### `POST /api/restore`
 
-Fail-safe panic: releases every note/CC held through `/ws/midi`, sends All Notes Off
-(CC 123) and All Sound Off (CC 120) on all channels and to every MIDI output, and clears
-the server's active-note trackers. Returns `{"ok":true}`. The same panic runs
-automatically when a `/ws/midi` connection closes or errors, when a device route is
-changed/removed (on the old channel), and from the SPA panic button / Space key.
+Body `{"confirm":true,"backup":<envelope from GET /api/backup>}`.
 
-## Device routing
+Validation happens **before any file is touched** (all errors are
+`400 {"ok":false,"error":"..."}`):
 
-### `GET /api/routes`
+* `confirm` must be exactly `true`;
+* `backup.format` must be `"zynthian-webui-backup"` and `backup.version` must be `1`;
+* `backup.files` must be a non-empty object whose keys are all in the allowlist
+  (unknown keys — including path traversal attempts — are rejected);
+* per-file shapes: `webui-routes.json` an array of route rules,
+  `webui-decks.json` an object with a `decks` array, the rest JSON objects;
+* at most 2 MiB of file contents in total.
+
+Write sequence: every existing target is copied aside first
+(`/root/backups/restore-<unix>/` when that directory can be created, otherwise
+`<name>.pre-restore-<unix>` next to the file — earlier copies are never
+overwritten), every new body is staged in a temp file in the data directory and
+renamed into place, and a failed write rolls the already-replaced files back
+from those copies (`500`).
+
+Success: `{"ok":true,"restored":[...names...],"restart_required":[...names...]}`.
+
+* `webui-routes.json` is reloaded into the live route table immediately (RT table
+  republished, ctrldev unroute re-applied off the request path).
+* `webui-seq.json`, `webui-setlist.json` and `webui-favorites.json` are read
+  from disk per request, so they take effect at once.
+* `webui-decks.json` needs a Zynthian UI restart (the driver recreates decks)
+  and `webui-launchpad.json` needs a `zynthian-webui` restart (the running
+  Launchpad task owns its settings) — both are listed in `restart_required`.
+
+When `WEBUI_DATA_DIR` is overridden in tests, `WEBUI_ROUTES_FILE` must point at
+the same routes file for the live reload to see the restored rules.
+
+### `GET /api/version`
+
+`{"ok":true,"version":"<CARGO_PKG_VERSION>"}` — protected when `WEBUI_TOKEN` is
+set.
+
+## Device routing API (`/api/routes`)
+
+`RouteRule` (flat `webui-routes.json` array, also the `GET /api/routes` reply
+`{"routes":[...]}`) is
+`{"dev":u8,"lo":u8,"hi":u8,"chan":i32,"device"?:string}`.  Several rules
+may share one capture/device (note splits or overlapping layers, max 8 zones
+per capture); `device` is the stable JACK label used to follow replugs/reboots.
+
+`POST /api/routes` atomically replaces all rules for `dev`.  Precedence:
+`clear:true` > a present `zones` array > legacy `lo`/`hi`/`chan`:
+
+| body | effect |
+|---|---|
+| `{"dev":1,"clear":true}` | remove every rule for the capture |
+| `{"dev":1,"lo":0,"hi":63,"chan":2}` (legacy) | replace the capture with one rule (`lo` default 0, `hi` default 127; `chan:-1` remains an inert pass-through rule) |
+| `{"dev":1,"zones":[{"lo":0,"hi":63,"chan":0},{"lo":64,"hi":127,"chan":1}]}` | atomically replace the capture with these zones |
+| `{"dev":1,"zones":[]}` | clear the capture |
+
+Validation (JSON 400 `{"ok":false,"error":"..."}`): malformed JSON or
+non-object body; max 8 zones; each zone `lo <= hi` in `0..=127` and `chan` in
+`0..=15`; duplicate exact `(lo, hi, chan)` tuples rejected (overlapping ranges
+on different channels are valid layers); legacy `lo <= hi` and `chan` in
+`-1..=15`; a body with none of `clear`/`zones`/`chan` is rejected.  Success
+answers `{"routes":[...]}` with the full updated flat array.
+
+Persistence: `/zynthian/zynthian-my-data/webui-routes.json` (env override
+`WEBUI_ROUTES_FILE` for tests), written atomically (`.tmp` + rename) with the
+previous valid array kept as `.bak` best effort; a corrupt main file falls back
+to a valid `.bak`, otherwise reads as empty.
+
+Realtime routing (`jack::RtRouteTable`, `MAX_ZONES = 8`): note messages are
+checked against every zone's `lo..=hi` range and emit one rewritten channel
+message per matching zone (Note-On velocity 0 is normalized to Note-Off, so
+overlapping layers deliberately duplicate notes to their target channels).
+Non-note channel messages (CC, pitch-bend, aftertouch, program change) are
+emitted **once** rewritten to the first zone's channel if the capture has any
+zone; captures with no zones are inert.  Replacing/clearing/deleting zones
+flushes a panic (CC 123/120) on every old deck channel that disappears (old
+channel set minus new channel set); channels still present in the new zone
+list are left alone.  Native/unrouted and follow-focus device behaviour is
+unchanged.
+
+## Preset favorites and recents API (`/api/favorites*`)
+
+Stored server-side in `/zynthian/zynthian-my-data/webui-favorites.json` (env
+override `WEBUI_FAVORITES_FILE` for tests) so they survive browser changes:
 
 ```json
-{ "routes": [{ "dev": 1, "lo": 36, "hi": 60, "chan": 2, "device": "LPK25" }] }
+{"favorites":[{"engine":"ZynAddSubFX","bank":"Brass","preset":"Trumpet","name":"Brass/Trumpet"}],
+ "recents":[{"engine":"...","bank":"...","preset":"...","name":"..."}]}
 ```
 
-`dev` is the current JACK MIDI capture device index. The server also stores the
-stable `device` label (JACK alias/card name) and re-resolves `dev` when a replug or
-reboot changes rawmidi capture numbering. `/api/state` exposes each device's `aliases`
-so clients can pair them deterministically.
+Identity is the case-sensitive `(engine, bank, preset)` tuple; `name` is an
+optional display string (defaults to `"<bank>/<preset>"`).  Caps: 64 favorites,
+24 recents.  Writes are atomic (`.tmp` + rename, previous valid document kept
+as `.bak` best effort) and serialized by a process-wide lock so concurrent
+requests cannot lose updates.  A missing file reads as empty lists; a corrupt
+main document falls back to `.bak` when valid, otherwise reads as empty;
+invalid/duplicate entries and over-cap lists are dropped/capped defensively.
 
-### `POST /api/routes`
+| route | body | reply |
+|---|---|---|
+| `GET /api/favorites` | — | `{"ok":true,"favorites":[...],"recents":[...]}` |
+| `POST /api/favorites/toggle` | `{"engine":string,"bank":string,"preset":string,"name"?:string}` | full view + `"favorite": bool` (added if absent, removed by key if present) |
+| `POST /api/favorites/recent` | same | full view; removes an existing key, prepends the entry and trims to 24 |
 
-* Assign/replace a rule for a device:
-  `{"dev":1,"lo":0,"hi":127,"chan":2}` (omitted `lo`/`hi` default to 0/127).
-* Remove all rules for a device: `{"dev":1,"clear":true}`.
+Validation: `engine`, `bank` and `preset` are required non-empty strings
+(trimmed, max 128 Unicode scalar values); optional `name` must be a string
+(trimmed, max 128; blank falls back to `"<bank>/<preset>"`).  Malformed JSON,
+non-object bodies, unknown fields, wrong types and full-favorites add attempts
+answer JSON 400 `{"ok":false,"error":"..."}`; file write failures answer the
+same shape with 500.
 
-Returns `{ "routes": [...] }` and persists to `webui-routes.json` on the box. Rules wire a
-physical controller's note range to a deck MIDI channel; unrouted devices stay available to
-Zynthian's own routing. Launchpad devices are owned separately by the Launchpad service.
-
-## Sequencer
-
-### Layout and phrase semantics
+## Layout and phrase semantics
 
 A **scene** is one zynseq phrase row of scene 0:
 
@@ -158,7 +216,7 @@ libzynseq's `reset()` creates **8 default phrase rows** (0..7), each with track 
 `Scene 1..` when no metadata exists); scene add/duplicate are capped at 16
 phrases.
 
-#### Error mapping
+### Error mapping
 
 All sequencer routes answer JSON: errors are `{"ok":false,"error":"..."}`:
 
@@ -176,9 +234,9 @@ held across an engine call); global-pattern operations are sent as ordered
 batches over one bridge connection so `selectPattern` and the following
 mutation cannot interleave with another webui handler.
 
-### Views
+## Views
 
-#### `SeqStateView` (`/api/seq/state`, `/api/seq/scene/{index}`, note/clear/length replies)
+### `SeqStateView` (`/api/seq/state`, `/api/seq/scene/{index}`, note/clear/length replies)
 
 ```json
 {
@@ -214,7 +272,7 @@ mutation cannot interleave with another webui handler.
 `playing`/`step`/deck `play_state`/`play_step` are for the requested phrase's
 live deck sequences; `playing_sequences` is the engine-global count.
 
-#### `SeqPlayheadView` (`/api/seq/playhead`)
+### `SeqPlayheadView` (`/api/seq/playhead`)
 
 ```json
 {
@@ -227,7 +285,7 @@ live deck sequences; `playing_sequences` is the engine-global count.
 }
 ```
 
-#### `SeqSceneView` (`/api/seq/scenes`)
+### `SeqSceneView` (`/api/seq/scenes`)
 
 ```json
 {"index": 0, "name": "Scene 1", "playing": false}
@@ -235,7 +293,43 @@ live deck sequences; `playing_sequences` is the engine-global count.
 
 `playing` is true when any live deck sequence in that phrase is not `STOPPED`.
 
-#### Timing object (`/api/seq/timing`)
+### Record status (`/api/seq/record`)
+
+```json
+{
+  "ok": true,
+  "recording": false,
+  "phrase": 0,
+  "chan": null,
+  "countIn": 0,
+  "quantize": 1,
+  "replace": false,
+  "recorded": 0,
+  "elapsedSecs": 0.0
+}
+```
+
+`recorded` is the number of completed notes captured in the current/last take
+(held notes are dropped on stop); `elapsedSecs` runs while recording and is
+frozen at the stop time.
+
+### Arrangement view (`/api/seq/arrangement`)
+
+```json
+{
+  "ok": true,
+  "items": [{"phrase": 0, "repeats": 2}, {"phrase": 1, "repeats": 1}],
+  "loop": false,
+  "playing": false,
+  "currentIndex": null,
+  "currentRepeat": 0
+}
+```
+
+`currentIndex` is the running item's 0-based index (`null` when stopped);
+`currentRepeat` is the 1-based cycle within the current item (0 when stopped).
+
+### Timing object (`/api/seq/timing`)
 
 ```json
 {
@@ -248,7 +342,7 @@ live deck sequences; `playing_sequences` is the engine-global count.
 }
 ```
 
-#### Existing endpoints (phrase-aware where noted)
+## Existing endpoints (phrase-aware where noted)
 
 | route | body / query | reply |
 |---|---|---|
@@ -271,12 +365,18 @@ live deck sequences; `playing_sequences` is the engine-global count.
 | `POST /api/seq/redo` | `{"phrase":u8,"chan":u8}` | `{"ok":true,"changed":bool,"view":SeqStateView}` for `phrase` |
 | `GET /api/seq/timing` | — | timing object (engine getter values) |
 | `POST /api/seq/timing` | any subset of the timing fields | full timing object read back from the engine |
+| `GET /api/seq/record` | — | record status object |
+| `POST /api/seq/record` | `{"action":"start"\|"stop"\|"cancel", ...}` | status object; `stop` also returns `recorded`, `phrase`, `channels`, `view` |
+| `GET /api/seq/arrangement` | — | arrangement view |
+| `POST /api/seq/arrangement` | `{"items":[{"phrase":u8,"repeats":1..32},...],"loop"?:bool}` | arrangement view (playing false) |
+| `POST /api/seq/arrangement/play` | empty or `{}` | arrangement view (`playing:true`, `currentIndex:0`) |
+| `POST /api/seq/arrangement/stop` | empty or `{}` | arrangement view (playing false) |
 
 Mutation replies are computed after the change (fresh engine state).
 
-### Endpoint details and decisions
+## Endpoint details and decisions
 
-#### `GET /api/seq/playhead?phrase=N`
+### `GET /api/seq/playhead?phrase=N`
 
 **Chosen route:** query parameter `phrase` on the existing `/api/seq/playhead`
 (default 0; the no-query route is unchanged and takes the cheap scalar-only
@@ -285,7 +385,7 @@ path without `getState()`).  For `phrase > 0` existence is probed cheaply via
 answers 400.  The UI can poll `GET /api/seq/playhead?phrase=<selected>` while
 playing.
 
-#### `POST /api/seq/scene/add {"name"?:string}`
+### `POST /api/seq/scene/add {"name"?:string}`
 
 * Appends at `newIndex = current phrase count` via `insertPhrase(0, newIndex)`
   (verified: `insertPhrase` appends when `phrase == count`).
@@ -298,7 +398,7 @@ playing.
 * Max 16 phrase rows; add at 16 → 400.
 * Reply: scenes list plus `"scene": newIndex`.
 
-#### `POST /api/seq/scene/duplicate {"index":u8,"name"?:string}`
+### `POST /api/seq/scene/duplicate {"index":u8,"name"?:string}`
 
 * Max 16 phrases → 400; invalid source → 400.
 * **Engine placement finding:** libzynseq's `duplicatePhrase(0, source)`
@@ -322,7 +422,7 @@ playing.
 * Reply: scenes list plus `"scene": newIndex` (the index where the copy row
   landed).
 
-#### `POST /api/seq/scene/remove {"index":u8}`
+### `POST /api/seq/scene/remove {"index":u8}`
 
 * Index 0 is rejected with 400 (default scene cannot be removed); invalid index
   → 400.
@@ -334,13 +434,13 @@ playing.
   removed row, or decrements if it was after it.
 * Reply: `{"ok":true,"scenes":[...]}`.
 
-#### `POST /api/seq/scene/rename {"index":u8,"name":string}`
+### `POST /api/seq/scene/rename {"index":u8,"name":string}`
 
 Validates index and name (trimmed, 1..64 chars, required string; invalid → 400),
 stores the name in metadata (native engine phrase names are left untouched:
 names are web-UI product metadata) and returns `{"ok":true,"scenes":[...]}`.
 
-#### `POST /api/seq/scene/play {"index":u8}`
+### `POST /api/seq/scene/play {"index":u8}`
 
 * Stops/resets playing deck sequences across all known phrases for live deck
   channels, sets every live deck sequence in `index` to `PLAYING` at position 0
@@ -350,14 +450,14 @@ names are web-UI product metadata) and returns `{"ok":true,"scenes":[...]}`.
 * Returns the `SeqStateView` for `index` (same shape as
   `/api/seq/scene/{index}`).
 
-#### `POST /api/seq/scene/stop`
+### `POST /api/seq/scene/stop`
 
 Stops all playing deck sequences across all known phrases for live deck
 channels and calls `transportStop(TRANSPORT_CLIENT_WEBUI)`.  Returns
 `{"ok":true,"view":SeqStateView}` for the active (last-launched) phrase, whose
 `playing` is false.
 
-#### `POST /api/seq/undo` / `POST /api/seq/redo` `{"phrase":u8,"chan":u8}`
+### `POST /api/seq/undo` / `POST /api/seq/redo` `{"phrase":u8,"chan":u8}`
 
 * Both fields are required; `chan` must be 0..15 and `phrase` must exist
   (400 otherwise).
@@ -375,7 +475,7 @@ channels and calls `transportStop(TRANSPORT_CLIENT_WEBUI)`.  Returns
 * Returns `{"ok":true,"changed":<bool from engine>,"view":SeqStateView}` for
   `phrase`.
 
-#### `GET /api/seq/timing` / `POST /api/seq/timing`
+### `GET /api/seq/timing` / `POST /api/seq/timing`
 
 **Engine finding:** metronome mode/volume are engine-global, but swing
 amount/div and quantize are stored **per pattern** and read/write only the
@@ -403,13 +503,105 @@ numbers must be finite):
 Unknown JSON keys are ignored; an empty body or `{}` reads back current
 values.
 
-#### Scene metadata file
+## Recording (server-side MIDI capture)
+
+`POST /api/seq/record` starts a take into a scene row without browser-scheduled
+notes:
+
+* `action:"start"` fields (all optional): `phrase` (u8, default 0; validated
+  against the engine phrase count), `chan` (0..15, default no channel filter),
+  `countIn` (0..4 bars, default 0), `quantize` (grid in engine steps; one of
+  `1, 2, 3, 4, 6, 8, 16`, default 1 = 1/16 step), `replace` (bool, default
+  false = overdub).  Invalid fields, an already active recording, or no live
+  decks answer a JSON 400.  Start launches the selected scene from position 0
+  through the same logic as `/api/seq/scene/play` (resets other lanes,
+  transport, persists `active`), snapshots the scene's tempo/step shapes from
+  the returned `SeqStateView` and arms capture with `started_at = Instant::now()`;
+  count-in and quantize timestamps are measured from that instant.
+* Capture is RT-safe: `jack::process_callback` copies every channel message
+  actually written to `midi_out` (queued `/ws/midi` notes and realtime-routed
+  hardware/Launchpad transformed notes) into a lock-free 2048-entry queue only
+  while recording.  Raw `state.tap_tx` hardware events are parsed as a fallback
+  when the capture has no transforming `RouteRule` (0..15 deck channel) and is
+  not a Launchpad; routed/Launchpad captures are skipped there to avoid
+  duplicates.  SysEx and `dev_out` traffic are never captured.
+* The background task drains the queue at ~5 ms and stamps `Instant::now()`
+  when observed.  Only Note-On (velocity > 0), Note-Off (including Note-On
+  velocity 0), and CC 120/123 (clears held notes for that channel) are used;
+  other messages are ignored.  Events before `countIn * bpb * 60 / tempo`
+  seconds are ignored.  On note-off the note is quantized with
+  `round(raw_step / quantize) * quantize`, wrapped modulo the lane's steps,
+  and its duration is `(off - on) / step_secs` clamped to `1..=lane_steps`.
+  Events are filtered to the live deck channels (and `chan` when given).
+* `action:"stop"` finalizes completed notes grouped by channel.  For each
+  channel with notes it ensures the deck pattern exists, then sends one ordered
+  bridge batch: `selectPattern(pattern)`, optional `clearPattern(pattern)` when
+  `replace` is true, `addNote(step, note, velocity, duration, 0.0)` for every
+  note (deduplicated/sorted by channel, step, note), and
+  `savePatternSnapshot()` so undo/redo sees the whole take.  `addNote` replies
+  are verified.  Reply: `{"ok":true,"recorded":u16,"phrase":u8,
+  "channels":[u8...],"view":SeqStateView}` plus the status fields.  The
+  recorder is disarmed before finalization, so a finalization error clears
+  recording state and surfaces 502/503.  When idle, stop is idempotent and
+  answers `recorded:0`, `channels:[]`, `view:null`.  Stop leaves transport
+  playing; stop it with the normal Play/Stop/scene-stop route.
+* `action:"cancel"` discards the take and clears recording state
+  (idempotent), returning the status object.
+* `POST /api/seq/transport` with `stop`/`toggle`, and
+  `POST /api/seq/scene/{play,stop,remove}`, cancel any active take first so
+  changing/stopping scenes cannot leave stale capture armed.
+* Malformed JSON / unknown action / invalid fields answer the JSON 400 shape;
+  bridge failures keep the 502/503 mapping.
+
+## Song arrangement
+
+`/api/seq/arrangement*` plays a persisted chain of scenes:
+
+* Persistence: optional `"arrangement":[{"phrase":u8,"repeats":u8}]` (max 32
+  items, repeats `1..=32`) and `"arrangementLoop":bool` in `webui-seq.json`.
+  Older documents without the fields parse as empty/false.  Scene metadata
+  writes and arrangement writes share a read-modify-write helper under a
+  serialization lock, so neither clobbers the other; atomic write + `.bak` are
+  unchanged.  `loop` omitted on POST defaults to `false`.
+* `POST /api/seq/arrangement` validates every item's `phrase` against the
+  current engine phrase count, aborts any running arrangement, persists the
+  chain and returns the idle view.  Empty `items` clears the arrangement.
+* `POST /api/seq/arrangement/play` requires a non-empty valid chain, aborts
+  the old runner, starts item 0's scene from 0 through the shared scene-play
+  logic and spawns a bounded runner task.  The cycle duration is computed from
+  the current tempo and the phrase's first deck lane:
+  `steps / steps_per_beat * 60 / bpm`, falling back to 4 beats when the lane
+  shape is unavailable.  At the end of an item's `repeats` cycles the runner
+  launches the next phrase; after the last item it either loops to item 0
+  (`loop:true`) or stops playback (`seq_scenes::stop`, `playing:false`).
+  While waiting it probes the current phrase's live deck `getPlayState` (one
+  ordered batch every ~200 ms; `getPlayingSequences()` is the fallback when
+  there are no live decks) after a short startup grace, and finishes with
+  `playing:false` if every lane was stopped externally or the bridge fails.  `/stop`, a new
+  `/play`, a `POST /api/seq/arrangement` update, and task abort all cancel the
+  previous runner cleanly.  The reply is returned immediately with
+  `playing:true`, `currentIndex:0`, `currentRepeat:1`.
+* `POST /api/seq/arrangement/stop` aborts the runner, stops playback through
+  `seq_scenes::stop_playback` (stops deck lanes + `transportStop`), clears
+  runtime status and returns the idle view.
+* Runtime playback status (`playing`/`currentIndex`/`currentRepeat`) is
+  in-memory only; items and loop come from the metadata file.  In the web UI
+  arrangement editing (add/remove/move/scene/repeats/loop) is disabled while
+  the arrangement is playing (or an edit request is pending); stop first to
+  edit.
+
+## Scene metadata file
 
 `/zynthian/zynthian-my-data/webui-seq.json` (env override `WEBUI_SEQ_FILE` for
 tests; path read at request time):
 
 ```json
-{"names": ["Scene 1", "Verse"], "active": 1}
+{
+  "names": ["Scene 1", "Verse"],
+  "active": 1,
+  "arrangement": [{"phrase": 0, "repeats": 2}, {"phrase": 1, "repeats": 1}],
+  "arrangementLoop": false
+}
 ```
 
 * `names` is indexed by phrase index; missing/short entries resolve to
@@ -417,6 +609,9 @@ tests; path read at request time):
   ignored.  Stored names are trimmed to 64 characters on read.
 * `active` is the last launched/selected phrase index, clamped to the phrase
   count (default 0 when missing/invalid).
+* `arrangement` and `arrangementLoop` are optional song-arrangement metadata
+  (max 32 items, repeats `1..=32`); older files without them read as empty and
+  false, and every scene mutation preserves both fields.
 * Writes are atomic (`<name>.tmp` + rename) and keep the previous valid
   document as `<name>.bak`; a corrupt main file falls back to `.bak`, then to
   defaults.  A corrupt file never clobbers a good `.bak`.
@@ -424,7 +619,7 @@ tests; path read at request time):
   contents; the metadata file stores product names/active index only.  Native
   phrase names (`getState().scenes[0].phrases[i].name`) are not modified.
 
-#### Engine notes (verified against box libzynseq)
+## Engine notes (verified against box libzynseq)
 
 * `reset()` creates 8 default phrases; pattern ids 1..128 for phrases 0..7
   (pattern 0 is a dummy); `insertPhrase` allocates 16 new patterns per call.
@@ -436,179 +631,3 @@ tests; path read at request time):
   appear in `tracks[].patns` mapping under their phrase/sequence).
 * `setSequenceName(0, phrase, 32, name)` can set the native phrase name if
   native naming is ever wanted; the web API keeps names metadata-only.
-
-## Setlist
-
-Persistent performance setlist of snapshots and ZS3 states stored on the box at
-`/zynthian/zynthian-my-data/webui-setlist.json` (max 128 items; missing/corrupt file
-degrades to an empty list; writes are atomic `.tmp`+rename with a `.bak` copy). The
-browser is not the source of truth. Item shape:
-
-```json
-{
-  "items": [
-    { "id": "sl-1", "kind": "snapshot", "snapshot": "song.zss", "title": "song" },
-    { "id": "sl-2", "kind": "zs3", "snapshot": "song.zss", "zs3Id": "zs3-1", "title": "Verse" }
-  ],
-  "activeId": null
-}
-```
-
-Every reply is `{"ok": true, ...}` with the full view `{items, activeId, available}`
-where `available` is the best-effort snapshot/ZS3 catalogue `{snapshots, current, zs3}`
-(empty if the driver is unreachable). Loading reuses the snapshot/ZS3 ctrldev path and
-timeouts.
-
-| Route | Body | Extra reply fields |
-|---|---|---|
-| `GET /api/setlist` | — | view |
-| `POST /api/setlist/add` | `{"kind":"snapshot","snapshot":"song.zss"}` or `{"kind":"zs3","zs3Id":"zs3-1"}` | `item` |
-| `POST /api/setlist/remove` | `{"id":"sl-1"}` | `item` |
-| `POST /api/setlist/move` | `{"id":"sl-1","delta":-1}` (`delta` ±1) | `item` |
-| `POST /api/setlist/load` | `{"id":"sl-1"}` | `item`, `changed:true`, `snapshot` |
-| `POST /api/setlist/next` / `prev` | — | `item`, `changed`, optional `snapshot` |
-
-Errors: `400` validation/unknown snapshot, `404` unknown item, `502` ctrldev failure,
-`504` driver timeout, `500` local persistence failure.
-
-## Snapshots and ZS3
-
-These routes relay to the ctrldev driver inside the Zynthian UI. Success replies are JSON
-with `ok: true`; errors are `400` (validation/unknown/overwrite), `502` (driver failure)
-or `504` (timeout). Full snapshots persist chains, engines, mixer and the zynseq pattern;
-ZS3 stores/loads sub-states of the current snapshot (ZS3 does not cover zynseq).
-
-### `GET /api/snapshots`
-
-Returns the snapshot list, current snapshot and ZS3 list:
-
-```json
-{
-  "ok": true,
-  "snapshots": ["000-Factory", "song.zss"],
-  "current": "song.zss",
-  "zs3": [{ "id": "zs3-0", "title": "Verse", "index": 0 }],
-  "current_zs3": null
-}
-```
-
-### `POST /api/snapshots/save`
-
-`{"name": "song.zss", "overwrite": false}`. Names are strict basenames matching
-`[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}\.zss`; path separators and traversal are rejected.
-Returns the snapshot view plus `saved`.
-
-### `POST /api/snapshots/load`
-
-`{"name": "song.zss"}` (or a listed `dir/name.zss`). Returns the view plus `loaded`.
-`load` has the longest timeout (~30 s) because restoring rebuilds chains and engines.
-
-### `POST /api/zs3/save`
-
-`{"title": "Chorus"}` (title optional). Returns the view plus `saved_zs3`, `title`, `index`.
-
-### `POST /api/zs3/load`
-
-`{"id": "zs3-1"}`. Returns the view plus `loaded_zs3` and `changed`.
-
-### `POST /api/zs3/next` / `POST /api/zs3/prev`
-
-No body. Steps through saved ZS3s; returns the view plus `changed` and an optional
-`message` at the ends.
-
-## Launchpad mirror
-
-### `GET /api/lp/state`
-
-Returns the Rust Launchpad surface state: connection/device info, mode (`stepper`,
-`notes`, `roll`, `setlist`), mixer function, armed deck/channel, scale/root/octave, pad
-page, playhead, setlist page/active item/items, and the 64+8+8 LED palette values. This is
-the source of truth for the browser pads view.
-
-**Setlist mode:** hold the top-row **Session** button (`t=4`) for at least 500 ms and
-release (the action endpoint mirrors it with `{"action":"set","padMode":"setlist"}`). The
-8×8 grid maps slots `page*64 + i` (pages 0 and 1); top ▲/▼ change `setlistPage`, ◄/► run
-setlist previous/next, and the right-column mixer buttons are ignored while in setlist
-mode. A pad release recalls that item through the shared setlist loader.
-
-### `POST /api/lp/action`
-
-Mirrors hardware actions on the state machine; returns the updated view.
-
-| Action | Body |
-|---|---|
-| top row button | `{"action":"top","t": 4}` (`4=Session`, `5=Note`, `6=Custom`, `7=Capture`; `0..3` navigation) |
-| right column button | `{"action":"right","q": 7}` (`0=Record Arm` … `7=Volume` in bottom-to-top order) |
-| pad press/release | `{"action":"pad","i": 0, "on": true, "vel": 100}` (`i` = `row*8+col`, 0 = bottom-left) |
-| settings | `{"action":"set","padMode":"stepper","mixFn":"none","armedChan":0,"root":0,"scale":"major","octave":3,"padPage":0,"rollBase":48,"setlistPage":0}` |
-
-Only the fields present in a `set` action are changed. Settings persist to
-`webui-launchpad.json`.
-
-## WebSockets
-
-### `/ws/midi` — binary MIDI bridge
-
-Browser → server frames are binary with a one-byte opcode followed by payload:
-
-| First byte | Payload | Effect |
-|---|---|---|
-| `0x01` | MIDI bytes | Send to the synth/router (`webui:midi_out`) |
-| `0x02` | MIDI bytes | Send to hardware MIDI devices |
-| `0x03` | — | Panic: all-notes-off + all-sound-off on all 16 channels |
-| `0x04` | SysEx bytes | Send SysEx to hardware devices |
-
-Text frames containing `panic` (case-insensitive) also trigger panic.
-
-Server → browser binary frames:
-
-```text
-0x10 <device-index:u8> <midi bytes...>
-```
-
-A tapped hardware MIDI input event, tagged with the JACK capture index. When the browser
-disconnects, the server sends panic to synths/devices to avoid stuck notes.
-
-### `/ws/audio` — master-bus monitor
-
-Binary frames contain one block of the box's master bus as 48 kHz stereo 16-bit PCM.
-Wire layout (little-endian):
-
-```text
-seq   : u32   monotonic block sequence
-frames: u16   sample frames in this block (at most 512)
-flags : u16   bit 0 = stereo
-data  : i16[frames * 2]  interleaved L,R samples (full-scale ±32767)
-```
-
-The browser resamples the 48 kHz stream to the audio device's rate in the worklet. The
-server tracks `audio_listeners` and only taps JACK while a monitor client is connected.
-
-### `/ws/vnc` — built-in VNC proxy
-
-WebSocket carrying an RFB 3.8 stream to the browser. The server authenticates to x11vnc
-using `VNC_PASS` and presents an unauthenticated RFB stream to the browser. If
-`VNC_PASS` is not configured, the first message is:
-
-```json
-{"vnc_error": "VNC_PASS is not configured"}
-```
-
-The browser client (`web/vnc.ts`) implements the minimal RFB 3.8 subset (Raw, CopyRect,
-pointer/key events).
-
-## Error and status reference
-
-| Endpoint family | 400 | 404 | 500 | 502 | 503 | 504 |
-|---|---|---|---|---|---|---|
-| `/api/seq/*` | validation error | — | scene metadata file failure | bridge/engine RPC error | bridge unavailable | — |
-| `/api/setlist/*` | validation/unknown snapshot | unknown item | local persistence failure | ctrldev failure | — | driver timeout |
-| `/api/snapshots/*`, `/api/zs3/*` | validation/unknown/overwrite | — | — | ctrldev failure | — | driver timeout |
-| `/api/cmd` | never rejects malformed JSON gracefully | — | — | — | returns `sent:false` if bridge unavailable | — |
-| `/api/health`, `/api/panic` | — | — | — | — | — | — |
-
-`GET /api/health` always answers HTTP 200 with per-check levels; a failed probe is a
-`fail`/`warn` check, not an HTTP error.
-
-Malformed JSON request bodies are rejected by the router with HTTP 400/422 depending on
-the extractor; clients should always send `Content-Type: application/json`.

@@ -31,6 +31,19 @@ import { sheetNode } from "./view/sheets.js"
 import { browserOverlayNode, healthOverlayNode, setlistOverlayNode, snapshotOverlayNode } from "./view/overlays.js"
 import { mixerOverlayNode } from "./view/mixer.js"
 
+// Shown at the very top of the shell while the browser reports no network:
+// the cached app shell stays usable and the banner clears itself (with a state
+// refresh) when the box is reachable again.
+const offlineBannerNode = (h: Html.H<AppMessage>, model: AppModel) =>
+  model.online
+    ? null
+    : h
+        .div()
+        .id("offline-banner")
+        .class("offline-banner")
+        .attrs({ role: "status", "aria-live": "polite" })
+        .children("offline — showing cached app; will reconnect when the box is reachable")
+
 const pollStream = <R>(
   interval: Duration.Duration,
   effect: Effect.Effect<AppMessage, never, R>,
@@ -80,6 +93,26 @@ const seqPlayheadPoll = (phrase: number) =>
     )
   })
 
+const seqRecordPoll = Effect.gen(function*() {
+  const api = yield* Api
+  return yield* api.seqRecord.pipe(
+    Effect.match({
+      onSuccess: (status) => AppMessage.SeqRecordFetched({ status }),
+      onFailure: (e) => AppMessage.SeqRecordFailed({ message: e.message }),
+    }),
+  )
+})
+
+const seqArrangementPoll = Effect.gen(function*() {
+  const api = yield* Api
+  return yield* api.seqArrangement.pipe(
+    Effect.match({
+      onSuccess: (view) => AppMessage.SeqArrangementPolled({ view }),
+      onFailure: (e) => AppMessage.SeqArrangementPollFailed({ message: e.message }),
+    }),
+  )
+})
+
 const midiStream = Stream.unwrap(
   Effect.gen(function*() {
     const midi = yield* Midi
@@ -125,6 +158,13 @@ const fullscreenStream = Stream.unwrap(
   }),
 )
 
+const onlineStream = Stream.unwrap(
+  Effect.gen(function*() {
+    const platform = yield* Platform
+    return platform.onlineEvents.pipe(Stream.map((online) => AppMessage.OnlineChanged({ online })))
+  }),
+)
+
 const mediaDeviceStream = Stream.unwrap(
   Effect.gen(function*() {
     const platform = yield* Platform
@@ -166,6 +206,7 @@ export const AppNoDeps = Html.component({
       Subscription.make("midi", midiStream),
       Subscription.make("monitor", monitorStream),
       Subscription.make("platform-history", historyStream),
+      Subscription.make("platform-online", onlineStream),
       Subscription.make("platform-fullscreen", fullscreenStream),
       Subscription.make("platform-media-devices", mediaDeviceStream),
       HtmlSubscription.onWindow("resize", ({ width, height }) =>
@@ -194,6 +235,14 @@ export const AppNoDeps = Html.component({
         ),
       )
     }
+    if (model.seq.record.recording && model.seq.record.pending === 0) {
+      subs.push(Subscription.make("poll-seq-record", pollStream(Duration.millis(900), seqRecordPoll)))
+    }
+    if (model.seq.arrangement.playing && model.seq.arrangement.pending === 0) {
+      subs.push(
+        Subscription.make("poll-seq-arrangement", pollStream(Duration.millis(800), seqArrangementPoll)),
+      )
+    }
     if (model.seqClearArmed) {
       subs.push(
         Subscription.make(
@@ -215,6 +264,7 @@ export const AppNoDeps = Html.component({
         minHeight: "0",
       })
       .children(
+        offlineBannerNode(h, model),
         mobileHeaderNode(h, model),
         mobileNavNode(h, model),
         topbarNode(h, model),

@@ -59,6 +59,7 @@ export class Platform extends Context.Service<
   Platform,
   {
     readonly historyEvents: Stream.Stream<{ hash: string; historySheet: SheetKind | null; from: string | null }>
+    readonly onlineEvents: Stream.Stream<boolean>
     readonly fullscreenEvents: Stream.Stream<boolean>
     readonly mediaDeviceEvents: Stream.Stream<void>
     readonly pushHistory: (write: HistoryWrite) => Effect.Effect<void>
@@ -69,6 +70,10 @@ export class Platform extends Context.Service<
       import("../domain/model.js").AudioOutputsState
     >
     readonly persist: (key: PrefKey, value: string) => Effect.Effect<void>
+    /** Text + name of the file picked in an `<input type="file">` (null: none). */
+    readonly readFileInput: (
+      elementId: string,
+    ) => Effect.Effect<{ readonly name: string; readonly text: string } | null, PlatformError>
   }
 >()("zynthian/Platform") {
   static readonly layer = Layer.sync(Platform, () => {
@@ -76,6 +81,11 @@ export class Platform extends Context.Service<
       () => (typeof window === "undefined" ? null : window),
       ["popstate", "hashchange"],
       readLocation,
+    )
+    const onlineEvents = eventStream(
+      () => (typeof window === "undefined" ? null : window),
+      ["online", "offline"],
+      () => (typeof navigator === "undefined" ? true : navigator.onLine),
     )
     const fullscreenEvents = eventStream(
       () => (typeof document === "undefined" ? null : document),
@@ -159,8 +169,27 @@ export class Platform extends Context.Service<
       }
     })
 
+    const readFileInput = (
+      elementId: string,
+    ): Effect.Effect<{ readonly name: string; readonly text: string } | null, PlatformError> =>
+      Effect.tryPromise({
+        try: async () => {
+          const input = document.getElementById(elementId)
+          if (!(input instanceof HTMLInputElement)) return null
+          const file = input.files?.[0]
+          if (file === undefined) return null
+          const text = await file.text()
+          return { name: file.name, text }
+        },
+        catch: (cause) =>
+          new PlatformError({
+            message: cause instanceof Error ? cause.message : "could not read the chosen file",
+          }),
+      })
+
     return Platform.of({
       historyEvents,
+      onlineEvents,
       fullscreenEvents,
       mediaDeviceEvents,
       pushHistory: (w) => write("push", w),
@@ -176,6 +205,7 @@ export class Platform extends Context.Service<
             /* storage unavailable (private mode/quota) */
           }
         }),
+      readFileInput,
     })
   })
 }

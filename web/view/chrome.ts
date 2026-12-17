@@ -123,6 +123,7 @@ export const mobileNavNode = (h: H, model: AppModel) => {
 export const topbarNode = (h: H, model: AppModel) => {
   const devices = physicalDevices(model)
   const state = model.monitorState
+  const seqActive = routeTab(routeOfHash(model.location.hash)) === "seq"
   const visibleStatusClass = model.status.tone === "ok" ? "ok" : model.status.tone === "err" ? "err" : ""
   const healthButton = healthButtonOf(model.health)
   const outputs = model.audioOutputs
@@ -196,10 +197,10 @@ export const topbarNode = (h: H, model: AppModel) => {
       .children("mixer"),
     h.button
       .id("seq-btn")
-      .class("btn")
-      .attrs({ type: "button", title: "step sequencer" })
-      .on("click", () => AppMessage.ClickedSeqCollapseButton())
-      .children("steps"),
+      .class("btn", seqActive && "on")
+      .attrs({ type: "button", title: "sequence" })
+      .on("click", () => AppMessage.ClickedNavTab({ tab: seqActive ? "play" : "seq" }))
+      .children("sequence"),
     h.button
       .id("snap-btn")
       .class("btn")

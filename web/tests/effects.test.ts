@@ -10,7 +10,7 @@ import {
 } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import type { CoreCmd, LpActionPayload, SeqRequest } from "../domain/commands.js"
-import { Api, ApiError, type SetRouteBody } from "../services/api.js"
+import { Api, ApiError, type FavoriteInput, type SetRouteBody } from "../services/api.js"
 import { Platform, PlatformError } from "../services/platform.js"
 import { Midi, type MidiEvent } from "../services/midi.js"
 import {
@@ -29,7 +29,16 @@ import {
   type CoreServices,
 } from "../services/execute.js"
 import { normalizeSetlistReply, normalizeSnapReply, type NormalizedSnapReply } from "../core/normalize.js"
-import { baseModel, bootstrappedMsg, healthReportFixture, seqScenesFixture, seqStateFixture, seqTimingFixture } from "./fixtures.js"
+import {
+  baseModel,
+  bootstrappedMsg,
+  healthReportFixture,
+  seqArrangementViewFixture,
+  seqRecordStatusFixture,
+  seqScenesFixture,
+  seqStateFixture,
+  seqTimingFixture,
+} from "./fixtures.js"
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -55,8 +64,18 @@ interface FakeApiState {
   ) => ReturnType<Api["Service"]["seqHistory"]>
   readonly seqTiming: () => ReturnType<Api["Service"]["seqTiming"]>
   readonly seqSetTiming: (body: Readonly<Record<string, number>>) => ReturnType<Api["Service"]["seqSetTiming"]>
+  readonly seqRecord: () => ReturnType<Api["Service"]["seqRecord"]>
+  readonly seqRecordPost: (body: Readonly<Record<string, unknown>>) => ReturnType<Api["Service"]["seqRecordPost"]>
+  readonly seqArrangement: () => ReturnType<Api["Service"]["seqArrangement"]>
+  readonly seqArrangementPost: (
+    path: string,
+    body: unknown,
+  ) => ReturnType<Api["Service"]["seqArrangementPost"]>
   readonly routes: () => ReturnType<Api["Service"]["routes"]>
   readonly setRoutes: (body: SetRouteBody) => ReturnType<Api["Service"]["setRoutes"]>
+  readonly favorites: () => ReturnType<Api["Service"]["favorites"]>
+  readonly toggleFavorite: (input: FavoriteInput) => ReturnType<Api["Service"]["toggleFavorite"]>
+  readonly recordRecent: (input: FavoriteInput) => ReturnType<Api["Service"]["recordRecent"]>
   readonly health: () => ReturnType<Api["Service"]["health"]>
   readonly panic: () => ReturnType<Api["Service"]["panic"]>
   readonly snapList: () => ReturnType<Api["Service"]["snapList"]>
@@ -126,8 +145,39 @@ const makeApi = (overrides: Partial<FakeApiState> = {}): Api["Service"] => {
     seqHistory: () => Effect.succeed({ changed: true, view: seq }),
     seqTiming: Effect.succeed(seqTimingFixture()),
     seqSetTiming: () => Effect.succeed(seqTimingFixture()),
+    seqRecord: Effect.succeed(seqRecordStatusFixture()),
+    seqRecordPost: (body) =>
+      Effect.succeed({
+        ok: true,
+        error: null,
+        status:
+          body.action === "start"
+            ? seqRecordStatusFixture({
+                recording: true,
+                phrase: Number(body.phrase ?? 0),
+                countIn: Number(body.countIn ?? 0),
+                quantize: Number(body.quantize ?? 1),
+                replace: body.replace === true,
+              })
+            : seqRecordStatusFixture(),
+        recorded: body.action === "stop" ? 2 : 0,
+        channels: body.action === "stop" ? [0] : [],
+        view: body.action === "stop" ? seqStateFixture() : null,
+      }),
+    seqArrangement: Effect.succeed(seqArrangementViewFixture()),
+    seqArrangementPost: (path) =>
+      Effect.succeed(
+        seqArrangementViewFixture(
+          path === "/seq/arrangement/play"
+            ? { playing: true, currentIndex: 0, currentRepeat: 1 }
+            : {},
+        ),
+      ),
     routes: Effect.succeed([]),
     setRoutes: () => Effect.succeed([]),
+    favorites: Effect.succeed({ favorites: [], recents: [] }),
+    toggleFavorite: () => Effect.succeed({ favorites: [], recents: [], favorite: true }),
+    recordRecent: () => Effect.succeed({ favorites: [], recents: [] }),
     health: Effect.succeed(healthReportFixture()),
     panic: Effect.void,
     snapList: Effect.succeed({
@@ -157,6 +207,7 @@ const makePlatform = (): {
     log,
     service: Platform.of({
       historyEvents: Stream.empty,
+      onlineEvents: Stream.empty,
       fullscreenEvents: Stream.empty,
       mediaDeviceEvents: Stream.empty,
       pushHistory: (w) => record("push", w),
@@ -165,6 +216,7 @@ const makePlatform = (): {
       toggleFullscreen: Effect.succeed(true),
       listAudioOutputs: Effect.succeed({ _tag: "Ready", devices: [{ deviceId: "", label: "default" }] }),
       persist: (key, value) => record("persist", [key, value]),
+      readFileInput: (elementId) => record("readFileInput", elementId).pipe(Effect.as(null)),
     }),
   }
 }
@@ -406,7 +458,7 @@ describe("core command interpreter", () => {
     expect(failedFx).toEqual(AppMessage.FxActionFailed({ operation: "remove", deckId: 2, message: "denied" }))
   })
 
-  test("device configure writes route and follow/unroute controls", async () => {
+  test("device configure writes zones and follow/unroute controls", async () => {
     const routeBodies: unknown[] = []
     const cmdBodies: Array<Record<string, unknown>> = []
     const model = baseModel()
@@ -429,23 +481,22 @@ describe("core command interpreter", () => {
     })
     const configured = await runCore(
       executeCoreCmd({
-        _tag: "ConfigureDevice",
+        _tag: "ConfigureDeviceZones",
         deviceName: "LPK25 MIDI 1",
         capture: 1,
         zmip: 0,
-        mode: { _tag: "Deck", chan: 2 },
-        lo: 10,
-        hi: 20,
+        zones: [{ lo: 10, hi: 20, chan: 2 }],
         context: "overlay",
       }),
       { api },
     )
     expect(configured._tag).toBe("DeviceConfigured")
     if (configured._tag === "DeviceConfigured") {
+      expect(configured.mode).toEqual({ _tag: "Zones" })
       expect(configured.rules).toEqual([{ dev: 1, lo: 10, hi: 20, chan: 2 }])
       expect(configured.state?.zynthian.chains.length).toBe(4)
     }
-    expect(routeBodies).toEqual([{ dev: 1, chan: 2, lo: 10, hi: 20 }])
+    expect(routeBodies).toEqual([{ dev: 1, zones: [{ lo: 10, hi: 20, chan: 2 }] }])
     expect(cmdBodies).toEqual([
       { cmd: "unroute", zmip: 0, route: false },
       { cmd: "follow", on: false, zmip: 0 },
@@ -458,8 +509,6 @@ describe("core command interpreter", () => {
         capture: 1,
         zmip: 0,
         mode: { _tag: "Follow" },
-        lo: 0,
-        hi: 127,
         context: "page",
       }),
       { api },
@@ -477,8 +526,6 @@ describe("core command interpreter", () => {
         capture: 1,
         zmip: 0,
         mode: { _tag: "Native" },
-        lo: 0,
-        hi: 127,
         context: "overlay",
       }),
       { api },
@@ -494,13 +541,136 @@ describe("core command interpreter", () => {
         capture: 1,
         zmip: 0,
         mode: { _tag: "Native" },
-        lo: 0,
-        hi: 127,
         context: "overlay",
       }),
       { api: makeApi({ setRoutes: () => Effect.fail(new ApiError({ message: "bad route", status: 400 })) }) },
     )
     expect(failed).toEqual(AppMessage.DeviceConfigureFailed({ deviceName: "X", message: "bad route" }))
+  })
+
+  test("favorites commands fetch, toggle, record recent and choose presets", async () => {
+    const model = baseModel()
+    const favorites = [{ engine: "ZynAddSubFX", bank: "Bank A", preset: "Brass", name: "Bank A/Brass" }]
+    const recents = [{ engine: "ZynAddSubFX", bank: "Bank A", preset: "Lead", name: "Bank A/Lead" }]
+    const favoriteCalls: FavoriteInput[] = []
+    const recentCalls: FavoriteInput[] = []
+    const cmdBodies: Array<Record<string, unknown>> = []
+    const api = makeApi({
+      favorites: Effect.succeed({ favorites, recents: [] }),
+      toggleFavorite: (input) => {
+        favoriteCalls.push(input)
+        return Effect.succeed({ favorites, recents, favorite: true })
+      },
+      recordRecent: (input) => {
+        recentCalls.push(input)
+        return Effect.succeed({ favorites, recents })
+      },
+      catalog: (kind) =>
+        kind === "banks"
+          ? Effect.succeed({ engines: [], banks: [{ index: 4, name: "Bank A" }], presets: [] })
+          : Effect.succeed({ engines: [], banks: [], presets: [{ index: 7, name: "Lead" }] }),
+      cmd: (body) => {
+        cmdBodies.push({ ...body })
+        return Effect.succeed(model.z)
+      },
+    })
+    expect(await runCore(executeCoreCmd({ _tag: "FetchFavorites" }), { api })).toEqual(
+      AppMessage.FavoritesLoaded({ favorites, recents: [] }),
+    )
+    expect(
+      await runCore(
+        executeCoreCmd({
+          _tag: "ToggleFavorite",
+          engine: "ZynAddSubFX",
+          bank: "Bank A",
+          preset: "Brass",
+          name: "Bank A/Brass",
+        }),
+        { api },
+      ),
+    ).toEqual(AppMessage.FavoriteToggled({ favorite: true, favorites, recents }))
+    expect(favoriteCalls).toEqual([
+      { engine: "ZynAddSubFX", bank: "Bank A", preset: "Brass", name: "Bank A/Brass" },
+    ])
+    expect(
+      await runCore(
+        executeCoreCmd({
+          _tag: "RecordRecent",
+          engine: "ZynAddSubFX",
+          bank: "Bank A",
+          preset: "Lead",
+          name: "Bank A/Lead",
+        }),
+        { api },
+      ),
+    ).toEqual(AppMessage.RecentRecorded({ favorites, recents }))
+    expect(recentCalls).toEqual([
+      { engine: "ZynAddSubFX", bank: "Bank A", preset: "Lead", name: "Bank A/Lead" },
+    ])
+    const chosen = await runCore(
+      executeCoreCmd({
+        _tag: "ChooseFavoritePreset",
+        deckId: 2,
+        engine: "ZynAddSubFX",
+        bank: "Bank A",
+        preset: "Lead",
+        context: "compact",
+      }),
+      { api },
+    )
+    expect(chosen).toMatchObject({ _tag: "FavoritePresetChosen", context: "compact" })
+    expect(cmdBodies).toEqual([
+      { cmd: "banks", chain_id: 2 },
+      { cmd: "presets", chain_id: 2, bank: 4 },
+      { cmd: "set_preset", chain_id: 2, bank: 4, index: 7 },
+    ])
+    // A bank recorded as an index string still resolves; a missing preset fails cleanly.
+    cmdBodies.length = 0
+    const byIndex = await runCore(
+      executeCoreCmd({
+        _tag: "ChooseFavoritePreset",
+        deckId: 2,
+        engine: "ZynAddSubFX",
+        bank: "4",
+        preset: "Lead",
+        context: "overlay",
+      }),
+      { api },
+    )
+    expect(byIndex).toMatchObject({ _tag: "FavoritePresetChosen", context: "overlay" })
+    const missing = await runCore(
+      executeCoreCmd({
+        _tag: "ChooseFavoritePreset",
+        deckId: 2,
+        engine: "ZynAddSubFX",
+        bank: "Bank A",
+        preset: "Nope",
+        context: "compact",
+      }),
+      { api },
+    )
+    expect(missing._tag).toBe("FavoritePresetFailed")
+    if (missing._tag === "FavoritePresetFailed") expect(missing.message).toContain("Nope")
+    const failedApi = makeApi({
+      favorites: Effect.fail(new ApiError({ message: "down", status: null })),
+      toggleFavorite: () => Effect.fail(new ApiError({ message: "no toggle", status: null })),
+      recordRecent: () => Effect.fail(new ApiError({ message: "no recent", status: null })),
+    })
+    expect(await runCore(executeCoreCmd({ _tag: "FetchFavorites" }), { api: failedApi })).toEqual(
+      AppMessage.FavoritesLoadFailed({ message: "down" }),
+    )
+    expect(
+      await runCore(
+        executeCoreCmd({ _tag: "ToggleFavorite", engine: "E", bank: "B", preset: "P", name: "B/P" }),
+        { api: failedApi },
+      ),
+    ).toEqual(AppMessage.FavoriteToggleFailed({ message: "no toggle" }))
+    expect(
+      await runCore(
+        executeCoreCmd({ _tag: "RecordRecent", engine: "E", bank: "B", preset: "P", name: "B/P" }),
+        { api: failedApi },
+      ),
+    ).toEqual(AppMessage.RecentRecordFailed({ message: "no recent" }))
   })
 
   test("sequencer edits map to endpoints and return messages", async () => {
@@ -662,6 +832,182 @@ describe("core command interpreter", () => {
         { api: failing },
       ),
     ).toEqual(AppMessage.SeqTimingSetFailed({ message: "bad timing" }))
+  })
+
+  test("record and arrangement commands map requests, replies and failures", async () => {
+    const recordPosts: Array<Readonly<Record<string, unknown>>> = []
+    const arrangementPosts: Array<{ readonly path: string; readonly body: unknown }> = []
+    const startedStatus = seqRecordStatusFixture({
+      recording: true,
+      phrase: 1,
+      countIn: 2,
+      quantize: 8,
+      replace: true,
+    })
+    const stopView = seqStateFixture({ phrase: 1 })
+    const arrangementView = seqArrangementViewFixture({
+      items: [{ phrase: 0, repeats: 2 }],
+      loop: true,
+      playing: true,
+      currentIndex: 0,
+      currentRepeat: 1,
+    })
+    const api = makeApi({
+      seqRecord: Effect.succeed(seqRecordStatusFixture({ phrase: 1 })),
+      seqRecordPost: (body) => {
+        recordPosts.push(body)
+        const action = body.action
+        return Effect.succeed({
+          ok: true,
+          error: null,
+          status:
+            action === "start"
+              ? startedStatus
+              : seqRecordStatusFixture({ recorded: action === "stop" ? 2 : 0 }),
+          recorded: action === "stop" ? 2 : 0,
+          channels: action === "stop" ? [0] : [],
+          view: action === "stop" ? stopView : null,
+        })
+      },
+      seqArrangement: Effect.succeed(seqArrangementViewFixture({ items: [] })),
+      seqArrangementPost: (path, body) => {
+        arrangementPosts.push({ path, body })
+        return Effect.succeed(
+          path === "/seq/arrangement"
+            ? seqArrangementViewFixture({ items: [{ phrase: 0, repeats: 2 }], loop: true })
+            : arrangementView,
+        )
+      },
+    })
+
+    expect(await runCore(executeCoreCmd({ _tag: "FetchSeqRecord" }), { api })).toEqual(
+      AppMessage.SeqRecordFetched({ status: seqRecordStatusFixture({ phrase: 1 }) }),
+    )
+    expect(
+      await runCore(
+        executeCoreCmd({
+          _tag: "SeqRecordStart",
+          phrase: 1,
+          chan: null,
+          countIn: 2,
+          quantize: 8,
+          replace: true,
+        }),
+        { api },
+      ),
+    ).toEqual(AppMessage.SeqRecordStarted({ status: startedStatus }))
+    expect(
+      await runCore(executeCoreCmd({ _tag: "SeqRecordStop" }), { api }),
+    ).toEqual(
+      AppMessage.SeqRecordStopped({
+        status: seqRecordStatusFixture({ recorded: 2 }),
+        recorded: 2,
+        channels: [0],
+        view: stopView,
+      }),
+    )
+    expect(
+      await runCore(executeCoreCmd({ _tag: "SeqRecordCancel" }), { api }),
+    ).toEqual(
+      AppMessage.SeqRecordCancelled({ status: seqRecordStatusFixture({ recorded: 0 }) }),
+    )
+    expect(recordPosts).toEqual([
+      {
+        action: "start",
+        phrase: 1,
+        chan: null,
+        countIn: 2,
+        quantize: 8,
+        replace: true,
+      },
+      { action: "stop" },
+      { action: "cancel" },
+    ])
+
+    expect(await runCore(executeCoreCmd({ _tag: "FetchSeqArrangement" }), { api })).toEqual(
+      AppMessage.SeqArrangementFetched({ view: seqArrangementViewFixture({ items: [] }) }),
+    )
+    expect(
+      await runCore(
+        executeCoreCmd({
+          _tag: "SeqArrangementSave",
+          items: [{ phrase: 0, repeats: 2 }],
+          loop: true,
+        }),
+        { api },
+      ),
+    ).toEqual(
+      AppMessage.SeqArrangementSaved({
+        view: seqArrangementViewFixture({ items: [{ phrase: 0, repeats: 2 }], loop: true }),
+      }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqArrangementPlay" }), { api })).toEqual(
+      AppMessage.SeqArrangementPlayed({ view: arrangementView }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqArrangementStop" }), { api })).toEqual(
+      AppMessage.SeqArrangementStopped({ view: arrangementView }),
+    )
+    expect(arrangementPosts).toEqual([
+      { path: "/seq/arrangement", body: { items: [{ phrase: 0, repeats: 2 }], loop: true } },
+      { path: "/seq/arrangement/play", body: {} },
+      { path: "/seq/arrangement/stop", body: {} },
+    ])
+
+    const failing = makeApi({
+      seqRecord: Effect.fail(new ApiError({ message: "record down", status: 503 })),
+      seqRecordPost: () => Effect.fail(new ApiError({ message: "no live decks", status: 400 })),
+      seqArrangement: Effect.fail(new ApiError({ message: "arr down", status: 503 })),
+      seqArrangementPost: (_path, body) =>
+        Effect.fail(
+          new ApiError({
+            message: body === undefined ? "arrangement failed" : "arrangement rejected",
+            status: 400,
+          }),
+        ),
+    })
+    expect(await runCore(executeCoreCmd({ _tag: "FetchSeqRecord" }), { api: failing })).toEqual(
+      AppMessage.SeqRecordFailed({ message: "record down" }),
+    )
+    expect(
+      await runCore(
+        executeCoreCmd({
+          _tag: "SeqRecordStart",
+          phrase: 0,
+          chan: null,
+          countIn: 0,
+          quantize: 1,
+          replace: false,
+        }),
+        { api: failing },
+      ),
+    ).toEqual(AppMessage.SeqRecordActionFailed({ message: "no live decks" }))
+    expect(await runCore(executeCoreCmd({ _tag: "SeqRecordStop" }), { api: failing })).toEqual(
+      AppMessage.SeqRecordActionFailed({ message: "no live decks" }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqRecordCancel" }), { api: failing })).toEqual(
+      AppMessage.SeqRecordActionFailed({ message: "no live decks" }),
+    )
+    expect(
+      await runCore(executeCoreCmd({ _tag: "FetchSeqArrangement" }), { api: failing }),
+    ).toEqual(AppMessage.SeqArrangementActionFailed({ operation: "fetch", message: "arr down" }))
+    expect(
+      await runCore(
+        executeCoreCmd({ _tag: "SeqArrangementSave", items: [], loop: false }),
+        { api: failing },
+      ),
+    ).toEqual(
+      AppMessage.SeqArrangementActionFailed({ operation: "save", message: "arrangement rejected" }),
+    )
+    expect(
+      await runCore(executeCoreCmd({ _tag: "SeqArrangementPlay" }), { api: failing }),
+    ).toEqual(
+      AppMessage.SeqArrangementActionFailed({ operation: "play", message: "arrangement rejected" }),
+    )
+    expect(
+      await runCore(executeCoreCmd({ _tag: "SeqArrangementStop" }), { api: failing }),
+    ).toEqual(
+      AppMessage.SeqArrangementActionFailed({ operation: "stop", message: "arrangement rejected" }),
+    )
   })
 
   test("snapshot operations map replies, fallback view and errors", async () => {

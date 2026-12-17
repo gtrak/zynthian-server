@@ -4,6 +4,7 @@ import { AppMessage } from "../domain/messages.js"
 import { makeLpSet, type CoreCmd } from "../domain/commands.js"
 import { update } from "../core/update.js"
 import { hitSurface, padCenter, padGeom, topCenter } from "../core/canvas.js"
+import { mtabOfModel } from "../core/selectors.js"
 import { baseModel, bootstrappedMsg, deck, seqStateFixture } from "./fixtures.js"
 
 const tags = (cmds: ReadonlyArray<CoreCmd>) => cmds.map((c) => c._tag)
@@ -269,7 +270,7 @@ describe("compact navigation and history", () => {
     const m = compact(baseModel())
     const [sound, cmds] = step(m, AppMessage.ClickedNavTab({ tab: "sound" }))
     expect(sound.location).toEqual({ hash: "#/sound/presets", historySheet: null, from: "#/play" })
-    expect(tags(cmds)).toEqual(["HistoryPush", "LoadSoundPresets"])
+    expect(tags(cmds)).toEqual(["HistoryPush", "LoadSoundPresets", "FetchFavorites"])
     expect(sound.sound.presets._tag).toBe("Loading")
     // same tab/route is a no-op
     expect(step(sound, AppMessage.ClickedNavTab({ tab: "sound" }))).toEqual([sound, []])
@@ -306,8 +307,19 @@ describe("compact navigation and history", () => {
     const desktop = baseModel()
     const [lpHelp] = step(desktop, AppMessage.ClickedLpHelp())
     expect(lpHelp.browserOverlay._tag).toBe("LpHelp")
-    // popstate outside compact is ignored
-    expect(step(desktop, AppMessage.PlatformHistoryChanged({ snapshot: { hash: "#/seq", historySheet: null, from: null } }))).toEqual([desktop, []])
+    // desktop popstate syncs route/location and starts workspace fetches without touching overlays
+    const [jumped, jumpCmds] = step(
+      lpHelp,
+      AppMessage.PlatformHistoryChanged({ snapshot: { hash: "#/seq", historySheet: null, from: "#/play" } }),
+    )
+    expect(jumped.location).toEqual({ hash: "#/seq", historySheet: null, from: "#/play" })
+    expect(jumped.browserOverlay._tag).toBe("LpHelp")
+    expect(tags(jumpCmds)).toEqual([
+      "FetchSeqScenes",
+      "FetchSeqTiming",
+      "FetchSeqRecord",
+      "FetchSeqArrangement",
+    ])
   })
 
   test("More routes, breadcrumb back, device page fetch and popstate", () => {
@@ -527,7 +539,6 @@ describe("decks, rack, mixer, knobs", () => {
     expect(resetB.z.chains.find((c) => c.id === 2)?.mixer.balance).toBe(0)
     expect(step(m, AppMessage.ClickedMixerButton())[0].mixerOpen).toBe(true)
     expect(step(m, AppMessage.ClickedCloseMixer())[0].mixerOpen).toBe(false)
-    expect(step(m, AppMessage.ClickedSeqCollapseButton())[0].seqCollapsed).toBe(true)
   })
 })
 
@@ -590,6 +601,83 @@ describe("sequencer UI transitions", () => {
     expect(dc).toEqual([{ _tag: "SeqEdit", request: { _tag: "Clear", phrase: 0, chan: null } }])
   })
 
+  test("seq workspace route fetches scenes/timing once and close returns to play", () => {
+    const m = baseModel()
+    expect("seqCollapsed" in m).toBe(false)
+    const [entered, enterCmds] = step(m, AppMessage.ClickedNavTab({ tab: "seq" }))
+    expect(entered.location.hash).toBe("#/seq")
+    expect(entered.location.from).toBe("#/play")
+    expect(enterCmds[0]).toEqual({
+      _tag: "HistoryPush",
+      hash: "#/seq",
+      sameUrl: false,
+      historySheet: null,
+      from: "#/play",
+    })
+    expect(tags(enterCmds).filter((t) => t === "FetchSeqScenes")).toEqual(["FetchSeqScenes"])
+    expect(tags(enterCmds).filter((t) => t === "FetchSeqTiming")).toEqual(["FetchSeqTiming"])
+    expect(tags(enterCmds).filter((t) => t === "FetchSeqRecord")).toEqual(["FetchSeqRecord"])
+    expect(tags(enterCmds).filter((t) => t === "FetchSeqArrangement")).toEqual([
+      "FetchSeqArrangement",
+    ])
+    // close/back for the workspace pushes #/play like normal navigation
+    const loaded: AppModel = {
+      ...entered,
+      seq: {
+        ...entered.seq,
+        scenesLoaded: true,
+        timingLoaded: true,
+        arrangement: { ...entered.seq.arrangement, loaded: true },
+      },
+    }
+    const [closed, closeCmds] = step(loaded, AppMessage.ClickedNavTab({ tab: "play" }))
+    expect(closed.location.hash).toBe("#/play")
+    expect(closeCmds).toEqual([
+      { _tag: "HistoryPush", hash: "#/play", sameUrl: false, historySheet: null, from: "#/seq" },
+    ])
+    // re-entering does not re-fetch already loaded scenes/timing/arrangement;
+    // the recorder status is refreshed on every entry.
+    const [reentered, reenterCmds] = step(closed, AppMessage.ClickedNavTab({ tab: "seq" }))
+    expect(reentered.location.hash).toBe("#/seq")
+    expect(tags(reenterCmds)).toEqual(["HistoryPush", "FetchSeqRecord"])
+  })
+
+  test("desktop history back/forward switches #/play ↔ #/seq and fetches scenes once", () => {
+    const m = baseModel()
+    // Browser Forward onto the route-driven desktop workspace entry opens it and fetches once.
+    const [opened, openCmds] = step(
+      m,
+      AppMessage.PlatformHistoryChanged({ snapshot: { hash: "#/seq", historySheet: null, from: "#/play" } }),
+    )
+    expect(opened.location).toEqual({ hash: "#/seq", historySheet: null, from: "#/play" })
+    expect(mtabOfModel(opened)).toBe("seq")
+    expect(tags(openCmds)).toEqual([
+      "FetchSeqScenes",
+      "FetchSeqTiming",
+      "FetchSeqRecord",
+      "FetchSeqArrangement",
+    ])
+    const loaded: AppModel = {
+      ...opened,
+      seq: { ...opened.seq, scenesLoaded: true, timingLoaded: true },
+    }
+    // Browser Back to #/play closes the workspace; Forward reopens it without refetching.
+    const [closed, closeCmds] = step(
+      loaded,
+      AppMessage.PlatformHistoryChanged({ snapshot: { hash: "#/play", historySheet: null, from: "#/seq" } }),
+    )
+    expect(closed.location).toEqual({ hash: "#/play", historySheet: null, from: "#/seq" })
+    expect(mtabOfModel(closed)).toBe("play")
+    expect(closeCmds).toEqual([])
+    const [reopened, reopenCmds] = step(
+      closed,
+      AppMessage.PlatformHistoryChanged({ snapshot: { hash: "#/seq", historySheet: null, from: "#/play" } }),
+    )
+    expect(reopened.location).toEqual({ hash: "#/seq", historySheet: null, from: "#/play" })
+    expect(mtabOfModel(reopened)).toBe("seq")
+    expect(tags(reopenCmds)).toEqual(["FetchSeqRecord", "FetchSeqArrangement"])
+  })
+
   test("seq view persists and polling/failed/completed results reconcile", () => {
     const m = baseModel()
     const [view, vc] = step(m, AppMessage.ClickedSeqView({ view: "roll" }))
@@ -640,7 +728,10 @@ describe("sound: presets, engine picker and FX", () => {
     const [bankLoaded] = step(bank, AppMessage.SoundBankLoaded({ deckId: 2, synthName: "ZynAddSubFX", bank: 1, presets: [{ index: 0, name: "Bells" }] }))
     expect(bankLoaded.sound.presets).toMatchObject({ _tag: "Ready", bank: 1, query: "le", presets: [{ index: 0, name: "Bells" }] })
     const [pick, pc] = step(m, AppMessage.ClickedSoundPreset({ index: 1 }))
-    expect(pc).toEqual([{ _tag: "ChooseSoundPreset", deckId: 2, synthName: "ZynAddSubFX", bank: 0, index: 1 }])
+    expect(pc).toEqual([
+      { _tag: "ChooseSoundPreset", deckId: 2, synthName: "ZynAddSubFX", bank: 0, index: 1 },
+      { _tag: "RecordRecent", engine: "ZynAddSubFX", bank: "Bank A", preset: "Lead", name: "Bank A/Lead" },
+    ])
     expect(step(m, AppMessage.ClickedSoundPresetPrev())[1]).toEqual([{ _tag: "PresetStep", deckId: 2, synthName: "ZynAddSubFX", step: -1 }])
     expect(step(m, AppMessage.ClickedSoundPresetNext())[1]).toEqual([{ _tag: "PresetStep", deckId: 2, synthName: "ZynAddSubFX", step: 1 }])
     const [chosen] = step(pick, AppMessage.SoundPresetChosen({ state: m.z }))
@@ -831,7 +922,7 @@ describe("snapshots and ZS3", () => {
 })
 
 describe("device routing", () => {
-  test("open routing sheets, drafts, bounds (including hi=0 fix) and configure command", () => {
+  test("open routing sheets, load a rule as one zone, edit zones and apply", () => {
     const m = baseModel()
     const [info] = step(m, AppMessage.ClickedDeviceChip({ name: "Launchpad X LPX DAW" }))
     expect(info.browserOverlay).toEqual({ _tag: "DeviceInfo", name: "Launchpad X LPX DAW" })
@@ -841,25 +932,88 @@ describe("device routing", () => {
     expect(c1).toEqual([{ _tag: "FetchRoutes" }])
     const [loaded] = step(route, AppMessage.RoutesLoaded({ rules: [{ dev: 1, lo: 36, hi: 60, chan: 1 }] }))
     expect(loaded.routes._tag).toBe("Ready")
-    const [lo] = step(loaded, AppMessage.UpdatedRouteLo({ dev: 1, value: "0" }))
-    const [hi] = step(lo, AppMessage.UpdatedRouteHi({ dev: 1, value: "0" }))
-    expect(hi.routeDrafts).toEqual([{ dev: 1, lo: "0", hi: "0" }])
-    const [mode, c2] = step(hi, AppMessage.SelectedDeviceRouteMode({ deviceName: "LPK25 MIDI 1", capture: 1, zmip: 0, mode: { _tag: "Deck", chan: 2 } }))
-    expect(c2).toEqual([{
+    expect(loaded.routeDrafts).toEqual([{ dev: 1, zones: [{ lo: "36", hi: "60", chan: 1 }] }])
+    // Existing single rule is editable as one zone; hi=0 is valid.
+    const [lo] = step(loaded, AppMessage.UpdatedRouteLo({ dev: 1, zone: 0, value: "0" }))
+    const [hi] = step(lo, AppMessage.UpdatedRouteHi({ dev: 1, zone: 0, value: "0" }))
+    expect(hi.routeDrafts).toEqual([{ dev: 1, zones: [{ lo: "0", hi: "0", chan: 1 }] }])
+    const [apply, ac] = step(hi, AppMessage.ClickedRouteApply({ deviceName: "LPK25 MIDI 1", capture: 1, zmip: 0 }))
+    expect(ac).toEqual([{
+      _tag: "ConfigureDeviceZones",
+      deviceName: "LPK25 MIDI 1",
+      capture: 1,
+      zmip: 0,
+      zones: [{ lo: 0, hi: 0, chan: 1 }],
+      context: "overlay",
+    }])
+    expect(apply.routeDraftError).toBeNull()
+    // Add a second zone, edit its range and target deck, then remove it.
+    const [added] = step(hi, AppMessage.ClickedRouteAddZone({ dev: 1 }))
+    expect(added.routeDrafts[0]?.zones).toHaveLength(2)
+    const [z1lo] = step(added, AppMessage.UpdatedRouteLo({ dev: 1, zone: 1, value: "61" }))
+    const [z1hi] = step(z1lo, AppMessage.UpdatedRouteHi({ dev: 1, zone: 1, value: "127" }))
+    const [z1deck] = step(z1hi, AppMessage.SelectedRouteZoneDeck({ dev: 1, zone: 1, chan: 2 }))
+    expect(z1deck.routeDrafts[0]?.zones[1]).toEqual({ lo: "61", hi: "127", chan: 2 })
+    const [removed] = step(z1deck, AppMessage.ClickedRouteRemoveZone({ dev: 1, zone: 1 }))
+    expect(removed.routeDrafts[0]?.zones).toEqual([{ lo: "0", hi: "0", chan: 1 }])
+    // The last zone cannot be removed.
+    expect(step(removed, AppMessage.ClickedRouteRemoveZone({ dev: 1, zone: 0 }))[0].routeDrafts).toEqual(removed.routeDrafts)
+    // Cap at 8 zones.
+    let capped = added
+    for (let i = 0; i < 10; i++) capped = step(capped, AppMessage.ClickedRouteAddZone({ dev: 1 }))[0]
+    expect(capped.routeDrafts[0]?.zones).toHaveLength(8)
+  })
+
+  test("mode switches, zone validation errors and compact page context", () => {
+    const loaded: AppModel = {
+      ...baseModel(),
+      routes: { _tag: "Ready", rules: [{ dev: 1, lo: 36, hi: 60, chan: 1 }] },
+      routeDrafts: [{ dev: 1, zones: [{ lo: "36", hi: "60", chan: 1 }] }],
+    }
+    const compactPage: AppModel = compact({ ...loaded, routeDrafts: [], browserOverlay: { _tag: "Closed" } }, "#/more/device/LPK25%20MIDI")
+    // Selecting zones creates a default draft from the loaded rules.
+    const [zonesMode, zc] = step(compactPage, AppMessage.SelectedDeviceRouteMode({ deviceName: "LPK25 MIDI 1", capture: 1, zmip: 0, mode: { _tag: "Zones" } }))
+    expect(zc).toEqual([])
+    expect(zonesMode.routeDrafts).toEqual([{ dev: 1, zones: [{ lo: "36", hi: "60", chan: 1 }] }])
+    // A capture with no rules gets one default full-range zone on the first deck channel.
+    const [fresh] = step(compactPage, AppMessage.SelectedDeviceRouteMode({ deviceName: "LPK25 MIDI 1", capture: 4, zmip: 0, mode: { _tag: "Zones" } }))
+    expect(fresh.routeDrafts).toEqual([{ dev: 4, zones: [{ lo: "0", hi: "127", chan: 0 }] }])
+    // Follow/Native configure immediately with compact page context.
+    const [pageMode, c3] = step(compactPage, AppMessage.SelectedDeviceRouteMode({ deviceName: "LPK25 MIDI 1", capture: 1, zmip: 0, mode: { _tag: "Follow" } }))
+    expect(c3).toEqual([{
       _tag: "ConfigureDevice",
       deviceName: "LPK25 MIDI 1",
       capture: 1,
       zmip: 0,
-      mode: { _tag: "Deck", chan: 2 },
-      lo: 0,
-      hi: 0,
-      context: "overlay",
+      mode: { _tag: "Follow" },
+      context: "page",
     }])
-    const compactPage: AppModel = compact({ ...loaded, routeDrafts: [], browserOverlay: { _tag: "Closed" } }, "#/more/device/LPK25%20MIDI")
-    const [pageMode, c3] = step(compactPage, AppMessage.SelectedDeviceRouteMode({ deviceName: "LPK25 MIDI 1", capture: 1, zmip: 0, mode: { _tag: "Follow" } }))
-    expect(c3[0]).toMatchObject({ _tag: "ConfigureDevice", lo: 36, hi: 60, context: "page" })
-    expect(pageMode.routes._tag).toBe("Ready")
-    void mode
+    expect(pageMode.routeDraftError).toBeNull()
+    const [native, c4] = step(loaded, AppMessage.SelectedDeviceRouteMode({ deviceName: "LPK25 MIDI 1", capture: 1, zmip: 0, mode: { _tag: "Native" } }))
+    expect(c4[0]).toMatchObject({ _tag: "ConfigureDevice", mode: { _tag: "Native" }, context: "overlay" })
+    void native
+    // Invalid drafts (bad number, lo > hi, duplicate exact tuple) never send a command.
+    const invalidCases: ReadonlyArray<ReadonlyArray<{ lo: string; hi: string; chan: number }>> = [
+      [{ lo: "", hi: "60", chan: 1 }],
+      [{ lo: "70", hi: "60", chan: 1 }],
+      [{ lo: "0", hi: "127", chan: 1 }, { lo: "0", hi: "127", chan: 1 }],
+    ]
+    for (const zones of invalidCases) {
+      const bad: AppModel = { ...loaded, routeDrafts: [{ dev: 1, zones }] }
+      const [state, cmds] = step(bad, AppMessage.ClickedRouteApply({ deviceName: "LPK25 MIDI 1", capture: 1, zmip: 0 }))
+      expect(cmds).toEqual([])
+      expect(state.routeDraftError).not.toBeNull()
+    }
+    // Overlapping layers on different channels are valid.
+    const layered: AppModel = {
+      ...loaded,
+      routeDrafts: [{ dev: 1, zones: [{ lo: "0", hi: "127", chan: 1 }, { lo: "48", hi: "72", chan: 2 }] }],
+    }
+    const [, layeredCmds] = step(layered, AppMessage.ClickedRouteApply({ deviceName: "LPK25 MIDI 1", capture: 1, zmip: 0 }))
+    expect(layeredCmds[0]).toMatchObject({
+      _tag: "ConfigureDeviceZones",
+      zones: [{ lo: 0, hi: 127, chan: 1 }, { lo: 48, hi: 72, chan: 2 }],
+    })
   })
 
   test("configured applies routes, devFollow persistence and closes overlay only there", () => {
@@ -878,6 +1032,7 @@ describe("device routing", () => {
     expect(follow.devFollow).toEqual([0])
     expect(cf).toEqual([{ _tag: "SavePref", key: "devFollow", value: '{"0":true}' }])
     expect(follow.routes).toEqual({ _tag: "Ready", rules: [{ dev: 1, lo: 0, hi: 127, chan: 0 }] })
+    expect(follow.routeDrafts).toEqual([{ dev: 1, zones: [{ lo: "0", hi: "127", chan: 0 }] }])
     const [followAgain] = step(follow, AppMessage.DeviceConfigured({
       deviceName: "LPK25 MIDI 1",
       capture: 1,
@@ -888,6 +1043,7 @@ describe("device routing", () => {
       state: null,
     }))
     expect(followAgain.devFollow).toEqual([])
+    expect(followAgain.routeDrafts).toEqual([])
     expect(followAgain.browserOverlay._tag).toBe("Closed")
     const failed = step(overlay, AppMessage.DeviceConfigureFailed({ deviceName: "LPK25 MIDI 1", message: "nope" }))
     expect(failed[0].status.tone).toBe("err")
@@ -901,13 +1057,16 @@ describe("desktop overlays and presets", () => {
     const m = baseModel()
     const [opened, c1] = step(m, AppMessage.ClickedDeckCardPresets({ deckId: 2 }))
     expect(opened.browserOverlay).toMatchObject({ _tag: "Presets", deckId: 2, loading: true })
-    expect(c1).toEqual([{ _tag: "LoadOverlayPresetBanks", deckId: 2 }])
+    expect(c1).toEqual([{ _tag: "LoadOverlayPresetBanks", deckId: 2 }, { _tag: "FetchFavorites" }])
     const [loaded] = step(opened, AppMessage.OverlayPresetBanksLoaded({ deckId: 2, banks: [{ index: 0, name: "A" }], bank: 0, presets: [{ index: 0, name: "P" }] }))
     expect(loaded.browserOverlay).toMatchObject({ _tag: "Presets", loading: false, presets: [{ index: 0, name: "P" }] })
     expect(step(loaded, AppMessage.SelectedOverlayBank({ bank: 1 }))[1]).toEqual([{ _tag: "LoadOverlayPresetBank", deckId: 2, bank: 1 }])
     const [bankLoaded] = step(step(loaded, AppMessage.SelectedOverlayBank({ bank: 1 }))[0], AppMessage.OverlayPresetBankLoaded({ deckId: 2, bank: 1, presets: [{ index: 3, name: "Q" }] }))
     expect(bankLoaded.browserOverlay).toMatchObject({ _tag: "Presets", bank: 1, presets: [{ index: 3, name: "Q" }] })
-    expect(step(loaded, AppMessage.ClickedOverlayPreset({ index: 0 }))[1]).toEqual([{ _tag: "ChooseOverlayPreset", deckId: 2, bank: 0, index: 0 }])
+    expect(step(loaded, AppMessage.ClickedOverlayPreset({ index: 0 }))[1]).toEqual([
+      { _tag: "ChooseOverlayPreset", deckId: 2, bank: 0, index: 0 },
+      { _tag: "RecordRecent", engine: "ZynAddSubFX", bank: "A", preset: "P", name: "A/P" },
+    ])
     const [chosen] = step(loaded, AppMessage.OverlayPresetChosen({ state: loaded.z }))
     expect(chosen.browserOverlay._tag).toBe("Closed")
     const failed = step(loaded, AppMessage.OverlayPresetsFailed({ deckId: 2, message: "nope" }))

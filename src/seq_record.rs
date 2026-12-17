@@ -1,0 +1,1370 @@
+//! Server-side MIDI recording into the selected scene/phrase.
+//!
+//! Capture path:
+//! * `jack.rs` copies every channel message actually written to `midi_out`
+//!   (both queued `/ws/midi` notes and RT-routed hardware/Launchpad notes)
+//!   into a lock-free queue while recording is armed.
+//! * Raw hardware taps whose capture has no active RT `RouteRule` and is not a
+//!   Launchpad are parsed directly here (the native router owns those notes).
+//!   Captures with an RT rule or Launchpad transform are skipped so their
+//!   transformed output is only recorded once (from the RT record queue).
+//!
+//! A 5 ms background task drains the queue/taps, tracks held notes per
+//! `(chan, note)` and turns note-offs into quantized step/duration notes.  On
+//! `stop` the take is finalized into the phrase's deck patterns over an
+//! ordered bridge batch (`selectPattern`, optional `clearPattern`, `addNote`,
+//! `savePatternSnapshot`) so undo/redo sees the whole take.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::jack::{DeviceKind, JackBridge, TapEvent};
+use crate::seq_api::{self, SeqApiError, SeqStateView, bad_request, parse_json_object, to_value};
+use crate::seq_rpc::{SeqError, SeqReply, SeqRpc, expect_bool};
+use crate::seq_scenes;
+
+/// Record queue drain interval (also bounds capture latency).
+const DRAIN_INTERVAL: Duration = Duration::from_millis(5);
+/// Default pattern shape when the engine view has no usable lane shape.
+const DEFAULT_STEPS: u32 = 16;
+const DEFAULT_STEPS_PER_BEAT: u32 = 4;
+/// Quantize values accepted by `POST /api/seq/record` (grid in engine steps).
+const QUANTIZE_CHOICES: [u8; 7] = [1, 2, 3, 4, 6, 8, 16];
+
+// ---------------------------------------------------------------------------
+// Status
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordStatus {
+    pub recording: bool,
+    pub phrase: u8,
+    pub chan: Option<u8>,
+    pub count_in: u8,
+    pub quantize: u8,
+    pub replace: bool,
+    pub recorded: u16,
+    pub elapsed_secs: f32,
+}
+
+impl Default for RecordStatus {
+    fn default() -> Self {
+        Self {
+            recording: false,
+            phrase: 0,
+            chan: None,
+            count_in: 0,
+            quantize: 1,
+            replace: false,
+            recorded: 0,
+            elapsed_secs: 0.0,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordStatusView {
+    ok: bool,
+    recording: bool,
+    phrase: u8,
+    chan: Option<u8>,
+    count_in: u8,
+    quantize: u8,
+    replace: bool,
+    recorded: u16,
+    elapsed_secs: f32,
+}
+
+impl RecordStatusView {
+    fn new(ok: bool, status: &RecordStatus) -> Self {
+        Self {
+            ok,
+            recording: status.recording,
+            phrase: status.phrase,
+            chan: status.chan,
+            count_in: status.count_in,
+            quantize: status.quantize,
+            replace: status.replace,
+            recorded: status.recorded,
+            elapsed_secs: status.elapsed_secs,
+        }
+    }
+}
+
+fn status_json(ok: bool, status: &RecordStatus) -> Value {
+    serde_json::to_value(RecordStatusView::new(ok, status)).unwrap_or_else(|_| json!({"ok": ok}))
+}
+
+// ---------------------------------------------------------------------------
+// Pure MIDI parsing / quantization / duration helpers
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteEvent {
+    On { chan: u8, note: u8, velocity: u8 },
+    Off { chan: u8, note: u8 },
+    /// CC 123 (all notes off) / CC 120 (all sound off) on one channel.
+    ClearChannel { chan: u8 },
+}
+
+/// Parse a channel-voice message into the recorder's note events.  CCs other
+/// than 120/123, SysEx and all other messages are ignored.
+pub fn parse_midi_event(bytes: &[u8]) -> Option<NoteEvent> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let status = bytes[0];
+    if !(0x80..0xF0).contains(&status) {
+        return None;
+    }
+    let kind = status & 0xF0;
+    let chan = status & 0x0F;
+    match kind {
+        0x80 => {
+            if bytes.len() < 3 {
+                return None;
+            }
+            Some(NoteEvent::Off {
+                chan,
+                note: bytes[1] & 0x7F,
+            })
+        }
+        0x90 => {
+            if bytes.len() < 3 {
+                return None;
+            }
+            let note = bytes[1] & 0x7F;
+            let velocity = bytes[2] & 0x7F;
+            if velocity == 0 {
+                Some(NoteEvent::Off { chan, note })
+            } else {
+                Some(NoteEvent::On {
+                    chan,
+                    note,
+                    velocity,
+                })
+            }
+        }
+        0xB0 => {
+            if bytes.len() < 3 {
+                return None;
+            }
+            let controller = bytes[1] & 0x7F;
+            (controller == 120 || controller == 123).then_some(NoteEvent::ClearChannel { chan })
+        }
+        _ => None,
+    }
+}
+
+/// Quantize `raw_step` to the grid and wrap it into the lane length:
+/// `round(raw_step / quantize) * quantize mod lane_steps`.
+pub fn quantize_step(raw_step: f64, quantize: u8, lane_steps: u32) -> u32 {
+    let lane_steps = lane_steps.max(1);
+    let grid = u32::from(quantize.max(1));
+    let raw = if raw_step.is_finite() && raw_step > 0.0 {
+        raw_step
+    } else {
+        0.0
+    };
+    let quantized = (raw / f64::from(grid)).round() * f64::from(grid);
+    let wrapped = (quantized.round() as i64).rem_euclid(i64::from(lane_steps));
+    wrapped as u32
+}
+
+/// Note duration in steps: `elapsed / step_secs`, at least 1 step and clamped
+/// to the lane length.
+pub fn duration_steps(elapsed_secs: f64, step_secs: f64, lane_steps: u32) -> f32 {
+    let lane = f64::from(lane_steps.max(1));
+    let step = if step_secs.is_finite() && step_secs > 0.0 {
+        step_secs
+    } else {
+        0.125
+    };
+    let raw = if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
+        elapsed_secs / step
+    } else {
+        1.0
+    };
+    let clamped = raw.max(1.0).min(lane);
+    ((clamped * 1000.0).round() / 1000.0) as f32
+}
+
+// ---------------------------------------------------------------------------
+// Take model
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaneShape {
+    chan: u8,
+    steps: u32,
+    steps_per_beat: u32,
+}
+
+impl LaneShape {
+    fn fallback(chan: u8) -> Self {
+        Self {
+            chan,
+            steps: DEFAULT_STEPS,
+            steps_per_beat: DEFAULT_STEPS_PER_BEAT,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeldNote {
+    started_secs: f64,
+    velocity: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TakeNote {
+    pub chan: u8,
+    pub step: u32,
+    pub note: u8,
+    pub velocity: u8,
+    pub duration: f32,
+}
+
+struct ActiveTake {
+    phrase: u8,
+    chan: Option<u8>,
+    count_in: u8,
+    quantize: u8,
+    replace: bool,
+    started_at: Instant,
+    tempo: f64,
+    bpb: u8,
+    shapes: Vec<LaneShape>,
+    channels: Vec<u8>,
+    held: BTreeMap<(u8, u8), HeldNote>,
+    notes: Vec<TakeNote>,
+}
+
+impl ActiveTake {
+    fn elapsed_secs(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.started_at)
+            .as_secs_f64()
+    }
+
+    fn tempo(&self) -> f64 {
+        if self.tempo.is_finite() && self.tempo > 0.0 {
+            self.tempo
+        } else {
+            120.0
+        }
+    }
+
+    fn bpb(&self) -> f64 {
+        if self.bpb > 0 {
+            f64::from(self.bpb)
+        } else {
+            4.0
+        }
+    }
+
+    fn count_in_secs(&self) -> f64 {
+        f64::from(self.count_in) * self.bpb() * 60.0 / self.tempo()
+    }
+
+    fn shape_for(&self, chan: u8) -> LaneShape {
+        self.shapes
+            .iter()
+            .find(|shape| shape.chan == chan)
+            .copied()
+            .map(|shape| {
+                let mut shape = shape;
+                if shape.steps == 0 {
+                    shape.steps = DEFAULT_STEPS;
+                }
+                if shape.steps_per_beat == 0 {
+                    shape.steps_per_beat = DEFAULT_STEPS_PER_BEAT;
+                }
+                shape
+            })
+            .unwrap_or_else(|| LaneShape::fallback(chan))
+    }
+
+    fn step_secs(&self, chan: u8) -> f64 {
+        let shape = self.shape_for(chan);
+        60.0 / self.tempo() / f64::from(shape.steps_per_beat.max(1))
+    }
+
+    fn accepts_chan(&self, chan: u8) -> bool {
+        self.channels.contains(&chan) && self.chan.is_none_or(|only| only == chan)
+    }
+
+    /// Apply one observed event.  Events before the count-in are ignored.
+    fn apply(&mut self, event: NoteEvent, now: Instant) {
+        match event {
+            NoteEvent::ClearChannel { chan } => {
+                self.held.retain(|(held_chan, _), _| *held_chan != chan);
+            }
+            NoteEvent::On {
+                chan,
+                note,
+                velocity,
+            } => {
+                if !self.accepts_chan(chan) {
+                    return;
+                }
+                let elapsed = self.elapsed_secs(now);
+                if elapsed < self.count_in_secs() {
+                    return;
+                }
+                self.held.insert(
+                    (chan, note),
+                    HeldNote {
+                        started_secs: elapsed,
+                        velocity: velocity.clamp(1, 127),
+                    },
+                );
+            }
+            NoteEvent::Off { chan, note } => {
+                if !self.accepts_chan(chan) {
+                    return;
+                }
+                let elapsed = self.elapsed_secs(now);
+                if elapsed < self.count_in_secs() {
+                    return;
+                }
+                let Some(held) = self.held.remove(&(chan, note)) else {
+                    return;
+                };
+                let shape = self.shape_for(chan);
+                let step_secs = self.step_secs(chan);
+                let raw_step = (held.started_secs - self.count_in_secs()) / step_secs;
+                let step = quantize_step(raw_step, self.quantize, shape.steps);
+                let duration = duration_steps(elapsed - held.started_secs, step_secs, shape.steps);
+                self.notes.push(TakeNote {
+                    chan,
+                    step,
+                    note,
+                    velocity: held.velocity,
+                    duration,
+                });
+            }
+        }
+    }
+}
+
+fn lane_shapes_from_view(view: &SeqStateView, channels: &[u8]) -> Vec<LaneShape> {
+    channels
+        .iter()
+        .map(|&chan| {
+            view.decks
+                .iter()
+                .find(|deck| deck.chan == chan)
+                .map(|deck| LaneShape {
+                    chan,
+                    steps: if deck.steps > 0 {
+                        deck.steps
+                    } else {
+                        DEFAULT_STEPS
+                    },
+                    steps_per_beat: if deck.steps_per_beat > 0 {
+                        deck.steps_per_beat
+                    } else {
+                        DEFAULT_STEPS_PER_BEAT
+                    },
+                })
+                .unwrap_or_else(|| LaneShape::fallback(chan))
+        })
+        .collect()
+}
+
+/// Deduplicate by `(chan, step, note)` (last take wins) and sort
+/// deterministically by that key.
+pub fn normalize_take_notes(notes: &[TakeNote]) -> Vec<TakeNote> {
+    let mut map: BTreeMap<(u8, u32, u8), TakeNote> = BTreeMap::new();
+    for note in notes {
+        map.insert((note.chan, note.step, note.note), note.clone());
+    }
+    map.into_values().collect()
+}
+
+pub fn channels_with_notes(notes: &[TakeNote]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for note in notes {
+        if !out.contains(&note.chan) {
+            out.push(note.chan);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Finalize request planning
+
+/// Ordered bridge calls for one channel's take: select the target pattern,
+/// optionally clear it, add every note, then snapshot for undo/redo.
+pub fn batch_calls_for_channel(
+    pattern: u32,
+    replace: bool,
+    notes: &[TakeNote],
+) -> Vec<(&'static str, Value)> {
+    let mut calls: Vec<(&'static str, Value)> = Vec::with_capacity(notes.len() + 3);
+    calls.push(("selectPattern", json!([pattern])));
+    if replace {
+        calls.push(("clearPattern", json!([pattern])));
+    }
+    for note in notes {
+        calls.push((
+            "addNote",
+            json!([note.step, note.note, note.velocity, note.duration, 0.0]),
+        ));
+    }
+    calls.push(("savePatternSnapshot", json!([])));
+    calls
+}
+
+/// Index of the first `addNote` reply within a channel batch.
+pub fn first_add_reply_index(replace: bool) -> usize {
+    1 + usize::from(replace)
+}
+
+/// Verify every `addNote` reply is `true`; engine rejections become a bridge
+/// (502) error naming the offending note.
+pub fn verify_add_replies(
+    replies: &[SeqReply],
+    replace: bool,
+    notes: &[TakeNote],
+    chan: u8,
+) -> Result<(), SeqApiError> {
+    let first = first_add_reply_index(replace);
+    for (offset, note) in notes.iter().enumerate() {
+        let reply = replies.get(first + offset).ok_or_else(|| {
+            SeqApiError::Seq(SeqError::Rpc(format!(
+                "addNote({}, {}, {}) on channel {chan}: missing bridge reply",
+                note.step, note.note, note.velocity
+            )))
+        })?;
+        let added = expect_bool(&reply.result, "addNote")?;
+        if !added {
+            return Err(SeqApiError::Seq(SeqError::Rpc(format!(
+                "addNote rejected step {} note {} on channel {chan}",
+                note.step, note.note
+            ))));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Request parsing
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StartConfig {
+    phrase: u8,
+    chan: Option<u8>,
+    count_in: u8,
+    quantize: u8,
+    replace: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordRequest {
+    Start(StartConfig),
+    Stop,
+    Cancel,
+}
+
+fn optional_u64(obj: &Value, field: &str) -> Result<Option<u64>, SeqApiError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| bad_request(format!("{field} must be a non-negative integer"))),
+    }
+}
+
+fn parse_start_config(obj: &Value) -> Result<StartConfig, SeqApiError> {
+    let phrase = match optional_u64(obj, "phrase")? {
+        None => 0,
+        Some(n) => u8::try_from(n)
+            .map_err(|_| bad_request(format!("phrase {n} out of range 0..255")))?,
+    };
+    let chan = match optional_u64(obj, "chan")? {
+        None => None,
+        Some(n) => {
+            let chan = u8::try_from(n)
+                .map_err(|_| bad_request(format!("chan {n} out of range 0..15")))?;
+            if chan > 15 {
+                return Err(bad_request(format!("chan {chan} out of range 0..15")));
+            }
+            Some(chan)
+        }
+    };
+    let count_in = match optional_u64(obj, "countIn")? {
+        None => 0,
+        Some(n) => {
+            let value = u8::try_from(n)
+                .map_err(|_| bad_request(format!("countIn {n} out of range 0..4")))?;
+            if value > 4 {
+                return Err(bad_request(format!("countIn {value} out of range 0..4")));
+            }
+            value
+        }
+    };
+    let quantize = match optional_u64(obj, "quantize")? {
+        None => 1,
+        Some(n) => {
+            let value = u8::try_from(n)
+                .map_err(|_| bad_request(format!("quantize {n} out of range 1..16")))?;
+            if !QUANTIZE_CHOICES.contains(&value) {
+                return Err(bad_request(format!(
+                    "quantize {value} must be one of 1, 2, 3, 4, 6, 8, 16"
+                )));
+            }
+            value
+        }
+    };
+    let replace = match obj.get("replace") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad_request("replace must be a boolean")),
+    };
+    Ok(StartConfig {
+        phrase,
+        chan,
+        count_in,
+        quantize,
+        replace,
+    })
+}
+
+fn parse_record_request(raw: &str) -> Result<RecordRequest, SeqApiError> {
+    let obj = parse_json_object(raw, "record")?;
+    let action = match obj.get("action") {
+        Some(Value::String(action)) if !action.trim().is_empty() => action.trim(),
+        Some(Value::String(_)) => return Err(bad_request("action must not be empty")),
+        Some(_) => return Err(bad_request("action must be a string")),
+        None => return Err(bad_request("action is required")),
+    };
+    match action {
+        "start" => Ok(RecordRequest::Start(parse_start_config(&obj)?)),
+        "stop" => Ok(RecordRequest::Stop),
+        "cancel" => Ok(RecordRequest::Cancel),
+        other => Err(bad_request(format!(
+            "unknown action '{other}' (expected start|stop|cancel)"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handle + slot
+
+struct RecordInner {
+    status: RecordStatus,
+    take: Option<ActiveTake>,
+}
+
+fn status_locked(inner: &RecordInner) -> RecordStatus {
+    let mut status = inner.status.clone();
+    if let Some(take) = &inner.take {
+        status.recording = true;
+        status.elapsed_secs = take.elapsed_secs(Instant::now()) as f32;
+        status.recorded = take.notes.len().min(usize::from(u16::MAX)) as u16;
+    }
+    status
+}
+
+pub struct RecordHandle {
+    bridge: Arc<JackBridge>,
+    seq: Arc<SeqRpc>,
+    inner: Mutex<RecordInner>,
+    /// Serializes start/stop/cancel requests across engine awaits; the
+    /// background task only ever takes `inner` for short sync sections.
+    op_lock: tokio::sync::Mutex<()>,
+}
+
+impl RecordHandle {
+    pub fn new(bridge: Arc<JackBridge>, seq: Arc<SeqRpc>) -> Self {
+        Self {
+            bridge,
+            seq,
+            inner: Mutex::new(RecordInner {
+                status: RecordStatus::default(),
+                take: None,
+            }),
+            op_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RecordInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn status(&self) -> RecordStatus {
+        status_locked(&self.lock())
+    }
+
+    fn is_recording(&self) -> bool {
+        let inner = self.lock();
+        inner.status.recording && inner.take.is_some()
+    }
+
+    /// `GET /api/seq/record`.
+    pub fn get(&self) -> Result<Value, SeqApiError> {
+        to_value(&RecordStatusView::new(true, &self.status())).map_err(SeqApiError::Seq)
+    }
+
+    /// `POST /api/seq/record` dispatch.
+    pub async fn post(&self, body: &str) -> Result<Value, SeqApiError> {
+        match parse_record_request(body)? {
+            RecordRequest::Start(config) => self.start(config).await,
+            RecordRequest::Stop => self.stop().await,
+            RecordRequest::Cancel => self.cancel().await,
+        }
+    }
+
+    async fn start(&self, config: StartConfig) -> Result<Value, SeqApiError> {
+        let _op = self.op_lock.lock().await;
+        if self.is_recording() {
+            return Err(bad_request("recording is already in progress"));
+        }
+        let channels = seq_api::deck_channels();
+        if channels.is_empty() {
+            return Err(bad_request("no live decks to record into"));
+        }
+        seq_api::validate_phrase(&self.seq, config.phrase).await?;
+        let view = seq_scenes::play_phrase(&self.seq, config.phrase).await?;
+        let tempo = if view.tempo.is_finite() && view.tempo > 0.0 {
+            view.tempo
+        } else {
+            120.0
+        };
+        let bpb = if view.bpb > 0 { view.bpb } else { 4 };
+        let shapes = lane_shapes_from_view(&view, &channels);
+        let started_at = Instant::now();
+        let take = ActiveTake {
+            phrase: config.phrase,
+            chan: config.chan,
+            count_in: config.count_in,
+            quantize: config.quantize,
+            replace: config.replace,
+            started_at,
+            tempo,
+            bpb,
+            shapes,
+            channels,
+            held: BTreeMap::new(),
+            notes: Vec::new(),
+        };
+        {
+            let mut inner = self.lock();
+            inner.status = RecordStatus {
+                recording: true,
+                phrase: config.phrase,
+                chan: config.chan,
+                count_in: config.count_in,
+                quantize: config.quantize,
+                replace: config.replace,
+                recorded: 0,
+                elapsed_secs: 0.0,
+            };
+            inner.take = Some(take);
+        }
+        self.bridge.set_recording(true);
+        self.get()
+    }
+
+    async fn stop(&self) -> Result<Value, SeqApiError> {
+        let _op = self.op_lock.lock().await;
+        let (take, status) = {
+            let mut inner = self.lock();
+            if !inner.status.recording || inner.take.is_none() {
+                let status = status_locked(&inner);
+                drop(inner);
+                self.bridge.set_recording(false);
+                let mut reply = status_json(true, &status);
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("recorded".into(), json!(0));
+                    obj.insert("channels".into(), json!([]));
+                    obj.insert("view".into(), Value::Null);
+                }
+                return Ok(reply);
+            }
+            let take = inner.take.take();
+            inner.status.recording = false;
+            let status = if let Some(take) = take.as_ref() {
+                inner.status.phrase = take.phrase;
+                inner.status.chan = take.chan;
+                inner.status.count_in = take.count_in;
+                inner.status.quantize = take.quantize;
+                inner.status.replace = take.replace;
+                inner.status.elapsed_secs = take.elapsed_secs(Instant::now()) as f32;
+                inner.status.recorded = take.notes.len().min(usize::from(u16::MAX)) as u16;
+                status_locked(&inner)
+            } else {
+                status_locked(&inner)
+            };
+            (take, status)
+        };
+        // Never leave the RT capture armed, even if finalization fails.
+        self.bridge.set_recording(false);
+        let Some(take) = take else {
+            return Ok(status_json(true, &status));
+        };
+
+        let phrase = take.phrase;
+        let notes = normalize_take_notes(&take.notes);
+        let recorded = notes.len().min(usize::from(u16::MAX)) as u16;
+        let channels = channels_with_notes(&notes);
+
+        if let Err(err) = self.finalize(&take, &notes).await {
+            let mut inner = self.lock();
+            inner.status.recorded = 0;
+            inner.status.elapsed_secs = 0.0;
+            return Err(err);
+        }
+        {
+            let mut inner = self.lock();
+            inner.status.recorded = recorded;
+        }
+        let view = seq_api::state_view_for_phrase(&self.seq, phrase)
+            .await
+            .map_err(SeqApiError::Seq)?;
+        let mut reply = status_json(true, &status);
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("recorded".into(), json!(recorded));
+            obj.insert("phrase".into(), json!(phrase));
+            obj.insert("channels".into(), json!(channels));
+            obj.insert("view".into(), to_value(&view).map_err(SeqApiError::Seq)?);
+        }
+        Ok(reply)
+    }
+
+    async fn cancel(&self) -> Result<Value, SeqApiError> {
+        let _op = self.op_lock.lock().await;
+        self.bridge.set_recording(false);
+        let status = {
+            let mut inner = self.lock();
+            inner.take = None;
+            inner.status.recording = false;
+            inner.status.recorded = 0;
+            inner.status.elapsed_secs = 0.0;
+            status_locked(&inner)
+        };
+        Ok(status_json(true, &status))
+    }
+
+    /// Cancel an active take (used by scene/transport routes so changing
+    /// scenes cannot leave a stale capture armed); no-op when idle.
+    pub async fn cancel_if_recording(&self) {
+        if !self.is_recording() {
+            return;
+        }
+        let _ = self.cancel().await;
+    }
+
+    async fn finalize(&self, take: &ActiveTake, notes: &[TakeNote]) -> Result<(), SeqApiError> {
+        let mut by_channel: BTreeMap<u8, Vec<TakeNote>> = BTreeMap::new();
+        for note in notes {
+            by_channel.entry(note.chan).or_default().push(note.clone());
+        }
+        for (chan, notes) in by_channel {
+            let pattern = seq_api::ensure_pattern(&self.seq, take.phrase, chan).await?;
+            let calls = batch_calls_for_channel(pattern, take.replace, &notes);
+            let replies = self.seq.call_batch(&calls).await?;
+            verify_add_replies(&replies, take.replace, &notes, chan)?;
+        }
+        Ok(())
+    }
+
+    /// Observe a parsed event (called from the background task only while a
+    /// take is active).
+    fn observe(&self, event: NoteEvent, now: Instant) {
+        let mut inner = self.lock();
+        if !inner.status.recording {
+            return;
+        }
+        if let Some(take) = inner.take.as_mut() {
+            take.apply(event, now);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background capture task
+
+/// True when a persisted route rule with a real deck channel owns `capture`
+/// in the RT callback (its transformed output is captured from `midi_out`).
+fn capture_has_rt_rule(rules: &[crate::RouteRule], capture: u8) -> bool {
+    rules
+        .iter()
+        .any(|rule| rule.dev == capture && (0..=15).contains(&rule.chan))
+}
+
+/// Raw tap events are only parsed for non-Launchpad captures without an RT
+/// route rule.
+fn raw_tap_eligible(kind: DeviceKind, has_rt_rule: bool) -> bool {
+    kind == DeviceKind::None && !has_rt_rule
+}
+
+fn drain_record_queue(handle: &RecordHandle, bridge: &Arc<JackBridge>) {
+    let mut inner = handle.lock();
+    let recording = inner.status.recording && inner.take.is_some();
+    if !recording {
+        drop(inner);
+        while bridge.poll_record().is_some() {}
+        return;
+    }
+    while let Some(pkt) = bridge.poll_record() {
+        let now = Instant::now();
+        if let Some(event) = parse_midi_event(pkt.as_slice()) {
+            if let Some(take) = inner.take.as_mut() {
+                take.apply(event, now);
+            }
+        }
+    }
+}
+
+fn process_tap(state: &crate::AppState, ev: TapEvent, now: Instant) {
+    if !state.record.is_recording() {
+        return;
+    }
+    let kind = state.bridge.device_kind(ev.dev);
+    let has_rule = {
+        let rules = state
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        capture_has_rt_rule(&rules, ev.dev)
+    };
+    if !raw_tap_eligible(kind, has_rule) {
+        return;
+    }
+    if let Some(event) = parse_midi_event(ev.pkt.as_slice()) {
+        state.record.observe(event, now);
+    }
+}
+
+/// Spawn the recorder's 5 ms queue/tap drain task.  Runs for the process
+/// lifetime; it only touches take state while recording is armed.
+pub fn spawn(state: Arc<crate::AppState>) {
+    let mut taps = state.tap_tx.subscribe();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(DRAIN_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    drain_record_queue(&state.record, &state.bridge);
+                }
+                msg = taps.recv() => match msg {
+                    Ok(ev) => process_tap(&state, ev, Instant::now()),
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => {}
+                },
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(start: Instant, secs: f64) -> Instant {
+        start + Duration::from_secs_f64(secs)
+    }
+
+    fn take(start: Instant, count_in: u8, quantize: u8) -> ActiveTake {
+        ActiveTake {
+            phrase: 1,
+            chan: None,
+            count_in,
+            quantize,
+            replace: false,
+            started_at: start,
+            tempo: 120.0,
+            bpb: 4,
+            shapes: vec![
+                LaneShape {
+                    chan: 0,
+                    steps: 16,
+                    steps_per_beat: 4,
+                },
+                LaneShape {
+                    chan: 1,
+                    steps: 32,
+                    steps_per_beat: 4,
+                },
+            ],
+            channels: vec![0, 1],
+            held: BTreeMap::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn seq_reply(result: Value) -> SeqReply {
+        SeqReply {
+            result,
+            blobs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parses_note_on_off_zero_velocity_and_panic_ccs() {
+        assert_eq!(
+            parse_midi_event(&[0x90, 60, 100]),
+            Some(NoteEvent::On {
+                chan: 0,
+                note: 60,
+                velocity: 100
+            })
+        );
+        assert_eq!(
+            parse_midi_event(&[0x91, 61, 0]),
+            Some(NoteEvent::Off {
+                chan: 1,
+                note: 61
+            })
+        );
+        assert_eq!(
+            parse_midi_event(&[0x82, 62, 64]),
+            Some(NoteEvent::Off {
+                chan: 2,
+                note: 62
+            })
+        );
+        assert_eq!(
+            parse_midi_event(&[0xB3, 123, 0]),
+            Some(NoteEvent::ClearChannel { chan: 3 })
+        );
+        assert_eq!(
+            parse_midi_event(&[0xB4, 120, 0]),
+            Some(NoteEvent::ClearChannel { chan: 4 })
+        );
+        // Other CCs, SysEx, program change and short messages are ignored.
+        assert_eq!(parse_midi_event(&[0xB0, 7, 100]), None);
+        assert_eq!(parse_midi_event(&[0xF0, 0x7D, 0x01, 0xF7]), None);
+        assert_eq!(parse_midi_event(&[0xC0, 5]), None);
+        assert_eq!(parse_midi_event(&[0x90, 60]), None);
+        assert_eq!(parse_midi_event(&[]), None);
+    }
+
+    #[test]
+    fn quantization_wraps_into_the_lane_and_rounds_to_the_grid() {
+        assert_eq!(quantize_step(0.0, 1, 16), 0);
+        assert_eq!(quantize_step(0.4, 1, 16), 0);
+        assert_eq!(quantize_step(0.6, 1, 16), 1);
+        assert_eq!(quantize_step(2.4, 4, 16), 4);
+        assert_eq!(quantize_step(2.6, 4, 16), 4);
+        assert_eq!(quantize_step(5.0, 4, 16), 4);
+        assert_eq!(quantize_step(6.0, 4, 16), 8);
+        assert_eq!(quantize_step(15.0, 4, 16), 0);
+        assert_eq!(quantize_step(17.0, 4, 16), 0);
+        assert_eq!(quantize_step(19.0, 2, 16), 4);
+        // Lane length 32 (channel 1 shape): step 31 stays 31, step 33 wraps.
+        assert_eq!(quantize_step(31.0, 1, 32), 31);
+        assert_eq!(quantize_step(33.0, 1, 32), 1);
+        assert_eq!(quantize_step(f64::NAN, 1, 16), 0);
+        assert_eq!(quantize_step(-5.0, 2, 16), 0);
+    }
+
+    #[test]
+    fn duration_is_min_one_step_and_clamps_to_lane_length() {
+        // one 16th step at 120 bpm 4 spb = 0.125 s
+        assert_eq!(duration_steps(0.01, 0.125, 16), 1.0);
+        assert_eq!(duration_steps(0.25, 0.125, 16), 2.0);
+        assert_eq!(duration_steps(10.0, 0.125, 16), 16.0);
+        assert_eq!(duration_steps(10.0, 0.125, 32), 32.0);
+        assert_eq!(duration_steps(0.0, 0.125, 16), 1.0);
+        assert_eq!(duration_steps(0.125, 0.0, 16), 1.0);
+    }
+
+    #[test]
+    fn take_tracks_held_notes_across_count_in_and_clears_on_cc() {
+        let start = Instant::now();
+        let mut active = take(start, 1, 1);
+        // count-in = 1 bar at 120 bpm 4/4 = 2.0 s
+        assert!((active.count_in_secs() - 2.0).abs() < 1e-9);
+
+        // Note before count-in is ignored entirely.
+        active.apply(
+            NoteEvent::On {
+                chan: 0,
+                note: 60,
+                velocity: 90,
+            },
+            at(start, 1.0),
+        );
+        active.apply(NoteEvent::Off { chan: 0, note: 60 }, at(start, 2.5));
+        assert!(active.notes.is_empty());
+
+        // Note-on after count-in, note-off 2 steps later (0.25 s).
+        active.apply(
+            NoteEvent::On {
+                chan: 0,
+                note: 64,
+                velocity: 100,
+            },
+            at(start, 2.125),
+        );
+        active.apply(NoteEvent::Off { chan: 0, note: 64 }, at(start, 2.375));
+        assert_eq!(active.notes.len(), 1);
+        assert_eq!(
+            active.notes[0],
+            TakeNote {
+                chan: 0,
+                step: 1,
+                note: 64,
+                velocity: 100,
+                duration: 2.0,
+            }
+        );
+
+        // A note held across CC 123 is dropped (no stale note-off match).
+        active.apply(
+            NoteEvent::On {
+                chan: 1,
+                note: 70,
+                velocity: 80,
+            },
+            at(start, 2.125),
+        );
+        active.apply(NoteEvent::ClearChannel { chan: 1 }, at(start, 2.25));
+        active.apply(NoteEvent::Off { chan: 1, note: 70 }, at(start, 2.5));
+        assert_eq!(active.notes.len(), 1);
+
+        // Filtered channel (not a live deck channel) is ignored.
+        active.apply(
+            NoteEvent::On {
+                chan: 9,
+                note: 60,
+                velocity: 100,
+            },
+            at(start, 2.125),
+        );
+        active.apply(NoteEvent::Off { chan: 9, note: 60 }, at(start, 2.5));
+        assert_eq!(active.notes.len(), 1);
+    }
+
+    #[test]
+    fn take_uses_per_channel_lane_length_and_optional_channel_filter() {
+        let start = Instant::now();
+        let mut active = take(start, 0, 1);
+        active.chan = Some(1);
+        active.apply(
+            NoteEvent::On {
+                chan: 0,
+                note: 60,
+                velocity: 100,
+            },
+            at(start, 0.0),
+        );
+        active.apply(NoteEvent::Off { chan: 0, note: 60 }, at(start, 0.5));
+        assert!(active.notes.is_empty());
+
+        // channel 1 lane has 32 steps; raw step 33 wraps to 1.
+        active.apply(
+            NoteEvent::On {
+                chan: 1,
+                note: 67,
+                velocity: 110,
+            },
+            at(start, 33.0 * 0.125),
+        );
+        active.apply(NoteEvent::Off { chan: 1, note: 67 }, at(start, 34.0 * 0.125));
+        assert_eq!(active.notes.len(), 1);
+        assert_eq!(active.notes[0].chan, 1);
+        assert_eq!(active.notes[0].step, 1);
+        assert_eq!(active.notes[0].duration, 1.0);
+    }
+
+    #[test]
+    fn notes_are_deduped_and_sorted_by_channel_step_note() {
+        let notes = vec![
+            TakeNote {
+                chan: 1,
+                step: 4,
+                note: 60,
+                velocity: 100,
+                duration: 1.0,
+            },
+            TakeNote {
+                chan: 0,
+                step: 2,
+                note: 62,
+                velocity: 80,
+                duration: 2.0,
+            },
+            TakeNote {
+                chan: 0,
+                step: 2,
+                note: 60,
+                velocity: 90,
+                duration: 1.0,
+            },
+            TakeNote {
+                chan: 0,
+                step: 2,
+                note: 62,
+                velocity: 99,
+                duration: 4.0,
+            },
+        ];
+        let normalized = normalize_take_notes(&notes);
+        assert_eq!(
+            normalized
+                .iter()
+                .map(|n| (n.chan, n.step, n.note, n.velocity, n.duration))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 2, 60, 90, 1.0),
+                (0, 2, 62, 99, 4.0),
+                (1, 4, 60, 100, 1.0),
+            ]
+        );
+        assert_eq!(channels_with_notes(&normalized), vec![0, 1]);
+    }
+
+    #[test]
+    fn channel_batch_plans_select_optional_clear_adds_and_snapshot() {
+        let notes = vec![TakeNote {
+            chan: 0,
+            step: 2,
+            note: 60,
+            velocity: 100,
+            duration: 1.5,
+        }];
+        let overdub = batch_calls_for_channel(7, false, &notes);
+        assert_eq!(
+            overdub,
+            vec![
+                ("selectPattern", json!([7])),
+                ("addNote", json!([2, 60, 100, 1.5, 0.0])),
+                ("savePatternSnapshot", json!([])),
+            ]
+        );
+        assert_eq!(first_add_reply_index(false), 1);
+
+        let replace = batch_calls_for_channel(7, true, &notes);
+        assert_eq!(
+            replace,
+            vec![
+                ("selectPattern", json!([7])),
+                ("clearPattern", json!([7])),
+                ("addNote", json!([2, 60, 100, 1.5, 0.0])),
+                ("savePatternSnapshot", json!([])),
+            ]
+        );
+        assert_eq!(first_add_reply_index(true), 2);
+    }
+
+    #[test]
+    fn add_note_replies_are_verified_as_bools() {
+        let notes = vec![TakeNote {
+            chan: 0,
+            step: 2,
+            note: 60,
+            velocity: 100,
+            duration: 1.0,
+        }];
+        let ok = vec![
+            seq_reply(json!(null)),
+            seq_reply(json!(true)),
+            seq_reply(json!(null)),
+        ];
+        assert!(verify_add_replies(&ok, false, &notes, 0).is_ok());
+
+        let rejected = vec![
+            seq_reply(json!(null)),
+            seq_reply(json!(false)),
+            seq_reply(json!(null)),
+        ];
+        match verify_add_replies(&rejected, false, &notes, 0) {
+            Err(SeqApiError::Seq(SeqError::Rpc(msg))) => {
+                assert!(msg.contains("rejected step 2 note 60"), "{msg}");
+                assert!(msg.contains("channel 0"), "{msg}");
+            }
+            other => panic!("expected Rpc error, got {other:?}"),
+        }
+        let missing = vec![seq_reply(json!(null))];
+        assert!(matches!(
+            verify_add_replies(&missing, false, &notes, 0),
+            Err(SeqApiError::Seq(SeqError::Rpc(_)))
+        ));
+        let wrong_type = vec![seq_reply(json!(null)), seq_reply(json!(1))];
+        assert!(matches!(
+            verify_add_replies(&wrong_type, false, &notes, 0),
+            Err(SeqApiError::Seq(SeqError::Rpc(_)))
+        ));
+    }
+
+    #[test]
+    fn request_parsing_applies_defaults_and_validates_ranges() {
+        assert_eq!(
+            parse_record_request("{\"action\":\"start\"}").unwrap(),
+            RecordRequest::Start(StartConfig {
+                phrase: 0,
+                chan: None,
+                count_in: 0,
+                quantize: 1,
+                replace: false,
+            })
+        );
+        assert_eq!(
+            parse_record_request(
+                "{\"action\":\"start\",\"phrase\":3,\"chan\":2,\"countIn\":4,\"quantize\":16,\"replace\":true}"
+            )
+            .unwrap(),
+            RecordRequest::Start(StartConfig {
+                phrase: 3,
+                chan: Some(2),
+                count_in: 4,
+                quantize: 16,
+                replace: true,
+            })
+        );
+        assert_eq!(
+            parse_record_request("{\"action\":\"stop\"}").unwrap(),
+            RecordRequest::Stop
+        );
+        assert_eq!(
+            parse_record_request("{\"action\":\"cancel\"}").unwrap(),
+            RecordRequest::Cancel
+        );
+        // null optional fields behave as absent
+        assert_eq!(
+            parse_record_request(
+                "{\"action\":\"start\",\"phrase\":null,\"chan\":null,\"countIn\":null,\"quantize\":null,\"replace\":null}"
+            )
+            .unwrap(),
+            RecordRequest::Start(StartConfig {
+                phrase: 0,
+                chan: None,
+                count_in: 0,
+                quantize: 1,
+                replace: false,
+            })
+        );
+
+        for bad in [
+            "",
+            "not json",
+            "[]",
+            "{}",
+            "{\"action\":7}",
+            "{\"action\":\"\"}",
+            "{\"action\":\"pause\"}",
+            "{\"action\":\"start\",\"phrase\":256}",
+            "{\"action\":\"start\",\"phrase\":-1}",
+            "{\"action\":\"start\",\"phrase\":1.5}",
+            "{\"action\":\"start\",\"chan\":16}",
+            "{\"action\":\"start\",\"chan\":\"1\"}",
+            "{\"action\":\"start\",\"countIn\":5}",
+            "{\"action\":\"start\",\"quantize\":0}",
+            "{\"action\":\"start\",\"quantize\":5}",
+            "{\"action\":\"start\",\"quantize\":17}",
+            "{\"action\":\"start\",\"replace\":\"yes\"}",
+        ] {
+            assert!(
+                matches!(parse_record_request(bad), Err(SeqApiError::BadRequest(_))),
+                "expected 400 for {bad}"
+            );
+        }
+        for good in [1, 2, 3, 4, 6, 8, 16] {
+            let body = format!("{{\"action\":\"start\",\"quantize\":{good}}}");
+            assert!(parse_record_request(&body).is_ok(), "{body}");
+        }
+    }
+
+    #[test]
+    fn status_view_uses_the_documented_camel_case_shape() {
+        let status = RecordStatus {
+            recording: true,
+            phrase: 2,
+            chan: Some(3),
+            count_in: 1,
+            quantize: 4,
+            replace: true,
+            recorded: 5,
+            elapsed_secs: 1.5,
+        };
+        assert_eq!(
+            status_json(true, &status),
+            json!({
+                "ok": true,
+                "recording": true,
+                "phrase": 2,
+                "chan": 3,
+                "countIn": 1,
+                "quantize": 4,
+                "replace": true,
+                "recorded": 5,
+                "elapsedSecs": 1.5
+            })
+        );
+        let idle = RecordStatus::default();
+        assert_eq!(
+            status_json(true, &idle),
+            json!({
+                "ok": true,
+                "recording": false,
+                "phrase": 0,
+                "chan": null,
+                "countIn": 0,
+                "quantize": 1,
+                "replace": false,
+                "recorded": 0,
+                "elapsedSecs": 0.0
+            })
+        );
+    }
+
+    #[test]
+    fn raw_tap_filter_skips_routed_and_launchpad_captures() {
+        assert!(raw_tap_eligible(DeviceKind::None, false));
+        assert!(!raw_tap_eligible(DeviceKind::None, true));
+        assert!(!raw_tap_eligible(DeviceKind::LaunchpadX, false));
+        assert!(!raw_tap_eligible(DeviceKind::LaunchpadMk1, false));
+
+        let rules = vec![
+            crate::RouteRule {
+                dev: 1,
+                lo: 0,
+                hi: 127,
+                chan: 2,
+                device: None,
+            },
+            crate::RouteRule {
+                dev: 2,
+                lo: 0,
+                hi: 127,
+                chan: -1,
+                device: None,
+            },
+        ];
+        assert!(capture_has_rt_rule(&rules, 1));
+        // pass-through rules are not transformed in the RT callback, so raw
+        // taps still need the recorder fallback
+        assert!(!capture_has_rt_rule(&rules, 2));
+        assert!(!capture_has_rt_rule(&rules, 3));
+    }
+
+    #[test]
+    fn finalization_errors_map_to_engine_status_codes() {
+        let rejected = SeqApiError::Seq(SeqError::Rpc("addNote rejected".into()));
+        let (status, body) = seq_api::reply(Err(rejected));
+        assert_eq!(status, topcoat::router::StatusCode::BAD_GATEWAY);
+        assert_eq!(body.0["ok"], json!(false));
+        assert!(body.0["error"].as_str().unwrap().contains("addNote rejected"));
+        let unavailable = SeqApiError::Seq(SeqError::Unavailable("down".into()));
+        assert_eq!(
+            seq_api::reply(Err(unavailable)).0,
+            topcoat::router::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let bad = SeqApiError::BadRequest("chan 16 out of range 0..15".into());
+        let (status, body) = seq_api::reply(Err(bad));
+        assert_eq!(status, topcoat::router::StatusCode::BAD_REQUEST);
+        assert_eq!(body.0, json!({"ok": false, "error": "chan 16 out of range 0..15"}));
+    }
+
+}

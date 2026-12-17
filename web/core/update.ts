@@ -6,14 +6,16 @@ import type {
   AppModel,
   InitialProps,
   LpState,
+  SeqArrangementState,
   PadMode,
   Route,
+  RouteRule,
   SheetKind,
   SheetState,
   SnapshotOpenState,
   ZynthianState,
 } from "../domain/model.js"
-import { EMPTY_MODEL } from "../domain/model.js"
+import { EMPTY_BACKUP, EMPTY_MODEL } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import type { CoreCmd } from "../domain/commands.js"
 import { makeLpSet, makePref } from "../domain/commands.js"
@@ -31,14 +33,41 @@ import {
   withControllerValue,
   withDeckMixer,
 } from "./decks.js"
-import { clamp, deckChannel, keyboardEnd, parseNoteBound } from "./pitch.js"
+import { clamp, deckChannel, keyboardEnd } from "./pitch.js"
 import { effectiveCanvasSize, hitSurface, knobValueDuringDrag } from "./canvas.js"
+import { bankLabelOf, favoriteEntryName } from "./favorites.js"
+import {
+  MAX_ROUTE_ZONES,
+  defaultRouteDraft,
+  draftsFromRules,
+  routeDraftOf,
+  rulesForDev,
+  validateRouteDraft,
+} from "./routes.js"
 import { monitorToggleIntent } from "./monitor.js"
 import {
+  applySeqArrangementView,
   applySeqScenes,
   applySeqState,
   applySeqTiming,
+  parseSeqArrangementRepeats,
   parseSeqTimingInput,
+  seqArrangementActionFailed,
+  seqArrangementAdd,
+  seqArrangementMove,
+  seqArrangementPlayRequested,
+  seqArrangementPlayed,
+  seqArrangementPollFailed,
+  seqArrangementPolled,
+  seqArrangementRemove,
+  seqArrangementSaveRequested,
+  seqArrangementSaveSucceeded,
+  seqArrangementSelectedPhrase,
+  seqArrangementSetLoop,
+  seqArrangementSetPhrase,
+  seqArrangementSetRepeats,
+  seqArrangementStopRequested,
+  seqArrangementStopped,
   seqClearAll as seqClearAllCore,
   seqEditFailed,
   seqEditSucceeded,
@@ -47,6 +76,15 @@ import {
   seqPollPlayhead,
   seqPollState,
   seqQueueFailed,
+  seqRecordActionFailed,
+  seqRecordCancelled,
+  seqRecordCountInUpdated,
+  seqRecordFailed,
+  seqRecordFetched,
+  seqRecordQuantizeUpdated,
+  seqRecordRequested,
+  seqRecordStarted,
+  seqRecordStoppedApplied,
   seqSceneAfterRemove,
   seqSceneIndex,
   seqScenePlaySucceeded,
@@ -124,6 +162,47 @@ const resetSoundAfterRestore = (sound: AppModel["sound"]): AppModel["sound"] => 
   engineMode: "presets",
   presets: { _tag: "Idle" },
   fx: { ...sound.fx, add: { _tag: "Closed" }, error: null, pendingRemove: null },
+})
+
+const routeRulesOf = (model: Pick<AppModel, "routes">): ReadonlyArray<RouteRule> =>
+  model.routes._tag === "Ready" ? model.routes.rules : []
+
+const firstRoutingDeckChan = (model: Pick<AppModel, "z">): number =>
+  decksOf(model).find((d) => d.midiChan !== null)?.midiChan ?? 0
+
+const upsertRouteDraft = (model: AppModel, draft: AppModel["routeDrafts"][number]): AppModel => ({
+  ...model,
+  routeDrafts: [...model.routeDrafts.filter((d) => d.dev !== draft.dev), draft],
+  routeDraftError: null,
+})
+
+const ensureFavorites = (model: AppModel): UpdateResult => {
+  if (model.favorites.loaded || model.favorites.pending) return noCmd(model)
+  return [
+    { ...model, favorites: { ...model.favorites, pending: true, error: null } },
+    [{ _tag: "FetchFavorites" }],
+  ]
+}
+
+const bankLabelFor = (model: AppModel, deckId: number, synthName: string): string => {
+  const st = model.sound.presets
+  if (st._tag !== "Idle" && st.deckId === deckId && st.synthName === synthName) {
+    return bankLabelOf(st.banks, st.bank)
+  }
+  return "0"
+}
+
+const recentPresetCmd = (
+  engine: string,
+  bank: string,
+  preset: string,
+  name?: string,
+): CoreCmd => ({
+  _tag: "RecordRecent",
+  engine,
+  bank,
+  preset,
+  name: name !== undefined && name.trim() !== "" ? name.trim() : favoriteEntryName(bank, preset),
 })
 
 // ---------------------------------------------------------------------------
@@ -345,6 +424,11 @@ const ensureResources = (model: AppModel): UpdateResult => {
     next = { ...next, routes: { _tag: "Loading" } }
     cmds.push({ _tag: "FetchRoutes" })
   }
+  if (route._tag === "SoundPresets" || next.browserOverlay._tag === "Presets") {
+    const fav = ensureFavorites(next)
+    next = fav[0]
+    cmds.push(...fav[1])
+  }
   return [next, cmds]
 }
 
@@ -385,7 +469,7 @@ const applyRouteChange = (
     if (route._tag === "MoreDevice" && !isLaunchpadName(route.name)) {
       const same = prevRoute !== null && prevRoute._tag === "MoreDevice" && prevRoute.name === route.name
       if (!same || options.resetResources === true) {
-        next = { ...next, routes: { _tag: "Loading" }, routeDrafts: [] }
+        next = { ...next, routes: { _tag: "Loading" }, routeDrafts: [], routeDraftError: null }
         cmds.push({ _tag: "FetchRoutes" })
       }
     }
@@ -397,6 +481,8 @@ const applyRouteChange = (
   if (route._tag === "Seq" && prevRoute?._tag !== "Seq") {
     if (!next.seq.scenesLoaded) cmds.push({ _tag: "FetchSeqScenes" })
     if (!next.seq.timingLoaded) cmds.push({ _tag: "FetchSeqTiming" })
+    cmds.push({ _tag: "FetchSeqRecord" })
+    if (!next.seq.arrangement.loaded) cmds.push({ _tag: "FetchSeqArrangement" })
   }
   next = syncVncStatus(next)
   const ensured = ensureResources(next)
@@ -507,6 +593,14 @@ const applyApiState = (
 
 const applyLp = (model: AppModel, lp: LpState): AppModel => ({ ...model, lp })
 
+const saveArrangementUpdate = (model: AppModel, next: SeqArrangementState): UpdateResult => {
+  const requested = seqArrangementSaveRequested(next)
+  return [
+    { ...model, seq: { ...model.seq, arrangement: requested } },
+    [{ _tag: "SeqArrangementSave", items: requested.items, loop: requested.loop }],
+  ]
+}
+
 // ---------------------------------------------------------------------------
 // Core update
 
@@ -555,12 +649,25 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (next.status.tone === "err" && next.status.text === "box unreachable") {
         next = withStatus(next, next.midiConnected ? "ready" : "connecting…", next.midiConnected ? "ok" : "neutral")
       }
+      // The box answered, so we are reachable again: clear the offline banner.
+      if (!next.online) next = { ...next, online: true }
       const ensured = ensureResources(next)
       return ensured
     }
 
     case "StatePollFailed": {
-      return noCmd(withStatus(model, "box unreachable", "err"))
+      // The box is unreachable even when the browser still reports
+      // `navigator.onLine === true` (cached PWA shell served offline), so mark
+      // the model offline to surface `#offline-banner`.
+      return noCmd({ ...withStatus(model, "box unreachable", "err"), online: false })
+    }
+
+    case "OnlineChanged": {
+      if (msg.online === model.online) return noCmd(model)
+      const next: AppModel = { ...model, online: msg.online }
+      // Back online: refresh the box state that went stale while offline.
+      if (!msg.online) return noCmd(next)
+      return [next, [{ _tag: "RefreshAll", reason: "restore" }]]
     }
 
     case "LpPolled": {
@@ -625,7 +732,9 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "PlatformHistoryChanged": {
-      if (!isCompact(model)) return noCmd(model)
+      // Routes are history-driven on desktop too (#/seq workspace), so apply
+      // popstate/hashchange everywhere; compact-only sheet logic below is inert
+      // when no sheet is open.
       const snap = msg.snapshot
       const prevRoute = routeOf(model)
       const prevSheet = sheetKindOf(model.sheet)
@@ -815,10 +924,6 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       return noCmd({ ...model, mixerOpen: false })
     }
 
-    case "ClickedSeqCollapseButton": {
-      return noCmd({ ...model, seqCollapsed: !model.seqCollapsed })
-    }
-
     case "ClickedSnapshotsButton": {
       if (model.snapshot._tag === "Closed") {
         return [{ ...model, snapshot: { _tag: "Loading" } }, [{ _tag: "FetchSnapshots" }]]
@@ -866,6 +971,114 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "HealthFetchFailed": {
       if (model.health._tag !== "Loading") return noCmd(model)
       return noCmd({ ...model, health: { _tag: "Failed", message: msg.message } })
+    }
+
+    // ---- backup & restore --------------------------------------------------
+    case "SelectedBackupFile": {
+      if (msg.name === null) return noCmd(model)
+      return noCmd({
+        ...model,
+        backup: { ...EMPTY_BACKUP, fileName: msg.name, fileSize: msg.size },
+      })
+    }
+
+    case "ClickedBackupRestore": {
+      const busy = model.backup.phase === "reading" || model.backup.phase === "restoring"
+      if (busy) return noCmd(model)
+      if (model.backup.fileName === null) {
+        return noCmd({
+          ...model,
+          backup: {
+            ...model.backup,
+            phase: "error",
+            summary: null,
+            message: "choose a backup file first",
+            restored: [],
+            restartRequired: [],
+          },
+        })
+      }
+      return [
+        {
+          ...model,
+          backup: {
+            ...model.backup,
+            phase: "reading",
+            summary: null,
+            message: null,
+            restored: [],
+            restartRequired: [],
+          },
+        },
+        [{ _tag: "InspectBackupFile" }],
+      ]
+    }
+
+    case "BackupFileInspected": {
+      if (model.backup.phase !== "reading") return noCmd(model)
+      return noCmd({
+        ...model,
+        backup: { ...model.backup, phase: "confirming", summary: msg.summary, message: null },
+      })
+    }
+
+    case "BackupFileRejected": {
+      return noCmd({
+        ...model,
+        backup: {
+          ...model.backup,
+          phase: "error",
+          summary: null,
+          message: msg.message,
+          restored: [],
+          restartRequired: [],
+        },
+      })
+    }
+
+    case "ClickedBackupConfirm": {
+      if (model.backup.phase !== "confirming") return noCmd(model)
+      return [
+        { ...model, backup: { ...model.backup, phase: "restoring", message: null } },
+        [{ _tag: "RestoreBackup" }],
+      ]
+    }
+
+    case "ClickedBackupCancel": {
+      if (model.backup.phase !== "confirming" && model.backup.phase !== "error") return noCmd(model)
+      return noCmd({ ...model, backup: { ...model.backup, phase: "idle", summary: null, message: null } })
+    }
+
+    case "BackupRestored": {
+      return [
+        {
+          ...model,
+          backup: {
+            ...model.backup,
+            phase: "done",
+            summary: null,
+            message: null,
+            restored: [...msg.restored],
+            restartRequired: [...msg.restartRequired],
+          },
+        },
+        // Restored files can change routes, scenes and snapshots: refresh them.
+        [{ _tag: "RefreshAll", reason: "restore" }, { _tag: "FetchRoutes" }],
+      ]
+    }
+
+    case "BackupRestoreFailed": {
+      return noCmd({
+        ...model,
+        backup: {
+          ...model.backup,
+          phase: "error",
+          summary: null,
+          message: msg.message,
+          restored: [],
+          restartRequired: [],
+        },
+      })
     }
 
     case "ClickedFullscreenButton": {
@@ -1316,21 +1529,22 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         const ensured = ensureEngineCatalog(next, true)
         return [ensured[0], ensured[1]]
       }
-      return [
-        {
-          ...model,
-          browserOverlay: {
-            _tag: "Presets",
-            deckId: msg.deckId,
-            banks: [],
-            bank: 0,
-            presets: [],
-            loading: true,
-            error: null,
-          },
+      const opened: AppModel = {
+        ...model,
+        browserOverlay: {
+          _tag: "Presets",
+          deckId: msg.deckId,
+          banks: [],
+          bank: 0,
+          presets: [],
+          query: "",
+          favOnly: false,
+          loading: true,
+          error: null,
         },
-        [{ _tag: "LoadOverlayPresetBanks", deckId: msg.deckId }],
-      ]
+      }
+      const fav = ensureFavorites(opened)
+      return [fav[0], [{ _tag: "LoadOverlayPresetBanks", deckId: msg.deckId }, ...fav[1]]]
     }
 
     case "UpdatedOverlayEngineQuery": {
@@ -1338,6 +1552,22 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       return noCmd({
         ...model,
         browserOverlay: { ...model.browserOverlay, query: msg.query },
+      })
+    }
+
+    case "UpdatedOverlayPresetQuery": {
+      if (model.browserOverlay._tag !== "Presets") return noCmd(model)
+      return noCmd({
+        ...model,
+        browserOverlay: { ...model.browserOverlay, query: msg.query },
+      })
+    }
+
+    case "ClickedOverlayFavToggle": {
+      if (model.browserOverlay._tag !== "Presets") return noCmd(model)
+      return noCmd({
+        ...model,
+        browserOverlay: { ...model.browserOverlay, favOnly: !model.browserOverlay.favOnly },
       })
     }
 
@@ -1368,17 +1598,23 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
 
     case "ClickedOverlayPreset": {
       if (model.browserOverlay._tag !== "Presets") return noCmd(model)
-      return [
-        model,
-        [
-          {
-            _tag: "ChooseOverlayPreset",
-            deckId: model.browserOverlay.deckId,
-            bank: model.browserOverlay.bank,
-            index: msg.index,
-          },
-        ],
+      const overlay = model.browserOverlay
+      const cmds: CoreCmd[] = [
+        {
+          _tag: "ChooseOverlayPreset",
+          deckId: overlay.deckId,
+          bank: overlay.bank,
+          index: msg.index,
+        },
       ]
+      const deck = decksOf(model).find((d) => d.id === overlay.deckId)
+      const syn = synthOf(deck ?? null)
+      const preset = overlay.presets.find((p) => p.index === msg.index)
+      if (syn !== null && preset !== undefined) {
+        const bank = bankLabelOf(overlay.banks, overlay.bank)
+        cmds.push(recentPresetCmd(syn.name, bank, preset.name))
+      }
+      return [model, cmds]
     }
 
     case "OverlayPresetBanksLoaded": {
@@ -1433,6 +1669,153 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       const next: AppModel = { ...applied.model, browserOverlay: { _tag: "Closed" } }
       const ensured = ensureResources(next)
       return ensured
+    }
+
+    // ---- favorites / recents ----------------------------------------------
+    case "ClickedRetryFavorites": {
+      return [
+        { ...model, favorites: { ...model.favorites, pending: true, error: null } },
+        [{ _tag: "FetchFavorites" }],
+      ]
+    }
+
+    case "FavoritesLoaded": {
+      return noCmd({
+        ...model,
+        favorites: {
+          loaded: true,
+          favorites: [...msg.favorites],
+          recents: [...msg.recents],
+          error: null,
+          pending: false,
+        },
+      })
+    }
+
+    case "FavoritesLoadFailed": {
+      return noCmd({
+        ...model,
+        favorites: {
+          ...model.favorites,
+          loaded: true,
+          pending: false,
+          error: msg.message,
+        },
+      })
+    }
+
+    case "ClickedFavoriteToggle": {
+      if (model.favorites.pending) return noCmd(model)
+      return [
+        {
+          ...model,
+          favorites: { ...model.favorites, pending: true, error: null },
+        },
+        [
+          {
+            _tag: "ToggleFavorite",
+            engine: msg.engine,
+            bank: msg.bank,
+            preset: msg.preset,
+            name: msg.name,
+          },
+        ],
+      ]
+    }
+
+    case "FavoriteToggled": {
+      return noCmd({
+        ...model,
+        favorites: {
+          loaded: true,
+          favorites: [...msg.favorites],
+          recents: [...msg.recents],
+          error: null,
+          pending: false,
+        },
+      })
+    }
+
+    case "FavoriteToggleFailed": {
+      return noCmd({
+        ...model,
+        favorites: { ...model.favorites, pending: false, error: msg.message },
+      })
+    }
+
+    case "ClickedFavoritePreset": {
+      const deck =
+        msg.deckId === null
+          ? focusDeck(model)
+          : (decksOf(model).find((d) => d.id === msg.deckId) ?? null)
+      if (deck === null) {
+        return noCmd({
+          ...model,
+          favorites: { ...model.favorites, error: "No deck selected for this preset" },
+        })
+      }
+      const entry = {
+        engine: msg.engine,
+        bank: msg.bank,
+        preset: msg.preset,
+        name: msg.name !== "" ? msg.name : favoriteEntryName(msg.bank, msg.preset),
+      }
+      return [
+        { ...model, favorites: { ...model.favorites, error: null } },
+        [
+          {
+            _tag: "ChooseFavoritePreset",
+            deckId: deck.id,
+            engine: entry.engine,
+            bank: entry.bank,
+            preset: entry.preset,
+            context: msg.context,
+          },
+          recentPresetCmd(entry.engine, entry.bank, entry.preset, entry.name),
+        ],
+      ]
+    }
+
+    case "FavoritePresetChosen": {
+      const applied = applyApiState(model, msg.state)
+      const next: AppModel = {
+        ...applied.model,
+        favorites: { ...applied.model.favorites, error: null },
+        browserOverlay: msg.context === "overlay" ? { _tag: "Closed" } : applied.model.browserOverlay,
+      }
+      const ensured = ensureResources(next)
+      return ensured
+    }
+
+    case "FavoritePresetFailed": {
+      return noCmd({
+        ...model,
+        favorites: { ...model.favorites, pending: false, error: msg.message },
+      })
+    }
+
+    case "RecentRecorded": {
+      return noCmd({
+        ...model,
+        favorites: {
+          ...model.favorites,
+          loaded: true,
+          favorites: [...msg.favorites],
+          recents: [...msg.recents],
+          error: null,
+        },
+      })
+    }
+
+    case "RecentRecordFailed": {
+      return noCmd({
+        ...model,
+        favorites: { ...model.favorites, error: msg.message },
+      })
+    }
+
+    case "SelectedFavoriteFilter": {
+      return noCmd({ ...model, sound: { ...model.sound, favFilter: msg.filter } })
     }
 
     // ---- deck operation results -------------------------------------------
@@ -2118,6 +2501,324 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       ]
     }
 
+    // ---- sequencer v3: MIDI recording + song arrangement -------------------
+    case "ClickedSeqRecord": {
+      const record = model.seq.record
+      if (record.pending > 0 || model.seq.scenesBusy) return noCmd(model)
+      const requested = seqRecordRequested(record)
+      const next: AppModel = {
+        ...model,
+        seq: { ...model.seq, record: requested },
+      }
+      if (record.recording) {
+        return [next, [{ _tag: "SeqRecordStop" }]]
+      }
+      return [
+        next,
+        [
+          {
+            _tag: "SeqRecordStart",
+            phrase: model.seqScene,
+            chan: null,
+            countIn: record.countIn,
+            quantize: record.quantize,
+            replace: record.replace,
+          },
+        ],
+      ]
+    }
+
+    case "ClickedSeqRecordCancel": {
+      const record = model.seq.record
+      if (record.pending > 0 || !record.recording) return noCmd(model)
+      return [
+        { ...model, seq: { ...model.seq, record: seqRecordRequested(record) } },
+        [{ _tag: "SeqRecordCancel" }],
+      ]
+    }
+
+    case "UpdatedSeqRecordCountIn": {
+      if (model.seq.record.recording || model.seq.record.pending > 0) return noCmd(model)
+      return noCmd({
+        ...model,
+        seq: { ...model.seq, record: seqRecordCountInUpdated(model.seq.record, msg.value) },
+      })
+    }
+
+    case "UpdatedSeqRecordQuantize": {
+      if (model.seq.record.recording || model.seq.record.pending > 0) return noCmd(model)
+      return noCmd({
+        ...model,
+        seq: { ...model.seq, record: seqRecordQuantizeUpdated(model.seq.record, msg.value) },
+      })
+    }
+
+    case "SeqRecordFetched": {
+      return noCmd({
+        ...model,
+        seq: { ...model.seq, record: seqRecordFetched(model.seq.record, msg.status) },
+      })
+    }
+
+    case "SeqRecordStarted": {
+      const nextRecord = seqRecordStarted(model.seq.record, msg.status)
+      const nextSeq = {
+        ...model.seq,
+        record: nextRecord,
+        playing: msg.status.recording ? true : model.seq.playing,
+        step: msg.status.recording ? 0 : model.seq.step,
+        scenes: model.seq.scenes.map((scene) =>
+          scene.index === model.seqScene && msg.status.recording
+            ? { ...scene, playing: true }
+            : scene,
+        ),
+      }
+      return noCmd({ ...model, seq: nextSeq })
+    }
+
+    case "SeqRecordStopped": {
+      const seq = seqRecordStoppedApplied(
+        model.seq,
+        msg.status,
+        msg.view,
+        decksOf(model),
+        model.seqScene,
+      )
+      return noCmd({ ...model, seq })
+    }
+
+    case "SeqRecordCancelled": {
+      return noCmd({
+        ...model,
+        seq: { ...model.seq, record: seqRecordCancelled(model.seq.record, msg.status) },
+      })
+    }
+
+    case "SeqRecordFailed": {
+      return noCmd({
+        ...model,
+        seq: { ...model.seq, record: seqRecordFailed(model.seq.record, msg.message) },
+      })
+    }
+
+    case "SeqRecordActionFailed": {
+      return noCmd({
+        ...model,
+        seq: { ...model.seq, record: seqRecordActionFailed(model.seq.record, msg.message) },
+      })
+    }
+
+    case "ClickedSeqArrAdd": {
+      const arrangement = model.seq.arrangement
+      if (arrangement.playing) return noCmd(model)
+      const next = seqArrangementAdd(arrangement, model.seqScene)
+      if (next.items === arrangement.items) {
+        return noCmd({ ...model, seq: { ...model.seq, arrangement: next } })
+      }
+      return saveArrangementUpdate(model, next)
+    }
+
+    case "ClickedSeqArrRemove": {
+      const arrangement = model.seq.arrangement
+      if (arrangement.playing) return noCmd(model)
+      const next = seqArrangementRemove(arrangement, msg.index)
+      if (next === arrangement) return noCmd(model)
+      return saveArrangementUpdate(model, next)
+    }
+
+    case "ClickedSeqArrMove": {
+      const arrangement = model.seq.arrangement
+      if (arrangement.playing) return noCmd(model)
+      const next = seqArrangementMove(arrangement, msg.index, msg.delta)
+      if (next === arrangement) return noCmd(model)
+      return saveArrangementUpdate(model, next)
+    }
+
+    case "UpdatedSeqArrScene": {
+      const arrangement = model.seq.arrangement
+      if (arrangement.playing) return noCmd(model)
+      const phrase = Number(msg.value)
+      const next = seqArrangementSetPhrase(arrangement, msg.index, phrase)
+      if (next.items === arrangement.items) {
+        return noCmd({ ...model, seq: { ...model.seq, arrangement: next } })
+      }
+      return saveArrangementUpdate(model, next)
+    }
+
+    case "UpdatedSeqArrRepeats": {
+      const arrangement = model.seq.arrangement
+      if (arrangement.playing) return noCmd(model)
+      const repeats = parseSeqArrangementRepeats(msg.value)
+      if (repeats === null) {
+        return noCmd({
+          ...model,
+          seq: {
+            ...model.seq,
+            arrangement: { ...arrangement, error: "repeats must be 1..32" },
+          },
+        })
+      }
+      const next = seqArrangementSetRepeats(arrangement, msg.index, repeats)
+      if (next.items === arrangement.items) {
+        return noCmd({ ...model, seq: { ...model.seq, arrangement: next } })
+      }
+      return saveArrangementUpdate(model, next)
+    }
+
+    case "UpdatedSeqArrLoop": {
+      const arrangement = model.seq.arrangement
+      if (arrangement.playing) return noCmd(model)
+      const next = seqArrangementSetLoop(arrangement, msg.loop)
+      if (next === arrangement) return noCmd(model)
+      return saveArrangementUpdate(model, next)
+    }
+
+    case "ClickedSeqArrPlay": {
+      const arrangement = model.seq.arrangement
+      if (
+        arrangement.playing ||
+        arrangement.pending > 0 ||
+        arrangement.items.length === 0 ||
+        model.seq.record.recording
+      ) {
+        return noCmd(model)
+      }
+      return [
+        {
+          ...model,
+          seq: { ...model.seq, arrangement: seqArrangementPlayRequested(arrangement) },
+        },
+        [{ _tag: "SeqArrangementPlay" }],
+      ]
+    }
+
+    case "ClickedSeqArrStop": {
+      const arrangement = model.seq.arrangement
+      if (!arrangement.playing || arrangement.pending > 0) return noCmd(model)
+      return [
+        {
+          ...model,
+          seq: { ...model.seq, arrangement: seqArrangementStopRequested(arrangement) },
+        },
+        [{ _tag: "SeqArrangementStop" }],
+      ]
+    }
+
+    case "SeqArrangementFetched": {
+      if (model.seq.arrangement.pending > 0) return noCmd(model)
+      return noCmd({
+        ...model,
+        seq: {
+          ...model.seq,
+          arrangement: applySeqArrangementView(model.seq.arrangement, msg.view),
+        },
+      })
+    }
+
+    case "SeqArrangementSaved": {
+      return noCmd({
+        ...model,
+        seq: {
+          ...model.seq,
+          arrangement: seqArrangementSaveSucceeded(model.seq.arrangement, msg.view),
+        },
+      })
+    }
+
+    case "SeqArrangementPlayed": {
+      const arrangement = seqArrangementPlayed(model.seq.arrangement, msg.view)
+      const phrase = seqArrangementSelectedPhrase(msg.view)
+      const targetScene =
+        phrase !== null &&
+        phrase !== model.seqScene &&
+        (model.seq.scenes.length === 0 || model.seq.scenes.some((s) => s.index === phrase))
+          ? phrase
+          : null
+      const nextSeq = {
+        ...model.seq,
+        arrangement,
+        playing: msg.view.playing,
+        step: 0,
+        ...(targetScene !== null ? { scenesBusy: true } : {}),
+      }
+      const cmds: CoreCmd[] =
+        targetScene !== null ? [{ _tag: "SeqSceneLoad", index: targetScene }] : []
+      return [
+        {
+          ...model,
+          seqScene: targetScene ?? model.seqScene,
+          seq: nextSeq,
+        },
+        cmds,
+      ]
+    }
+
+    case "SeqArrangementStopped": {
+      const arrangement = seqArrangementStopped(model.seq.arrangement, msg.view)
+      return [
+        {
+          ...model,
+          seq: {
+            ...model.seq,
+            arrangement,
+            playing: false,
+            step: 0,
+            playSteps: [],
+          },
+        },
+        [{ _tag: "FetchSeqScenes" }],
+      ]
+    }
+
+    case "SeqArrangementPolled": {
+      const current = model.seq.arrangement
+      if (current.pending > 0) return noCmd(model)
+      const arrangement = seqArrangementPolled(current, msg.view)
+      const cmds: CoreCmd[] = []
+      let nextSeq = { ...model.seq, arrangement }
+      let seqScene = model.seqScene
+      if (current.playing && !msg.view.playing) {
+        nextSeq = { ...nextSeq, playing: false, step: 0, playSteps: [] }
+        cmds.push({ _tag: "FetchSeqScenes" })
+      } else if (msg.view.playing) {
+        nextSeq = { ...nextSeq, playing: true }
+      }
+      const phrase = seqArrangementSelectedPhrase(msg.view)
+      const canSelect =
+        msg.view.playing &&
+        phrase !== null &&
+        (model.seq.scenes.length === 0 || model.seq.scenes.some((s) => s.index === phrase))
+      if (canSelect && phrase !== null && phrase !== seqScene) {
+        seqScene = phrase
+        nextSeq = { ...nextSeq, scenesBusy: true }
+        cmds.push({ _tag: "SeqSceneLoad", index: phrase })
+      }
+      return [{ ...model, seqScene, seq: nextSeq }, cmds]
+    }
+
+    case "SeqArrangementActionFailed": {
+      const arrangement = seqArrangementActionFailed(
+        model.seq.arrangement,
+        msg.operation,
+        msg.message,
+      )
+      const next: AppModel = { ...model, seq: { ...model.seq, arrangement } }
+      if (msg.operation !== "fetch" && arrangement.pending === 0) {
+        return [next, [{ _tag: "FetchSeqArrangement" }]]
+      }
+      return noCmd(next)
+    }
+
+    case "SeqArrangementPollFailed": {
+      return noCmd({
+        ...model,
+        seq: {
+          ...model.seq,
+          arrangement: seqArrangementPollFailed(model.seq.arrangement, msg.message),
+        },
+      })
+    }
+
     // ---- sound: presets ----------------------------------------------------
     case "ClickedSoundPresetPrev":
     case "ClickedSoundPresetNext": {
@@ -2136,20 +2837,25 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       const syn = synthOf(deck)
       if (deck === null || syn === null) return noCmd(model)
       const st = model.sound.presets
-      const bank =
-        st._tag !== "Idle" && st.deckId === deck.id && st.synthName === syn.name ? st.bank : 0
-      return [
-        model,
-        [
-          {
-            _tag: "ChooseSoundPreset",
-            deckId: deck.id,
-            synthName: syn.name,
-            bank,
-            index: msg.index,
-          },
-        ],
+      const sameTarget = st._tag !== "Idle" && st.deckId === deck.id && st.synthName === syn.name
+      const bank = sameTarget ? st.bank : 0
+      const cmds: CoreCmd[] = [
+        {
+          _tag: "ChooseSoundPreset",
+          deckId: deck.id,
+          synthName: syn.name,
+          bank,
+          index: msg.index,
+        },
       ]
+      if (sameTarget) {
+        const preset = st.presets.find((p) => p.index === msg.index)
+        if (preset !== undefined) {
+          const bankName = bankLabelOf(st.banks, st.bank)
+          cmds.push(recentPresetCmd(syn.name, bankName, preset.name))
+        }
+      }
+      return [model, cmds]
     }
 
     case "ClickedSoundPresetRetry": {
@@ -2291,7 +2997,13 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "PresetStepped": {
       const applied = applyApiState(model, msg.state)
       const ensured = ensureResources(applied.model)
-      return ensured
+      const next = ensured[0]
+      const deck = focusDeck(next)
+      const syn = synthOf(deck)
+      const preset = syn?.preset?.trim() ?? ""
+      if (deck === null || syn === null || preset === "") return ensured
+      const bank = bankLabelFor(next, deck.id, syn.name)
+      return [next, [...ensured[1], recentPresetCmd(syn.name, bank, preset)]]
     }
 
     case "SoundPresetActionFailed": {
@@ -2549,11 +3261,12 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (isLaunchpadName(msg.name)) {
         return noCmd({ ...model, browserOverlay: { _tag: "DeviceInfo", name: msg.name } })
       }
-      let next: AppModel = {
+      const next: AppModel = {
         ...model,
         browserOverlay: { _tag: "DeviceRoute", name: msg.name },
         routes: { _tag: "Loading" },
         routeDrafts: [],
+        routeDraftError: null,
       }
       return [next, [{ _tag: "FetchRoutes" }]]
     }
@@ -2561,28 +3274,82 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "UpdatedRouteLo":
     case "UpdatedRouteHi": {
       const dev = msg.dev
-      const rules = model.routes._tag === "Ready" ? model.routes.rules : []
-      const existing = model.routeDrafts.find((d) => d.dev === dev)
-      const rule = rules.find((r) => r.dev === dev)
-      const prevLo = existing?.lo ?? String(rule?.lo ?? 0)
-      const prevHi = existing?.hi ?? String(rule?.hi ?? 127)
+      const rules = routeRulesOf(model)
       const draft =
-        msg._tag === "UpdatedRouteLo"
-          ? { dev, lo: msg.value, hi: prevHi }
-          : { dev, lo: prevLo, hi: msg.value }
-      const routeDrafts = [...model.routeDrafts.filter((d) => d.dev !== dev), draft]
-      return noCmd({ ...model, routeDrafts })
+        routeDraftOf(model, dev) ?? defaultRouteDraft(dev, rules, decksOf(model))
+      const zones = draft.zones.map((zone, i) => {
+        if (i !== msg.zone) return zone
+        return msg._tag === "UpdatedRouteLo"
+          ? { ...zone, lo: msg.value }
+          : { ...zone, hi: msg.value }
+      })
+      return noCmd(upsertRouteDraft(model, { dev, zones }))
+    }
+
+    case "SelectedRouteZoneDeck": {
+      const rules = routeRulesOf(model)
+      const draft =
+        routeDraftOf(model, msg.dev) ?? defaultRouteDraft(msg.dev, rules, decksOf(model))
+      const zones = draft.zones.map((zone, i) =>
+        i === msg.zone ? { ...zone, chan: msg.chan } : zone,
+      )
+      return noCmd(upsertRouteDraft(model, { dev: msg.dev, zones }))
+    }
+
+    case "ClickedRouteAddZone": {
+      const rules = routeRulesOf(model)
+      const draft =
+        routeDraftOf(model, msg.dev) ?? defaultRouteDraft(msg.dev, rules, decksOf(model))
+      if (draft.zones.length >= MAX_ROUTE_ZONES) return noCmd(model)
+      const zone = { lo: "0", hi: "127", chan: firstRoutingDeckChan(model) }
+      return noCmd(upsertRouteDraft(model, { dev: msg.dev, zones: [...draft.zones, zone] }))
+    }
+
+    case "ClickedRouteRemoveZone": {
+      const rules = routeRulesOf(model)
+      const draft =
+        routeDraftOf(model, msg.dev) ?? defaultRouteDraft(msg.dev, rules, decksOf(model))
+      if (draft.zones.length <= 1) return noCmd(model)
+      const zones = draft.zones.filter((_, i) => i !== msg.zone)
+      return noCmd(upsertRouteDraft(model, { dev: msg.dev, zones }))
+    }
+
+    case "ClickedRouteApply": {
+      const rules = routeRulesOf(model)
+      const draft =
+        routeDraftOf(model, msg.capture) ??
+        defaultRouteDraft(msg.capture, rules, decksOf(model))
+      const validation = validateRouteDraft(draft)
+      if (!validation.ok) {
+        return noCmd({ ...model, routeDraftError: validation.error })
+      }
+      const context = isCompact(model) && routeOf(model)._tag === "MoreDevice" ? "page" : "overlay"
+      return [
+        { ...model, routeDraftError: null },
+        [
+          {
+            _tag: "ConfigureDeviceZones",
+            deviceName: msg.deviceName,
+            capture: msg.capture,
+            zmip: msg.zmip,
+            zones: [...validation.zones],
+            context,
+          },
+        ],
+      ]
     }
 
     case "SelectedDeviceRouteMode": {
-      const rules = model.routes._tag === "Ready" ? model.routes.rules : []
-      const existing = model.routeDrafts.find((d) => d.dev === msg.capture)
-      const rule = rules.find((r) => r.dev === msg.capture)
-      const lo = parseNoteBound(existing?.lo ?? String(rule?.lo ?? 0), 0)
-      const hi = parseNoteBound(existing?.hi ?? String(rule?.hi ?? 127), 127)
+      if (msg.mode._tag === "Zones") {
+        const rules = routeRulesOf(model)
+        const draft =
+          routeDraftOf(model, msg.capture) ??
+          defaultRouteDraft(msg.capture, rules, decksOf(model))
+        return noCmd(upsertRouteDraft(model, draft))
+      }
       const context = isCompact(model) && routeOf(model)._tag === "MoreDevice" ? "page" : "overlay"
       return [
-        model,
+        { ...model, routeDraftError: null },
         [
           {
             _tag: "ConfigureDevice",
@@ -2590,8 +3357,6 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
             capture: msg.capture,
             zmip: msg.zmip,
             mode: msg.mode,
-            lo,
-            hi,
             context,
           },
         ],
@@ -2599,25 +3364,43 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "RoutesLoaded": {
-      return noCmd({ ...model, routes: { _tag: "Ready", rules: [...msg.rules] } })
+      return noCmd({
+        ...model,
+        routes: { _tag: "Ready", rules: [...msg.rules] },
+        routeDrafts: [...draftsFromRules(msg.rules)],
+        routeDraftError: null,
+      })
     }
 
     case "RoutesLoadFailed": {
-      return noCmd({ ...model, routes: { _tag: "Failed", message: msg.message } })
+      return noCmd({
+        ...model,
+        routes: { _tag: "Failed", message: msg.message },
+        routeDraftError: msg.message,
+      })
     }
 
     case "ClickedRetryRoutes": {
       return [
-        { ...model, routes: { _tag: "Loading" } },
+        { ...model, routes: { _tag: "Loading" }, routeDraftError: null },
         [{ _tag: "FetchRoutes" }],
       ]
     }
 
     case "DeviceConfigured": {
+      const captureRules = rulesForDev(msg.rules, msg.capture)
+      const draft =
+        captureRules.length > 0
+          ? { dev: msg.capture, zones: captureRules.map((r) => ({ lo: String(r.lo), hi: String(r.hi), chan: r.chan })) }
+          : null
       let next: AppModel = {
         ...model,
         routes: { _tag: "Ready", rules: [...msg.rules] },
-        routeDrafts: model.routeDrafts.filter((d) => d.dev !== msg.capture),
+        routeDrafts: [
+          ...model.routeDrafts.filter((d) => d.dev !== msg.capture),
+          ...(draft === null ? [] : [draft]),
+        ],
+        routeDraftError: null,
         browserOverlay: msg.context === "overlay" ? { _tag: "Closed" } : model.browserOverlay,
       }
       if (msg.mode._tag === "Follow") {
@@ -2639,6 +3422,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       return noCmd({
         ...withStatus(model, msg.message, "err"),
         routes: { _tag: "Failed", message: msg.message },
+        routeDraftError: msg.message,
       })
     }
 
