@@ -42,7 +42,7 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   * USB hotplug is handled automatically; capture indices are rewired after replug.
 * **Hardware MIDI keyboards** play the focused deck, with per-device routing rules
   supporting multiple note **zones/layers** (split or overlap ranges onto different
-  decks/channels, with stop-focuson/panic on edits).
+  decks/channels, route changes stop old notes safely).
 * **Panic** (button or Space) sends all-notes-off/all-sound-off on every channel.
 
 ### Shape the sound
