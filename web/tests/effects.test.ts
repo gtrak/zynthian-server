@@ -1205,8 +1205,8 @@ describe("core command interpreter", () => {
 
     const setAction: MpkActionPayload = {
       _tag: "Set",
-      keysDeck: null,
-      padsDeck: 4,
+      keysChan: null,
+      padsChan: 4,
       knobActions: ["none", "presets", "focusDeck", "rack1", "rack2", "rack3", "level", "balance"],
     }
     const setDone = await runCore(

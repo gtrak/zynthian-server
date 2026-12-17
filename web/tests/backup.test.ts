@@ -229,6 +229,7 @@ describe("backup panel markup", () => {
       expect(source).toContain(`.id("${id}")`)
     }
     expect(source).toContain("Backup & restore")
+    expect(source).toContain("decks + recovery snapshot")
     expect(source).toContain("healthPanelBody")
     expect(source).toContain("backupPanelBody")
   })

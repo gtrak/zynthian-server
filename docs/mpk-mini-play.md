@@ -198,17 +198,24 @@ default CC 70–77.)
 ### 3.3 Persistence, API and backup
 
 * `GET /api/mpk/state` — live profile snapshot: devices (`name`, `capture`,
-  `zmip`, `kind`, `ccs`), `owned`, saved `keysDeck` / `padsDeck`, resolved
-  `keysChan` / `padsChan` and titles, focused deck summary, `knobActions`,
-  `knobCcs`, `knobValues`, `lastAction`, and deck list.
-* `POST /api/mpk/action` — `set` (keysDeck/padsDeck/knobActions), `preset`
-  (step ±1), `focus` (step ±1), or `cc` (inject a knob CC for remote/automation;
-  same path as hardware).  Invalid bodies return 400 `{"ok":false,"error":...}`;
-  success returns the full state snapshot.
+  `zmip`, `kind`, `ccs`), `owned`, saved **channel** targets `keysChan` /
+  `padsChan` (`null` or 0..15), resolved `keysTarget` / `padsTarget` channels
+  and titles, focused deck summary, `knobActions`, `knobCcs`, `knobValues`,
+  `lastAction`, and deck list.
+* `POST /api/mpk/action` — `set` (`keysChan`/`padsChan`/`knobActions`),
+  `preset` (step ±1), `focus` (step ±1), or `cc` (inject a knob CC for
+  remote/automation; same path as hardware).  Invalid bodies return 400
+  `{"ok":false,"error":...}`; success returns the full state snapshot.
 * Settings persist atomically in `/zynthian/zynthian-my-data/webui-mpk.json`
-  (`WEBUI_MPK_SETTINGS` test override).  The file is included in backups; a
-  restore reports it in `restart_required` because the running MPK task owns
-  its in-memory settings.
+  (`WEBUI_MPK_SETTINGS` test override):
+  `{"keysChan":null,"padsChan":null,"knobActions":[...8...]}`.  Targets are
+  stable MIDI channels, not deck/chain ids, so they survive deck recovery and
+  chain recreation; a fixed channel with no live deck resolves to that channel
+  with a null title.  Old `keysDeck`/`padsDeck` files are migrated once by
+  resolving the deck id against the live decks and rewriting the file in the
+  channel format (including files whose legacy fields were `null`).  The file
+  is included in backups; a restore reports it in `restart_required` because
+  the running MPK task owns its in-memory settings.
 
 ### 3.4 Gotchas
 
@@ -216,7 +223,9 @@ default CC 70–77.)
   sounds; knobs control internal FX instead of assigned CCs).  Turn it OFF for
   Zynthian.
 * If a pad produces no sound, check the pads target: default is the focused
-  deck; choose a drum/percussion deck as the pads target for drum-kit pads.
+  deck; choose a drum/percussion deck's channel as the pads target for
+  drum-kit pads.  Channel targets remain valid even if decks are recreated from
+  the recovery snapshot.
 * The Selector Knob's display/menu and Favorites/Keys/Drums buttons are
   internal-only; the Editor (`.mpkplay` favorites) is a computer-side tool and
   is not required for using the MPK with Zynthian.

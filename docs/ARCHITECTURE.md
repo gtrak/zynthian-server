@@ -144,7 +144,8 @@ uses a maintenance window) and provide a `--revert` path.
 | Path | Owner | Contents |
 |---|---|---|
 | `/zynthian/zynthian-my-data/zynseq/` | `zynseq` | patterns/phrases/sequences (engine-owned) |
-| `/zynthian/zynthian-my-data/webui-decks.json` | Rust + ctrldev | deck metadata and restore records |
+| `/zynthian/zynthian-my-data/webui-decks.json` | Rust + ctrldev | minimal deck lane topology (`midi_chan`/`title`/`engine`) |
+| `/zynthian/zynthian-my-data/webui-deck-recovery.zss` | ctrldev | hidden deck recovery snapshot (chains/mixer/presets) |
 | `/zynthian/zynthian-my-data/webui-launchpad.json` | Rust | Launchpad surface settings |
 | `/zynthian/zynthian-my-data/webui-mpk.json` | Rust | MPK mini play profile settings |
 | `/zynthian/zynthian-my-data/webui-routes.json` | Rust | per-device MIDI routing rules |
@@ -247,13 +248,13 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
 
 ## Backup, restore and version (`src/backup_api.rs`)
 
-* **Allowlist only.** Exactly seven data files can be exported or replaced
-  (`webui-decks.json`, `webui-routes.json`, `webui-seq.json`,
-  `webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`,
-  `webui-mpk.json`) under the data directory (`/zynthian/zynthian-my-data`,
-  `WEBUI_DATA_DIR` for tests).  Certificates, secrets, `.bak` copies and any
-  other path can never be read or written; unknown keys in an uploaded envelope
-  are rejected.
+* **Allowlist only.** Exactly eight data files can be exported or replaced
+  (`webui-decks.json`, `webui-deck-recovery.zss`, `webui-routes.json`,
+  `webui-seq.json`, `webui-setlist.json`, `webui-launchpad.json`,
+  `webui-favorites.json`, `webui-mpk.json`) under the data directory
+  (`/zynthian/zynthian-my-data`, `WEBUI_DATA_DIR` for tests).  Certificates,
+  secrets, `.bak` copies and any other path can never be read or written;
+  unknown keys in an uploaded envelope are rejected.
 * **Export.** `GET /api/backup` reads the allowlisted files that exist (missing
   ones skipped, unreadable/invalid JSON fails with a clear 500) and returns the
   `zynthian-webui-backup` envelope as `zynthian-webui-backup.json` with
@@ -264,9 +265,10 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
   existing target aside, stages every new body in a temp file and renames them
   into place; a failed rename rolls the already-replaced files back.  A restore
   of `webui-routes.json` reloads the live route table (RT table republished,
-  ctrldev unroute re-applied off the request path); decks, Launchpad and MPK
-  settings are reported in `restart_required` because the Zynthian UI driver
-  and the running Launchpad / MPK tasks own them.
+  ctrldev unroute re-applied off the request path); decks + the recovery
+  snapshot, Launchpad and MPK settings are reported in `restart_required`
+  because the Zynthian UI driver and the running Launchpad / MPK tasks own
+  them.
 * **UI.** The health overlay (desktop) and More → About (compact) share
   `backupPanelBody`: download link, file picker, restore button, confirm prompt
   and status line (`#backup-download`, `#backup-file`, `#backup-restore`,
@@ -293,13 +295,42 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
   preserved; mapped knob CCs and non-channel messages are dropped because
   `mpk.rs` handles those CCs asynchronously.  Unmapped CCs, pitch bend,
   aftertouch and sustain pass through on their target channel.
-* **Targets & actions.** `keysDeck`/`padsDeck` settings are deck ids (`null` =
-  follow focused deck / follow keys); the task polls `state.json` (using
-  `active_chain_id` added by the ctrldev driver) and republishes the transform
-  when targets change.  The 8 Q-Link knobs map to relative `presets`/`focusDeck`
-  (first CC baseline, ±4 CC per step) or absolute `rack1`..`rack8`/`level`/
-  `balance` actions executed through ctrldev `preset_step`/`focus`/`set_param`/
-  `mixer`; `none` passes through.  Settings are atomic in `webui-mpk.json` with
-  a `.bak` fallback.  `GET /api/mpk/state` and `POST /api/mpk/action` mirror and
-  remote the task; the SPA polls the state every 500 ms and renders the shared
-  profile panel on compact and desktop.
+* **Targets & actions.** `keysChan`/`padsChan` settings are stable MIDI
+  channels (`null` = follow focused deck / follow keys); the task polls
+  `state.json` (using `active_chain_id` added by the ctrldev driver) and
+  republishes the transform when targets change.  Old `keysDeck`/`padsDeck`
+  files are migrated once to channels.  The 8 Q-Link knobs map to relative
+  `presets`/`focusDeck` (first CC baseline, ±4 CC per step) or absolute
+  `rack1`..`rack8`/`level`/`balance` actions executed through ctrldev
+  `preset_step`/`focus`/`set_param`/`mixer`; `none` passes through.  Settings
+  are atomic in `webui-mpk.json` with a `.bak` fallback.  `GET /api/mpk/state`
+  and `POST /api/mpk/action` mirror and remote the task; the SPA polls the
+  state every 500 ms and renders the shared profile panel on compact and
+  desktop.
+
+## Deck persistence and recovery snapshot
+
+`webui-decks.json` is deliberately **topology only**: one
+`{"midi_chan","title","engine"}` record per MIDI channel.  Live bank/preset,
+FX, mixer and controller values are derived from `chain_manager` on every
+`/api/state` snapshot, avoiding a second source of truth.  The mapping is
+rewritten after topology-changing ctrldev commands, snapshot/ZS3 loads and
+recovery saves; it still drives stray-chain cleanup, the minimal restore
+fallback and backup/restore.
+
+The sound/mix/deck state lives in a hidden real Zynthian snapshot at
+`/zynthian/zynthian-my-data/webui-deck-recovery.zss` (not listed in the user
+snapshot UI; `last_snapshot_fpath` is preserved around save/load).  Dirty
+ctrldev mutations mark the recovery snapshot dirty and flush at most every 2 s;
+explicit loads/API calls and clean webui shutdown force a save.  The save is
+atomic (`.tmp` + rename).  Restore calls
+`load_snapshot(path, load_chains=True, load_sequences=False)`, re-owns
+Launchpad/MPK/WebUI MIDI routing, refreshes the minimal mapping, and preserves
+the live sequence tempo/selected phrase.  Startup waits 12 s for an empty
+Zynthian UI, tries this recovery snapshot first, and only falls back to
+recreating bare lanes from `webui-decks.json` when no valid snapshot exists.
+The mixer command drives the mixer processor zcontrollers so snapshots capture
+level/balance/mute/solo changes.  `GET /api/decks/recovery`,
+`POST /api/decks/recovery/save` and confirmed
+`POST /api/decks/recovery/restore` expose status/save/load; backup/restore
+includes the recovery snapshot with snapshot-shape validation.

@@ -491,6 +491,7 @@ async fn main() {
     tokio::spawn({
         let lp = state.lp.clone();
         let mpk = state.mpk.clone();
+        let state = state.clone();
         async move {
             let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
             let term = async {
@@ -508,12 +509,20 @@ async fn main() {
             eprintln!("shutdown: signal received");
             // Hard exit bound: if the runtime or a libjack call wedges during
             // teardown, systemd would otherwise SIGKILL us after 90 s (which
-            // can leave jackd wedged).  Give the Live-mode + MPK-release SysEx
-            // 900 ms.
+            // can leave jackd wedged).  Bound the recovery snapshot save (1 s)
+            // plus the Live-mode and MPK-release SysEx within 2800 ms.
             std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(900));
+                std::thread::sleep(std::time::Duration::from_millis(2800));
                 std::process::exit(0);
             });
+            if let Err(e) = crate::snapshot_api::deck_recovery_save_with_timeout(
+                &state,
+                std::time::Duration::from_millis(1000),
+            )
+            .await
+            {
+                eprintln!("shutdown: deck recovery save failed: {e}");
+            }
             lp.shutdown().await;
             mpk.shutdown().await;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -1138,26 +1147,21 @@ pub(crate) async fn send_ctrl_wait(
 
 /// Recreate the saved decks on the box.
 ///
-/// Done here (not inside the Zynthian UI process) because each command then
-/// takes the same safe path the browser uses: one command at a time, each
-/// clearing the busy splash.  Zynthian's own last-state restore is broken on
-/// this box (zynseq UTF-8 bug), so we own this little persistence layer.
+/// Tries the hidden Zynthian recovery snapshot first (chains/mixer/presets,
+/// `load_sequences=False`); when unavailable it recreates the minimal
+/// channel/title/engine topology from `webui-decks.json`.  Done here (not
+/// inside the Zynthian UI process) because each command then takes the same
+/// safe path the browser uses: one command at a time, each clearing the busy
+/// splash.  Zynthian's own last-state restore is broken on this box (zynseq
+/// UTF-8 bug), so we own this little persistence layer.
 async fn restore_decks_once(state: &Arc<AppState>) {
-    // The deck file is the source of truth.  If it is unreadable/corrupt
-    // (but not an explicit empty list), fall back to the previous good copy.
-    let mut saved = read_json_file(DECKS_FILE);
-    if saved.get("decks").and_then(|d| d.as_array()).is_none() {
-        saved = read_json_file(&format!("{}.bak", DECKS_FILE));
-    }
-    let decks = match saved.get("decks").and_then(|d| d.as_array()) {
-        Some(d) if !d.is_empty() => d.clone(),
-        _ => return,
-    };
     // Wait until the driver answers at all (the UI takes ~15 s to start).
+    let mut z = serde_json::Value::Null;
     let mut alive = false;
     for _ in 0..40 {
-        let z = send_cmd_wait(state, serde_json::json!({"cmd": "state"})).await;
-        if !z.is_null() {
+        let resp = send_cmd_wait(state, serde_json::json!({"cmd": "state"})).await;
+        if !resp.is_null() {
+            z = resp;
             alive = true;
             break;
         }
@@ -1166,11 +1170,37 @@ async fn restore_decks_once(state: &Arc<AppState>) {
     if !alive {
         return;
     }
+    // Zynthian's own session restore may already have populated decks.
+    if !deck_channels(&z).is_empty() {
+        return;
+    }
+    // Full recovery snapshot first: it owns sound/mix state and leaves
+    // sequencer scenes untouched (`load_sequences=False` in the driver).
+    match snapshot_api::deck_recovery_load(state).await {
+        Ok(_) => {
+            println!("restore: loaded deck recovery snapshot");
+            reapply_device_routes(state).await;
+            return;
+        }
+        Err(e) => {
+            println!("restore: recovery snapshot unavailable ({e})");
+        }
+    }
+    // Fallback: minimal topology file.  If it is unreadable/corrupt (but not
+    // an explicit empty list), fall back to the previous good copy.
+    let mut saved = read_json_file(DECKS_FILE);
+    if saved.get("decks").and_then(|d| d.as_array()).is_none() {
+        saved = read_json_file(&format!("{}.bak", DECKS_FILE));
+    }
+    let decks = match saved.get("decks").and_then(|d| d.as_array()) {
+        Some(d) if !d.is_empty() => d.clone(),
+        _ => return,
+    };
 
     // Never create a duplicate lane: Zynthian's own (partial) session restore
     // may already have restored some channels, and repeated restores can race
     // it.  One deck per MIDI channel; skip channels that exist already.
-    let mut present = deck_channels(&send_cmd_wait(state, serde_json::json!({"cmd": "state"})).await);
+    let mut present = deck_channels(&z);
     let mut seen = Vec::new();
     for d in decks {
         let Some(want) = d.get("midi_chan").and_then(|v| v.as_i64()) else {
@@ -1225,36 +1255,12 @@ async fn restore_decks_once(state: &Arc<AppState>) {
             .await;
             continue;
         }
-        // A record with a real preset name gets recalled; engines like
-        // ZynAddSubFX store preset_index=0 with preset_name=null, where
-        // set_preset would fail (unresolved preset path).
-        let preset_name = d.get("preset_name").and_then(|v| v.as_str()).unwrap_or("");
-        if !preset_name.is_empty() && d.get("preset_index").and_then(|v| v.as_i64()).is_some() {
-            let idx = d.get("preset_index").and_then(|v| v.as_i64()).unwrap_or(0);
-            let bank = d.get("bank").and_then(|v| v.as_i64()).unwrap_or(0);
-            send_cmd_wait(
-                state,
-                serde_json::json!({
-                    "cmd": "set_preset", "chain_id": chain_id, "bank": bank, "index": idx,
-                    "restore": true
-                }),
-            )
-            .await;
-        }
-        let mut mix = serde_json::json!({"cmd": "mixer", "chain_id": chain_id, "restore": true});
-        let mut any = false;
-        for k in ["level", "balance"] {
-            if let Some(v) = d.get(k).and_then(|v| v.as_f64()) {
-                mix[k] = serde_json::json!(v);
-                any = true;
-            }
-        }
-        if let Some(v) = d.get("mute").and_then(|v| v.as_bool()) {
-            mix["mute"] = serde_json::json!(v);
-            any = true;
-        }
-        if any {
-            send_cmd_wait(state, mix).await;
+    }
+    // Baseline recovery snapshot so the next empty start recovers sound/mix
+    // state too (only when the fallback left decks up).
+    if d_count(&read_zynthian_state()) > 0 {
+        if let Err(e) = snapshot_api::deck_recovery_save(state).await {
+            println!("restore: could not save baseline recovery snapshot ({e})");
         }
     }
     println!("restored {} deck(s)", d_count(&read_zynthian_state()));
@@ -1561,6 +1567,46 @@ async fn api_zs3_next(cx: &Cx) -> Result<JsonReply> {
 async fn api_zs3_prev(cx: &Cx) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
     Ok(snapshot_api::reply(snapshot_api::zs3_step(&state, false).await))
+}
+
+// Hidden deck recovery snapshot: status, forced save and confirmed restore.
+// Request/response shapes and error mapping are documented in
+// `snapshot_api.rs` and `docs/API.md`.
+
+#[route(GET "/api/decks/recovery")]
+async fn api_deck_recovery_status(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(snapshot_api::reply(
+        snapshot_api::deck_recovery_status(&state).await,
+    ))
+}
+
+#[route(POST "/api/decks/recovery/save")]
+async fn api_deck_recovery_save(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(snapshot_api::reply(
+        snapshot_api::deck_recovery_save(&state).await,
+    ))
+}
+
+#[route(POST "/api/decks/recovery/restore")]
+async fn api_deck_recovery_restore(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    let value: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("invalid JSON body: {error}"),
+                })),
+            ));
+        }
+    };
+    Ok(snapshot_api::reply(
+        snapshot_api::deck_recovery_restore(&state, value).await,
+    ))
 }
 
 // Setlist: ordered snapshots/ZS3 for performance recall, persisted in

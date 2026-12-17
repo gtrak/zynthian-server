@@ -45,15 +45,73 @@ const knobActionLabel = (action: MpkKnobAction): string => {
 const mpkKnobActionOf = (value: string): MpkKnobAction =>
   MPK_KNOB_ACTIONS.find((action) => action === value) ?? "none"
 
-const deckOptionLabel = (deck: MpkDeckSummary): string => {
-  const title = deck.title || `Deck ${deck.id}`
-  return deck.chan === null ? title : `${title} (ch ${deck.chan})`
+const isMidiChan = (value: number): boolean =>
+  Number.isInteger(value) && value >= 0 && value <= 15
+
+const deckChanOptions = (
+  decks: ReadonlyArray<MpkDeckSummary>,
+): ReadonlyArray<{ readonly chan: number; readonly label: string }> => {
+  const seen = new Set<number>()
+  const options: Array<{ readonly chan: number; readonly label: string }> = []
+  for (const deck of decks) {
+    if (deck.chan === null || !isMidiChan(deck.chan) || seen.has(deck.chan)) continue
+    seen.add(deck.chan)
+    const title = deck.title || `Deck ${deck.id}`
+    options.push({ chan: deck.chan, label: `${title} (ch ${deck.chan})` })
+  }
+  return options
 }
 
-const deckIdFromValue = (value: string): number | null => {
+const CHAN_VALUE = /^chan:(0|[1-9]\d*)$/
+
+const chanFromValue = (value: string): number | null | undefined => {
   if (value === "follow") return null
-  const id = Number(value.startsWith("deck:") ? value.slice(5) : value)
-  return Number.isFinite(id) ? id : null
+  if (!CHAN_VALUE.test(value)) return undefined
+  const chan = Number(value.slice(5))
+  return isMidiChan(chan) ? chan : undefined
+}
+
+const chanSelect = (
+  h: H,
+  options: {
+    readonly id: string
+    readonly ariaLabel: string
+    readonly followLabel: string
+    readonly selected: number | null
+    readonly decks: ReadonlyArray<MpkDeckSummary>
+    readonly onChan: (chan: number | null) => AppMessage
+  },
+) => {
+  const deckOptions = deckChanOptions(options.decks)
+  const savedChan =
+    options.selected !== null && isMidiChan(options.selected) ? options.selected : null
+  const savedHasDeck = savedChan !== null && deckOptions.some((deck) => deck.chan === savedChan)
+  return h.select
+    .id(options.id)
+    .attrs({ "aria-label": options.ariaLabel })
+    .value(savedChan === null ? "follow" : `chan:${savedChan}`)
+    .on("change", ({ value }) => {
+      const chan = chanFromValue(value)
+      return chan === undefined ? undefined : options.onChan(chan)
+    })
+    .children(
+      h.option
+        .attrs({ value: "follow" })
+        .selected(savedChan === null)
+        .children(options.followLabel),
+      savedChan !== null && !savedHasDeck
+        ? h.option
+            .attrs({ value: `chan:${savedChan}` })
+            .selected(true)
+            .children(`channel ${savedChan} (no deck)`)
+        : null,
+      deckOptions.map((deck) =>
+        h.option
+          .attrs({ value: `chan:${deck.chan}` })
+          .selected(savedChan === deck.chan)
+          .children(deck.label),
+      ),
+    )
 }
 
 const connectedCard = (h: H, model: AppModel) => {
@@ -163,68 +221,50 @@ const focusedCard = (h: H, model: AppModel) => {
 
 const routingCard = (h: H, model: AppModel) => {
   const mpk = model.mpk
-  const keysValue = mpk.keysDeck === null ? "follow" : `deck:${mpk.keysDeck}`
-  const padsValue = mpk.padsDeck === null ? "follow" : `deck:${mpk.padsDeck}`
-  const targetLabel = (title: string | null, chan: number): string =>
-    title !== null && title !== "" ? title : `ch ${chan}`
+  const targetLabel = (title: string | null, target: number): string =>
+    title !== null && title !== "" ? title : `ch ${target}`
   return h.div.class("lp-card").children(
     h.h4().children("Routing"),
     h.label().class("lp-row").children(
       h.span.class("lp-key").children("Keys target"),
-      h.select
-        .id("mpk-keys-deck")
-        .attrs({ "aria-label": "keys target deck" })
-        .value(keysValue)
-        .on("change", ({ value }) =>
-          AppMessage.SelectedMpkKeysDeck({ deckId: deckIdFromValue(value) }),
-        )
-        .children(
-          h.option
-            .attrs({ value: "follow" })
-            .selected(mpk.keysDeck === null)
-            .children("Follow focused deck"),
-          mpk.decks.map((deck) =>
-            h.option
-              .attrs({ value: `deck:${deck.id}` })
-              .selected(mpk.keysDeck === deck.id)
-              .children(deckOptionLabel(deck)),
-          ),
-        ),
+      chanSelect(h, {
+        id: "mpk-keys-deck",
+        ariaLabel: "keys target channel",
+        followLabel: "Follow focused deck",
+        selected: mpk.keysChan,
+        decks: mpk.decks,
+        onChan: (chan) => AppMessage.SelectedMpkKeysChan({ chan }),
+      }),
     ),
     h.label().class("lp-row").children(
       h.span.class("lp-key").children("Pads target"),
-      h.select
-        .id("mpk-pads-deck")
-        .attrs({ "aria-label": "pads target deck" })
-        .value(padsValue)
-        .on("change", ({ value }) =>
-          AppMessage.SelectedMpkPadsDeck({ deckId: deckIdFromValue(value) }),
-        )
-        .children(
-          h.option
-            .attrs({ value: "follow" })
-            .selected(mpk.padsDeck === null)
-            .children("Follow keys"),
-          mpk.decks.map((deck) =>
-            h.option
-              .attrs({ value: `deck:${deck.id}` })
-              .selected(mpk.padsDeck === deck.id)
-              .children(deckOptionLabel(deck)),
-          ),
-        ),
+      chanSelect(h, {
+        id: "mpk-pads-deck",
+        ariaLabel: "pads target channel",
+        followLabel: "Follow keys",
+        selected: mpk.padsChan,
+        decks: mpk.decks,
+        onChan: (chan) => AppMessage.SelectedMpkPadsChan({ chan }),
+      }),
     ),
     h
       .span()
       .id("mpk-targets")
       .class("lp-text")
       .children(
-        `keys → ${targetLabel(mpk.keysTitle, mpk.keysChan)} · pads → ${targetLabel(mpk.padsTitle, mpk.padsChan)}`,
+        `keys → ${targetLabel(mpk.keysTitle, mpk.keysTarget)} · pads → ${targetLabel(mpk.padsTitle, mpk.padsTarget)}`,
       ),
     h
       .div()
       .class("lp-text")
       .children(
         "Pads play the focused deck by default; select a percussion deck as the pads target for drum pads (pad notes are passed through unchanged).",
+      ),
+    h
+      .div()
+      .class("lp-text")
+      .children(
+        "Keys/pads targets are stable MIDI channels, so they survive deck recovery/restarts.",
       ),
   )
 }

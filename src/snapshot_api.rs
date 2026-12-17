@@ -18,6 +18,9 @@
 //! | `POST /api/zs3/save` | `{title?}` | `zs3_save` | same view + `saved_zs3`, `title`, `index` |
 //! | `POST /api/zs3/load` | `{id}` | `zs3_load` (`zs3_id` field — `id` is the request tag) | same view + `loaded_zs3`, `changed` |
 //! | `POST /api/zs3/next` / `prev` | — | `zs3_next` / `zs3_prev` | same view + `changed` (+ `message` at the ends) |
+//! | `GET /api/decks/recovery` | — | `deck_recovery_status` | `{path, exists, size, modified, decks}` |
+//! | `POST /api/decks/recovery/save` | — | `deck_recovery_save` | status + `saved: true` |
+//! | `POST /api/decks/recovery/restore` | `{confirm: true}` | `deck_recovery_load` | status + `loaded: true` |
 //!
 //! Snapshot names are relative to `/zynthian/zynthian-my-data/snapshots/`:
 //! save takes a strict basename (`[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}\.zss`, no
@@ -28,6 +31,7 @@
 //! (bounded timeout — `snapshot_load` gets the longest budget because the
 //! restore rebuilds chains and engines).
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -51,6 +55,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 // ---------------------------------------------------------------------------
 // Errors
 
+#[derive(Debug)]
 pub enum SnapshotApiError {
     /// Client error: invalid name/body, unknown snapshot/ZS3, overwrite conflict.
     BadRequest(String),
@@ -59,6 +64,18 @@ pub enum SnapshotApiError {
     /// The driver did not answer within the bounded timeout.
     Timeout(String),
 }
+
+impl fmt::Display for SnapshotApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SnapshotApiError::BadRequest(message)
+            | SnapshotApiError::Ctrldev(message)
+            | SnapshotApiError::Timeout(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotApiError {}
 
 /// JSON error reply: `{"ok": false, "error": "..."}` with 400 / 502 / 504.
 pub fn reply(result: Result<Value, SnapshotApiError>) -> (StatusCode, Json<Value>) {
@@ -295,4 +312,73 @@ pub async fn zs3_step(state: &Arc<AppState>, forward: bool) -> Result<Value, Sna
         crate::reapply_device_routes(state).await;
     }
     Ok(with_ok(data))
+}
+
+// ---------------------------------------------------------------------------
+// Hidden deck recovery snapshot (`/api/decks/recovery*`)
+
+/// `GET /api/decks/recovery`: hidden snapshot status + live healthy deck count.
+pub async fn deck_recovery_status(state: &Arc<AppState>) -> Result<Value, SnapshotApiError> {
+    let data = send_response_wait(
+        state,
+        "deck_recovery_status",
+        Value::Null,
+        LIST_TIMEOUT,
+    )
+    .await?;
+    Ok(with_ok(data))
+}
+
+/// `POST /api/decks/recovery/save`: force-save the hidden recovery snapshot.
+pub async fn deck_recovery_save(state: &Arc<AppState>) -> Result<Value, SnapshotApiError> {
+    deck_recovery_save_with_timeout(state, SAVE_TIMEOUT).await
+}
+
+/// Shutdown path: same command with a short caller-provided timeout so the
+/// process can exit within its hard bound.
+pub async fn deck_recovery_save_with_timeout(
+    state: &Arc<AppState>,
+    timeout: Duration,
+) -> Result<Value, SnapshotApiError> {
+    let data = send_response_wait(
+        state,
+        "deck_recovery_save",
+        Value::Null,
+        timeout,
+    )
+    .await?;
+    Ok(with_ok(data))
+}
+
+/// Restore the hidden recovery snapshot (`load_sequences=False` in the
+/// driver) and re-assert server-owned input routes like a snapshot load.
+pub async fn deck_recovery_load(state: &Arc<AppState>) -> Result<Value, SnapshotApiError> {
+    let data = send_response_wait(
+        state,
+        "deck_recovery_load",
+        Value::Null,
+        LOAD_TIMEOUT,
+    )
+    .await?;
+    crate::reapply_device_routes(state).await;
+    Ok(with_ok(data))
+}
+
+/// `POST /api/decks/recovery/restore`: requires `{"confirm": true}` before
+/// calling [`deck_recovery_load`].
+pub async fn deck_recovery_restore(
+    state: &Arc<AppState>,
+    body: Value,
+) -> Result<Value, SnapshotApiError> {
+    let Some(object) = body.as_object() else {
+        return Err(SnapshotApiError::BadRequest(
+            "request body must be a JSON object".into(),
+        ));
+    };
+    if object.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Err(SnapshotApiError::BadRequest(
+            "restore requires \"confirm\": true".into(),
+        ));
+    }
+    deck_recovery_load(state).await
 }

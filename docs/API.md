@@ -55,12 +55,13 @@ and TLS guidance.
 Allowlisted data files under the data directory
 (`/zynthian/zynthian-my-data`, override `WEBUI_DATA_DIR` for tests):
 
-`webui-decks.json`, `webui-routes.json`, `webui-seq.json`,
-`webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`,
-`webui-mpk.json`.
+`webui-decks.json`, `webui-deck-recovery.zss`, `webui-routes.json`,
+`webui-seq.json`, `webui-setlist.json`, `webui-launchpad.json`,
+`webui-favorites.json`, `webui-mpk.json`.
 
 Never exported or written: certificates, secrets, environment files, `.bak`
-copies, vendor data, snapshots, or any path outside that list.
+copies, vendor data, user snapshots under `snapshots/`, or any path outside
+that list.
 
 ### `GET /api/backup`
 
@@ -78,9 +79,12 @@ Cache-Control: no-store
 ```
 
 Each `files` value is the file's own JSON: `webui-routes.json` is the flat
-`RouteRule` array, `webui-decks.json` is the `{"decks":[...]}` document the
-ctrldev driver reads, and `webui-seq.json` / `webui-setlist.json` /
-`webui-launchpad.json` / `webui-favorites.json` / `webui-mpk.json` are objects.
+`RouteRule` array, `webui-decks.json` is the minimal topology document
+`{"decks":[{"midi_chan":0,"title":"...","engine":"ZY"}]}` the ctrldev
+driver reads/writes, `webui-deck-recovery.zss` is a real Zynthian snapshot
+object, and `webui-seq.json` / `webui-setlist.json` /
+`webui-launchpad.json` / `webui-favorites.json` / `webui-mpk.json` are
+objects.
 
 ### `POST /api/restore`
 
@@ -94,7 +98,8 @@ Validation happens **before any file is touched** (all errors are
 * `backup.files` must be a non-empty object whose keys are all in the allowlist
   (unknown keys — including path traversal attempts — are rejected);
 * per-file shapes: `webui-routes.json` an array of route rules,
-  `webui-decks.json` an object with a `decks` array, the rest JSON objects;
+  `webui-decks.json` an object with a `decks` array, `webui-deck-recovery.zss`
+  a JSON object with `chains` and `zs3` objects, the rest JSON objects;
 * at most 2 MiB of file contents in total.
 
 Write sequence: every existing target is copied aside first
@@ -110,10 +115,11 @@ Success: `{"ok":true,"restored":[...names...],"restart_required":[...names...]}`
   republished, ctrldev unroute re-applied off the request path).
 * `webui-seq.json`, `webui-setlist.json` and `webui-favorites.json` are read
   from disk per request, so they take effect at once.
-* `webui-decks.json` needs a Zynthian UI restart (the driver recreates decks)
-  and `webui-launchpad.json` / `webui-mpk.json` need a `zynthian-webui`
-  restart (the running Launchpad / MPK tasks own their in-memory settings) —
-  all of them are listed in `restart_required`.
+* `webui-decks.json` and `webui-deck-recovery.zss` need a Zynthian UI
+  restart (the driver recreates decks / loads the recovery snapshot) and
+  `webui-launchpad.json` / `webui-mpk.json` need a `zynthian-webui` restart
+  (the running Launchpad / MPK tasks own their in-memory settings) — all of
+  them are listed in `restart_required`.
 
 When `WEBUI_DATA_DIR` is overridden in tests, `WEBUI_ROUTES_FILE` must point at
 the same routes file for the live reload to see the restored rules.
@@ -122,6 +128,62 @@ the same routes file for the live reload to see the restored rules.
 
 `{"ok":true,"version":"<CARGO_PKG_VERSION>"}` — protected when `WEBUI_TOKEN` is
 set.
+
+## Deck persistence and recovery
+
+Two files under `/zynthian/zynthian-my-data/` persist deck state:
+
+* `webui-decks.json` — minimal lane topology written by the ctrldev driver:
+  `{"decks":[{"midi_chan":0,"title":"ZynAddSubFX","engine":"ZY"}]}`.  Only
+  `midi_chan`, `title` and `engine` are stored (one record per MIDI channel,
+  sorted by chain id); bank, preset, FX, mixer and controllers are always
+  derived live from `chain_manager` for `/api/state`.  Older files carrying
+  extra fields are parsed leniently (extra fields ignored); writes are atomic
+  (`.tmp` + rename) and keep the previous good file as `.bak`.  The mapping is
+  rewritten after topology-changing commands (`add_chain`, `remove_chain`,
+  `set_engine`, `rename`), after snapshot/ZS3 loads or steps, and after every
+  recovery snapshot save.
+* `webui-deck-recovery.zss` — hidden real Zynthian `.zss` snapshot owning the
+  last known sound/mix/deck state.  It is never listed as a user snapshot;
+  the driver preserves and restores `state_manager.last_snapshot_fpath`
+  around saves and loads so the snapshot UI is not polluted.
+
+Recovery snapshot saving is debounced: dirty commands (`add_chain`,
+`remove_chain`, `set_engine`, `set_preset`, `preset_step`, `rename`, `mixer`,
+`set_param`, `add_fx`, `remove_fx`, `focus`, `route`) mark the state dirty and
+flush at most every 2 seconds while commands continue; explicit loads and API
+saves force an immediate save.  The driver writes `<file>.tmp`, atomically
+renames it over `webui-deck-recovery.zss`, and removes the temp file on
+failure.  Auto-save never runs from `init()`/empty startup; clean shutdown
+force-saves with a bounded 1 s timeout.  Loading uses
+`load_snapshot(path, load_chains=True, load_sequences=False)`, so chains,
+mixer and presets are restored while zynseq scenes are untouched;
+additionally the restore adopts non-main chains, re-owns Launchpad/MPK
+devices and the WebUI input (`lp_own`, `mpk_own`, `own_webui_input`), and
+refreshes `webui-decks.json`.  Loading the snapshot's base state also touches
+the sequence tempo controller and selected phrase through the restored chains,
+so the driver captures the live tempo/selected phrase before the load and
+restores them immediately afterwards (preserving sequence playback state even
+though `load_sequences=False`).  The recovery path must be a regular file (no
+symlink escape); a missing file answers `not_found`.
+
+Startup: when the Zynthian UI comes up empty for 12 s, the Rust server first
+tries the recovery snapshot; if unavailable it falls back to recreating the
+minimal channel/title/engine lanes from `webui-decks.json` (no preset/mixer
+fields) and then best-effort saves a baseline recovery snapshot.
+
+All three routes sit behind the standard auth layer (same as `/api/*`).
+
+| route | body | reply |
+|---|---|---|
+| `GET /api/decks/recovery` | — | `{"ok":true,"path":"/zynthian/zynthian-my-data/webui-deck-recovery.zss","exists":bool,"size":int,"modified":float\|null,"decks":int}` (`decks` = live healthy non-main synth chains) |
+| `POST /api/decks/recovery/save` | — | force-save snapshot; status fields + `"saved":true` |
+| `POST /api/decks/recovery/restore` | `{"confirm":true}` | status fields (`exists` etc.) + `"loaded":true` |
+
+Errors are `{"ok":false,"error":"..."}`: 400 for malformed JSON body or a
+restore body without `"confirm": true`; 502 when the driver fails (e.g. no
+recovery snapshot / `load_snapshot` failure); 504 if the driver does not
+answer within the bounded timeout (5 s status, 10 s save, 30 s restore).
 
 ## Device routing API (`/api/routes`)
 
@@ -202,31 +264,42 @@ Hardware-first Akai MPK mini play profile (see `docs/mpk-mini-play.md`): the
 Rust service owns the device headlessly (ctrldev `mpk_own` unloads any built-in
 MPK driver and unroutes the raw port; the JACK realtime callback applies
 `jack::MpkTransformTable`).  Keys and controls (hardware channel 1) are
-rewritten to the keys target deck's channel, pads (any other hardware channel)
-to the pads target deck's channel, and mapped Q-Link knob CCs are consumed by
-the MPK task; `none` knobs and every other channel message pass through to
-the keys target.
+rewritten to the resolved keys target channel, pads (any other hardware
+channel) to the resolved pads target channel, and mapped Q-Link knob CCs are
+consumed by the MPK task; `none` knobs and every other channel message pass
+through to the keys target channel.
 
 Settings persist in `/zynthian/zynthian-my-data/webui-mpk.json` (env override
 `WEBUI_MPK_SETTINGS` for tests):
 
 ```json
 {
-  "keysDeck": null,
-  "padsDeck": null,
+  "keysChan": null,
+  "padsChan": null,
   "knobActions": ["presets","focusDeck","rack1","rack2","rack3","rack4","level","balance"]
 }
 ```
 
-* `keysDeck` / `padsDeck`: `null` (follow the focused deck / follow the keys
-  target) or a deck/chain id.
+* `keysChan` / `padsChan`: `null` (follow the focused deck / follow the keys
+  target) or a fixed MIDI channel `0..=15`.  Targets are stable channels, not
+  chain/deck ids, so they keep working when decks are recreated or recovered;
+  a fixed channel with no live deck resolves to that channel with
+  `keysTitle`/`padsTitle` null.
+* Legacy files from before stable channels: when `keysChan` / `padsChan` are
+  absent, an old `keysDeck` / `padsDeck` deck id is parsed and migrated once
+  the task sees a live snapshot with decks (deck id resolved to its MIDI
+  channel, legacy fields cleared, settings rewritten in the new format).
+  Files carrying the old fields (even both `null`) are rewritten in the
+  channel format once decks are available; legacy values are kept in memory
+  until then.  Old `keysDeck`/`padsDeck` action fields are rejected.
 * `knobActions`: exactly 8 strings from `none`, `presets`, `focusDeck`,
   `rack1`…`rack8`, `level`, `balance`.  Missing/invalid/wrong-length arrays
-  sanitize to the default array; saved deck ids that no longer exist resolve
-  like `null`.
-* Writes are atomic (`.tmp` + rename) and keep the previous valid document as
-  `webui-mpk.json.bak`; a corrupt main file falls back to that backup, then to
-  defaults.
+  sanitize to the default array; invalid channel values (`>15`/wrong types)
+  parse as `null`.
+* Writes are atomic (`.tmp` + rename), contain only `keysChan`, `padsChan` and
+  `knobActions` (legacy fields are never serialized), and keep the previous
+  valid document as `webui-mpk.json.bak`; a corrupt main file falls back to
+  that backup, then to defaults.
 
 ### `GET /api/mpk/state`
 
@@ -237,10 +310,10 @@ Always `{"ok":true, ...}`:
   "ok": true,
   "devices": [{"name":"MPK mini play","capture":3,"zmip":2,"kind":"gen1","ccs":[48,49,50,51,52,53,54,55]}],
   "owned": true,
-  "keysDeck": null,
-  "padsDeck": null,
-  "keysChan": 0,
-  "padsChan": 0,
+  "keysChan": null,
+  "padsChan": null,
+  "keysTarget": 0,
+  "padsTarget": 0,
   "keysTitle": "ZynAddSubFX",
   "padsTitle": "ZynAddSubFX",
   "focusedDeck": 1,
@@ -262,9 +335,12 @@ Always `{"ok":true, ...}`:
   `mk3`, `ccs` = its 8 knob CCs: gen1 `48..55`, mk3 `70..77`); `owned` is true
   while at least one is present.  Focused fields, titles, bank and engine are
   `null` when no deck exists.
-* `keysDeck` / `padsDeck` echo the saved setting only while that deck exists
-  (otherwise `null`).  `keysChan` / `padsChan` are the resolved target
-  channels (`0` with no deck); `keysTitle` / `padsTitle` the resolved titles.
+* `keysChan` / `padsChan` echo the saved setting values (`null` or channel
+  `0..=15`) even if no deck currently uses that channel.  `keysTarget` /
+  `padsTarget` are the resolved output channels (`0` with no deck);
+  `keysTitle` / `padsTitle` are the resolved deck titles on those target
+  channels (`null` when no deck uses the channel).  Focused fields, titles,
+  bank and engine are `null` when no deck exists.
 * `knobValues` is the last raw CC value (0..127) seen per knob since start
   (`null` before the first CC); `lastAction` is a short human string for the
   last executed knob/API action (e.g. `preset +1 -> Bells`, `focus -> JC303`,
@@ -278,7 +354,7 @@ full `GET /api/mpk/state` snapshot.
 
 | body | effect |
 |---|---|
-| `{"action":"set","keysDeck"?:null\|uint,"padsDeck"?:null\|uint,"knobActions"?:[8 allowed strings]}` | update any provided subset (at least one field required), reset relative accumulators for changed knob actions, save settings, republish the RT transform |
+| `{"action":"set","keysChan"?:null\|0..15,"padsChan"?:null\|0..15,"knobActions"?:[8 allowed strings]}` | update any provided subset (at least one field required; old `keysDeck`/`padsDeck` fields are rejected), reset relative accumulators for changed knob actions, save settings, republish the RT transform |
 | `{"action":"preset","step":nonzero integer -16..=16}` | step the focused deck's preset (`preset_step`); error when no focused deck |
 | `{"action":"focus","step":nonzero integer -16..=16}` | step the focused deck with wrap-around (`focus`); error when there are no decks |
 | `{"action":"cc","cc":0..=127,"value":0..=127}` | inject one raw knob CC through the same path as hardware: resolved against the first MPK device's CCs (or gen1 `48..55` / mk3 `70..77` when no device), applied to knob values/accumulators/pending effects, then queued effects are executed synchronously before the view is returned |

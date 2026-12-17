@@ -22,9 +22,9 @@
 //! otherwise `<name>.pre-restore-<unix>` next to the file), every new body is
 //! staged in a temp file and renamed into place, and a failed write rolls the
 //! already-replaced files back from those copies.  Restored route rules are
-//! reloaded into the live route table; decks need a Zynthian UI restart, and
-//! Launchpad / MPK settings a webui restart (the running Launchpad / MPK tasks
-//! own them).
+//! reloaded into the live route table; decks + the hidden recovery snapshot
+//! need a Zynthian UI restart, and Launchpad / MPK settings a webui restart
+//! (the running Launchpad / MPK tasks own them).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,8 +50,9 @@ pub const DATA_DIR: &str = "/zynthian/zynthian-my-data";
 /// Where pre-restore copies go when the directory can be created.
 const BACKUP_ROOT: &str = "/root/backups";
 /// Files a backup may carry, in export order.  Anything else is rejected.
-pub const ALLOWED_FILES: [&str; 7] = [
+pub const ALLOWED_FILES: [&str; 8] = [
     "webui-decks.json",
+    "webui-deck-recovery.zss",
     "webui-routes.json",
     "webui-seq.json",
     "webui-setlist.json",
@@ -61,9 +62,9 @@ pub const ALLOWED_FILES: [&str; 7] = [
 ];
 /// Files whose contents the server re-reads per request (or reloads on
 /// restore), so a restore takes effect without restarting anything.  The
-/// remaining allowlisted files need a restart: decks are restored by the
-/// Zynthian UI, Launchpad and MPK settings are owned by the running
-/// Launchpad / MPK tasks.
+/// remaining allowlisted files need a restart: decks + the hidden recovery
+/// snapshot are restored by the Zynthian UI, Launchpad and MPK settings are
+/// owned by the running Launchpad / MPK tasks.
 pub const LIVE_FILES: [&str; 4] = [
     "webui-routes.json",
     "webui-seq.json",
@@ -183,9 +184,11 @@ struct StagedFile {
     text: String,
 }
 
-/// Per-file shape check.  `webui-decks.json` is `{"decks":[...]}` on disk (the
-/// ctrldev driver reads and writes it), `webui-routes.json` is the flat rule
-/// array the server itself serializes; the rest are JSON objects.
+/// Per-file shape check.  `webui-decks.json` is the minimal topology document
+/// `{"decks":[{midi_chan,title,engine}]}` the ctrldev driver reads/writes,
+/// `webui-deck-recovery.zss` is a real Zynthian snapshot object (requires
+/// `chains` and `zs3` objects), `webui-routes.json` is the flat rule array the
+/// server itself serializes; the rest are JSON objects.
 fn validate_file_shape(name: &str, value: &Value) -> std::result::Result<(), BackupError> {
     let invalid = |detail: &str| {
         Err(BackupError::BadRequest(format!(
@@ -210,6 +213,18 @@ fn validate_file_shape(name: &str, value: &Value) -> std::result::Result<(), Bac
             };
             if object.get("decks").and_then(Value::as_array).is_none() {
                 return invalid("expected a \"decks\" array");
+            }
+            Ok(())
+        }
+        "webui-deck-recovery.zss" => {
+            let Some(object) = value.as_object() else {
+                return invalid("expected a JSON object snapshot with \"chains\" and \"zs3\" objects");
+            };
+            if object.get("chains").and_then(Value::as_object).is_none() {
+                return invalid("expected a \"chains\" object in the recovery snapshot");
+            }
+            if object.get("zs3").and_then(Value::as_object).is_none() {
+                return invalid("expected a \"zs3\" object in the recovery snapshot");
             }
             Ok(())
         }
@@ -561,6 +576,7 @@ mod tests {
     fn valid_files() -> Value {
         json!({
             "webui-decks.json": {"decks": [{"midi_chan": 0, "engine": "ZY", "title": "Deck 1"}]},
+            "webui-deck-recovery.zss": {"chains": {"1": {"id": 1, "midi_chan": 0}}, "zs3": {}},
             "webui-routes.json": [
                 {"dev": 1, "lo": 0, "hi": 127, "chan": 2, "device": "LPK25"}
             ],
@@ -568,7 +584,7 @@ mod tests {
             "webui-setlist.json": {"items": [], "activeId": null},
             "webui-launchpad.json": {"root": 0, "scale": "minor pentatonic"},
             "webui-favorites.json": {"favorites": [], "recents": []},
-            "webui-mpk.json": {"keysDeck": null, "padsDeck": null, "knobActions": [
+            "webui-mpk.json": {"keysChan": null, "padsChan": null, "knobActions": [
                 "presets", "focusDeck", "rack1", "rack2", "rack3", "rack4", "level", "balance"
             ]},
         })
@@ -678,6 +694,26 @@ mod tests {
                 "decks",
             ),
             (
+                json!({"format": BACKUP_FORMAT, "version": 1, "files": {"webui-deck-recovery.zss": []}}),
+                "JSON object",
+            ),
+            (
+                json!({"format": BACKUP_FORMAT, "version": 1, "files": {"webui-deck-recovery.zss": {}}}),
+                "chains",
+            ),
+            (
+                json!({"format": BACKUP_FORMAT, "version": 1, "files": {"webui-deck-recovery.zss": {"chains": []}}}),
+                "chains",
+            ),
+            (
+                json!({"format": BACKUP_FORMAT, "version": 1, "files": {"webui-deck-recovery.zss": {"chains": {}}}}),
+                "zs3",
+            ),
+            (
+                json!({"format": BACKUP_FORMAT, "version": 1, "files": {"webui-deck-recovery.zss": {"chains": {}, "zs3": []}}}),
+                "zs3",
+            ),
+            (
                 json!({"format": BACKUP_FORMAT, "version": 1, "files": {"webui-setlist.json": []}}),
                 "JSON object",
             ),
@@ -727,6 +763,29 @@ mod tests {
     // -- writes -------------------------------------------------------------
 
     #[test]
+    fn restore_rejects_malformed_recovery_snapshot_with_400_shape() {
+        let bad = [
+            json!([]),
+            json!({}),
+            json!({"chains": {}}),
+            json!({"zs3": {}}),
+            json!({"chains": {}, "zs3": []}),
+        ];
+        for snapshot in bad {
+            let body = restore_body(json!({"webui-deck-recovery.zss": snapshot}));
+            let error = parse_restore_body(&body)
+                .expect_err(&format!("recovery snapshot should be rejected: {snapshot}"));
+            assert!(matches!(error, BackupError::BadRequest(_)));
+            assert!(error.message().contains("webui-deck-recovery.zss"));
+        }
+        // Minimal valid shape is accepted (keys alongside chains/zs3).
+        let body = restore_body(json!({
+            "webui-deck-recovery.zss": {"chains": {}, "zs3": {}, "last_snapshot_fpath": "/x"}
+        }));
+        assert!(parse_restore_body(&body).is_ok());
+    }
+
+    #[test]
     fn restore_round_trips_files_and_keeps_pre_restore_copies() {
         let (data, backups) = temp_dirs("roundtrip");
         // Existing state that must be preserved as a pre-restore copy.
@@ -744,6 +803,7 @@ mod tests {
             outcome.restored,
             vec![
                 "webui-decks.json",
+                "webui-deck-recovery.zss",
                 "webui-routes.json",
                 "webui-seq.json",
                 "webui-setlist.json",
@@ -754,7 +814,12 @@ mod tests {
         );
         assert_eq!(
             outcome.restart_required,
-            vec!["webui-decks.json", "webui-launchpad.json", "webui-mpk.json"]
+            vec![
+                "webui-decks.json",
+                "webui-deck-recovery.zss",
+                "webui-launchpad.json",
+                "webui-mpk.json",
+            ]
         );
 
         // The restored files hold the backup contents.
@@ -891,7 +956,12 @@ mod tests {
         let outcome = restore_into(&data, &restore_body(valid_files()), &backups).expect("restore");
         assert_eq!(
             outcome.restart_required,
-            vec!["webui-decks.json", "webui-launchpad.json", "webui-mpk.json"]
+            vec![
+                "webui-decks.json",
+                "webui-deck-recovery.zss",
+                "webui-launchpad.json",
+                "webui-mpk.json",
+            ]
         );
         // A restore of only live files needs no restart at all.
         let outcome = restore_into(

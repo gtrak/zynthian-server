@@ -306,7 +306,8 @@ onto decks.  Turn **Internal Sounds OFF** on the keyboard for Zynthian use.
   **keys target** — follow the focused deck by default, or pick a fixed deck.
 * **Pads** (any other hardware channel; Bank A/B notes are forwarded unchanged)
   play the **pads target** — follow keys by default, or select a percussion
-  deck for drum pads.
+  deck's MIDI channel for drum pads.  Keys/pads targets are stable MIDI
+  channels (not deck IDs), so they survive deck recovery and chain recreation.
 * **Q-Link knobs** (default CC 48–55 on gen1, 70–77 on mk3): A1 selects
   presets/sounds on the focused deck (the Zynthian instrument selector), A2
   steps the focused deck, A3/A4/B1/B2 adjust focused synth params 1–4, B3/B4

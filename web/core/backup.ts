@@ -11,6 +11,7 @@ export const BACKUP_VERSION = 1
 /** Files a backup may contain (mirrors the server allowlist, in order). */
 export const BACKUP_FILES: ReadonlyArray<string> = [
   "webui-decks.json",
+  "webui-deck-recovery.zss",
   "webui-routes.json",
   "webui-seq.json",
   "webui-setlist.json",

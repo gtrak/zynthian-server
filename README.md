@@ -100,8 +100,13 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   a self-contained login page issues an HttpOnly session cookie (or API clients use
   `Authorization: Bearer`), all `/api/*`, `/ws/*` (MIDI/audio/VNC) and static assets are
   protected, and a `GET /api/version` endpoint identifies the running build.
-* **Backup & restore**: download the allowlisted config files (decks, routes, seq
-  metadata, setlist, Launchpad/MPK settings, favourites) as one JSON envelope and restore them
+* **Deck recovery**: decks persist as minimal channel/title/engine topology; a hidden
+  real Zynthian snapshot (`webui-deck-recovery.zss`) is saved debounced and on clean
+  shutdown, restores sound/mix state with sequences untouched, and is exposed through
+  `GET /api/decks/recovery` / `POST /api/decks/recovery/{save,restore}`. MPK keys/pads
+  targets use stable MIDI channels rather than deck IDs.
+* **Backup & restore**: download the allowlisted config files (decks + recovery snapshot,
+  routes, seq metadata, setlist, Launchpad/MPK settings, favourites) as one JSON envelope and restore them
   through a validated, confirmed, atomic flow with pre-restore backups.
 * **Launchpad help** in-app: connection state, current mode/armed deck, and the complete
   button reference; the MPK mini play profile panel covers routing, knob actions,
@@ -145,7 +150,7 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 Key design points:
 
 * **The box owns the performance state.** Sequencer patterns/scheduling live in
-  `zynseq`; decks and Launchpad/MPK settings are persisted on the box; the browser is a view
+  `zynseq`; deck lane topology + recovery snapshot and Launchpad/MPK settings are persisted on the box; the browser is a view
   and remote.
 * **No browser in the hardware note path.** Launchpad pad events are transformed in the
   JACK realtime callback and written to `midi_out` in the same cycle/offset.

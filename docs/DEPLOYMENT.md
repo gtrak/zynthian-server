@@ -116,17 +116,17 @@ exactly as before.
   the cached shell still cannot reach data offline and returns to the login page
   once the session is gone.
 * **Backup / restore.** `GET /api/backup` downloads the allowlisted config files
-  (`webui-decks.json`, `webui-routes.json`, `webui-seq.json`,
-  `webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`,
-  `webui-mpk.json`) as one
+  (`webui-decks.json`, `webui-deck-recovery.zss`, `webui-routes.json`,
+  `webui-seq.json`, `webui-setlist.json`, `webui-launchpad.json`,
+  `webui-favorites.json`, `webui-mpk.json`) as one
   JSON envelope; `POST /api/restore` (from the health overlay's "Backup &
   restore" section, which requires an explicit confirm) validates the whole
   envelope, copies the existing files aside, stages and atomically renames the
   new bodies, and rolls back on failure. Pre-restore copies are kept under
   `/root/backups/restore-<unix>/` (or as `<name>.pre-restore-<unix>` next to the
   file when `/root/backups` is not writable) — that is the undo path for a bad
-  restore. Decks and Launchpad/MPK settings require a restart as noted by the
-  restore reply (`restart_required`).
+  restore. Decks + the deck recovery snapshot and Launchpad/MPK settings
+  require a restart as noted by the restore reply (`restart_required`).
 * **Version.** `GET /api/version` reports the crate version compiled into the
   running binary (`{"ok":true,"version":"..."}`), so a deploy can be verified
   against the expected build without reading the binary.
@@ -374,7 +374,13 @@ box is already wedged.
   example `:2` because stale `/tmp/.X0-lock`/`.X1-lock` files remain), `vncserver0.service`
   may target the wrong display. A full reboot clears `/tmp`; alternatively point x11vnc
   at the active display until the next reboot.
-* **Boot-time deck duplication:** `webui-decks.json` is the deck source of truth. The
+* **Deck recovery + boot-time duplication:** `webui-decks.json` is minimal
+  lane topology only; the hidden `webui-deck-recovery.zss` snapshot holds the
+  sound/mix state and is saved debounced, on clean shutdown and via
+  `POST /api/decks/recovery/save` (status at `GET /api/decks/recovery`,
+  confirmed restore at `POST /api/decks/recovery/restore`). Startup tries the
+  recovery snapshot first (sequences untouched, tempo/phrase preserved) and
+  falls back to bare lanes. `webui-decks.json` remains the lane allowlist. The
   server deduplicates saved records by MIDI channel, adopts at most one chain per deck on
   startup, and skips preset reloads when the saved preset name is empty. If a corrupt
   `last_state.zss` causes duplicate chains, remove/rename that file and restart the UI.

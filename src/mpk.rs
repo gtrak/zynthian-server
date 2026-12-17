@@ -114,23 +114,46 @@ impl KnobAction {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MpkSettings {
-    pub keys_deck: Option<u32>,
-    pub pads_deck: Option<u32>,
+    /// Saved keys target channel: `None` follows the focused deck, `Some(0..=15)`
+    /// is a fixed output channel.
+    pub keys_chan: Option<u8>,
+    /// Saved pads target channel: `None` follows the keys target, `Some(0..=15)`
+    /// is a fixed output channel.
+    pub pads_chan: Option<u8>,
     pub knob_actions: Vec<String>,
+    /// Legacy `keysDeck`/`padsDeck` chain ids read from an old file; resolved
+    /// to channels and cleared once a live snapshot is available.
+    #[serde(skip)]
+    pub legacy_keys_deck: Option<u32>,
+    #[serde(skip)]
+    pub legacy_pads_deck: Option<u32>,
+    /// True when the file used old `keysDeck`/`padsDeck` fields (even null)
+    /// and should be rewritten in the channel format once decks are known.
+    #[serde(skip)]
+    pub legacy_present: bool,
 }
 
 impl Default for MpkSettings {
     fn default() -> Self {
         Self {
-            keys_deck: None,
-            pads_deck: None,
+            keys_chan: None,
+            pads_chan: None,
             knob_actions: default_actions(),
+            legacy_keys_deck: None,
+            legacy_pads_deck: None,
+            legacy_present: false,
         }
     }
 }
 
 impl MpkSettings {
     fn sanitize(&mut self) {
+        if self.keys_chan.is_some_and(|chan| chan > 15) {
+            self.keys_chan = None;
+        }
+        if self.pads_chan.is_some_and(|chan| chan > 15) {
+            self.pads_chan = None;
+        }
         if !valid_knob_actions(&self.knob_actions) {
             self.knob_actions = default_actions();
         }
@@ -138,14 +161,36 @@ impl MpkSettings {
 
     /// Parse a persisted document leniently: missing or invalid fields fall
     /// back to defaults without discarding the valid ones.  Returns `None`
-    /// only when the document is not a JSON object.
+    /// only when the document is not a JSON object.  Legacy `keysDeck` /
+    /// `padsDeck` numbers are read only when the new channel fields are absent.
     fn from_persisted(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
+        let chan = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|v| *v <= 15)
+        };
         let deck_id = |key: &str| {
             object
                 .get(key)
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
+        };
+        let has_legacy_keys = !object.contains_key("keysChan") && object.contains_key("keysDeck");
+        let has_legacy_pads = !object.contains_key("padsChan") && object.contains_key("padsDeck");
+        let keys_chan = chan("keysChan");
+        let pads_chan = chan("padsChan");
+        let legacy_keys_deck = if object.contains_key("keysChan") {
+            None
+        } else {
+            deck_id("keysDeck")
+        };
+        let legacy_pads_deck = if object.contains_key("padsChan") {
+            None
+        } else {
+            deck_id("padsDeck")
         };
         let knob_actions = object
             .get("knobActions")
@@ -158,12 +203,46 @@ impl MpkSettings {
             .filter(|actions| valid_knob_actions(actions))
             .unwrap_or_else(default_actions);
         let mut settings = Self {
-            keys_deck: deck_id("keysDeck"),
-            pads_deck: deck_id("padsDeck"),
+            keys_chan,
+            pads_chan,
             knob_actions,
+            legacy_keys_deck,
+            legacy_pads_deck,
+            legacy_present: has_legacy_keys || has_legacy_pads,
         };
         settings.sanitize();
         Some(settings)
+    }
+
+    /// Resolve legacy deck ids to stable channel settings against live decks
+    /// once a snapshot is available.  Clears the legacy fields and returns true
+    /// when a migration ran; keeps them untouched while no snapshot is ready.
+    pub fn migrate_legacy(&mut self, decks: &[MpkDeck], snapshot_available: bool) -> bool {
+        if !snapshot_available
+            || (!self.legacy_present
+                && self.legacy_keys_deck.is_none()
+                && self.legacy_pads_deck.is_none())
+        {
+            return false;
+        }
+        let resolve = |id: u32| {
+            decks
+                .iter()
+                .find(|deck| deck.id == id)
+                .and_then(|deck| deck.chan)
+        };
+        if let Some(id) = self.legacy_keys_deck.take() {
+            if self.keys_chan.is_none() {
+                self.keys_chan = resolve(id);
+            }
+        }
+        if let Some(id) = self.legacy_pads_deck.take() {
+            if self.pads_chan.is_none() {
+                self.pads_chan = resolve(id);
+            }
+        }
+        self.legacy_present = false;
+        true
     }
 }
 
@@ -519,41 +598,62 @@ pub fn parse_snapshot(z: &Value) -> Snapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetResolution {
+    /// First live deck using the keys target channel (may be `None` when a
+    /// fixed channel currently has no deck).
     pub keys_deck: Option<u32>,
+    /// First live deck using the pads target channel (may be `None`).
     pub pads_deck: Option<u32>,
+    /// Resolved keys/pads output channels (0..=15).
     pub keys_chan: u8,
     pub pads_chan: u8,
 }
 
-/// Resolve the keys/pads targets: fixed saved deck when it exists, otherwise
-/// the focused deck, otherwise the first deck; pads follow the keys target
-/// unless a fixed pads deck exists.  Missing decks fall back to channel 0.
+/// Resolve the keys/pads targets from stable channel settings:
+///
+/// * keys: fixed `keysChan` when set (even if no deck uses that channel),
+///   otherwise the focused/first deck (falling back to channel 0);
+/// * pads: fixed `padsChan` when set, otherwise the keys target.
+///
+/// Resolved deck ids are the first live deck on the target channel (or the
+/// focused/first deck for the follow-focus path), used for titles.
 pub fn resolve_targets(
     decks: &[MpkDeck],
     focused: Option<u32>,
     settings: &MpkSettings,
 ) -> TargetResolution {
-    let exists = |id: u32| decks.iter().any(|d| d.id == id);
-    let focused = focused.filter(|id| exists(*id));
-    let keys = settings
-        .keys_deck
-        .filter(|id| exists(*id))
-        .or(focused)
-        .or_else(|| decks.first().map(|d| d.id));
-    let pads = settings
-        .pads_deck
-        .filter(|id| exists(*id))
-        .or(keys);
-    let chan = |id: Option<u32>| {
-        id.and_then(|id| decks.iter().find(|d| d.id == id))
-            .and_then(|d| d.chan)
-            .unwrap_or(0)
+    let focused_deck = focused
+        .and_then(|id| decks.iter().find(|deck| deck.id == id))
+        .or_else(|| decks.first());
+    let fixed_keys = settings.keys_chan.filter(|chan| *chan <= 15);
+    let (keys_chan, keys_deck) = match fixed_keys {
+        Some(chan) => (
+            chan,
+            decks
+                .iter()
+                .find(|deck| deck.chan == Some(chan))
+                .map(|deck| deck.id),
+        ),
+        None => (
+            focused_deck.and_then(|deck| deck.chan).unwrap_or(0),
+            focused_deck.map(|deck| deck.id),
+        ),
+    };
+    let fixed_pads = settings.pads_chan.filter(|chan| *chan <= 15);
+    let (pads_chan, pads_deck) = match fixed_pads {
+        Some(chan) => (
+            chan,
+            decks
+                .iter()
+                .find(|deck| deck.chan == Some(chan))
+                .map(|deck| deck.id),
+        ),
+        None => (keys_chan, keys_deck),
     };
     TargetResolution {
-        keys_deck: keys,
-        pads_deck: pads,
-        keys_chan: chan(keys),
-        pads_chan: chan(pads),
+        keys_deck,
+        pads_deck,
+        keys_chan,
+        pads_chan,
     }
 }
 
@@ -660,12 +760,6 @@ fn build_view(
         .and_then(|id| deck_for(Some(id)));
     let keys_deck = deck_for(resolved.keys_deck);
     let pads_deck = deck_for(resolved.pads_deck);
-    let saved_keys = settings
-        .keys_deck
-        .filter(|id| decks.iter().any(|d| d.id == *id));
-    let saved_pads = settings
-        .pads_deck
-        .filter(|id| decks.iter().any(|d| d.id == *id));
     let ccs = devices
         .first()
         .map(|d| d.ccs)
@@ -674,10 +768,10 @@ fn build_view(
         "ok": true,
         "devices": devices.iter().map(DetectedMpk::view_json).collect::<Vec<_>>(),
         "owned": !devices.is_empty(),
-        "keysDeck": saved_keys,
-        "padsDeck": saved_pads,
-        "keysChan": resolved.keys_chan,
-        "padsChan": resolved.pads_chan,
+        "keysChan": settings.keys_chan,
+        "padsChan": settings.pads_chan,
+        "keysTarget": resolved.keys_chan,
+        "padsTarget": resolved.pads_chan,
         "keysTitle": keys_deck.map(|d| d.title.clone()),
         "padsTitle": pads_deck.map(|d| d.title.clone()),
         "focusedDeck": focused_deck.map(|d| d.id),
@@ -714,8 +808,8 @@ fn build_view(
 #[derive(Clone, Debug, PartialEq)]
 pub enum MpkAction {
     Set {
-        keys_deck: Option<Option<u32>>,
-        pads_deck: Option<Option<u32>>,
+        keys_chan: Option<Option<u8>>,
+        pads_chan: Option<Option<u8>>,
         knob_actions: Option<Vec<String>>,
     },
     Preset {
@@ -739,7 +833,7 @@ fn parse_action(action: &Value) -> Result<MpkAction, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "action must be a string".to_string())?;
     let allowed: &[&str] = match kind {
-        "set" => &["action", "keysDeck", "padsDeck", "knobActions"],
+        "set" => &["action", "keysChan", "padsChan", "knobActions"],
         "preset" | "focus" => &["action", "step"],
         "cc" => &["action", "cc", "value"],
         other => return Err(format!("unknown action '{other}'")),
@@ -763,29 +857,25 @@ fn parse_action(action: &Value) -> Result<MpkAction, String> {
     }
 }
 
+fn parse_chan_field(value: Option<&Value>, name: &str) -> Result<Option<Option<u8>>, String> {
+    match value {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .ok_or_else(|| format!("{name} must be null or an integer 0..=15"))?;
+            if raw > 15 {
+                return Err(format!("{name} must be null or an integer 0..=15"));
+            }
+            Ok(Some(Some(raw as u8)))
+        }
+    }
+}
+
 fn parse_set_action(object: &serde_json::Map<String, Value>) -> Result<MpkAction, String> {
-    let keys_deck = match object.get("keysDeck") {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(v) => {
-            let id = v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "keysDeck must be null or a non-negative integer".to_string())?;
-            Some(Some(id))
-        }
-    };
-    let pads_deck = match object.get("padsDeck") {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(v) => {
-            let id = v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "padsDeck must be null or a non-negative integer".to_string())?;
-            Some(Some(id))
-        }
-    };
+    let keys_chan = parse_chan_field(object.get("keysChan"), "keysChan")?;
+    let pads_chan = parse_chan_field(object.get("padsChan"), "padsChan")?;
     let knob_actions = match object.get("knobActions") {
         None => None,
         Some(v) => {
@@ -810,14 +900,14 @@ fn parse_set_action(object: &serde_json::Map<String, Value>) -> Result<MpkAction
             Some(actions)
         }
     };
-    if keys_deck.is_none() && pads_deck.is_none() && knob_actions.is_none() {
+    if keys_chan.is_none() && pads_chan.is_none() && knob_actions.is_none() {
         return Err(
-            "at least one of keysDeck, padsDeck, knobActions is required".to_string(),
+            "at least one of keysChan, padsChan, knobActions is required".to_string(),
         );
     }
     Ok(MpkAction::Set {
-        keys_deck,
-        pads_deck,
+        keys_chan,
+        pads_chan,
         knob_actions,
     })
 }
@@ -977,6 +1067,12 @@ impl MpkInner {
         let snapshot = parse_snapshot(z);
         self.decks = snapshot.decks;
         self.focused = snapshot.focused;
+        let snapshot_available = !self.decks.is_empty();
+        if self.settings.migrate_legacy(&self.decks, snapshot_available) {
+            if let Err(e) = save_settings_at(&self.settings_path, &self.settings) {
+                eprintln!("mpk: could not save migrated settings: {e}");
+            }
+        }
         self.publish_transform();
     }
 
@@ -1254,16 +1350,18 @@ impl MpkInner {
     async fn handle_action(&mut self, action: Value) -> Result<Value, String> {
         match parse_action(&action)? {
             MpkAction::Set {
-                keys_deck,
-                pads_deck,
+                keys_chan,
+                pads_chan,
                 knob_actions,
             } => {
                 let old_actions = self.settings.knob_actions.clone();
-                if let Some(keys) = keys_deck {
-                    self.settings.keys_deck = keys;
+                if let Some(chan) = keys_chan {
+                    self.settings.keys_chan = chan;
+                    self.settings.legacy_keys_deck = None;
                 }
-                if let Some(pads) = pads_deck {
-                    self.settings.pads_deck = pads;
+                if let Some(chan) = pads_chan {
+                    self.settings.pads_chan = chan;
+                    self.settings.legacy_pads_deck = None;
                 }
                 if let Some(actions) = knob_actions {
                     self.settings.knob_actions = actions;
@@ -1579,18 +1677,22 @@ mod tests {
     #[test]
     fn settings_defaults_and_sanitize_invalid_values() {
         let s = MpkSettings::default();
-        assert_eq!(s.keys_deck, None);
-        assert_eq!(s.pads_deck, None);
+        assert_eq!(s.keys_chan, None);
+        assert_eq!(s.pads_chan, None);
+        assert_eq!(s.legacy_keys_deck, None);
+        assert_eq!(s.legacy_pads_deck, None);
         assert_eq!(s.knob_actions, default_actions());
 
         let parsed = MpkSettings::from_persisted(&json!({
-            "keysDeck": 2,
-            "padsDeck": "nope",
+            "keysChan": 2,
+            "padsChan": "nope",
             "knobActions": ["presets", "focusDeck"],
         }))
         .expect("object");
-        assert_eq!(parsed.keys_deck, Some(2));
-        assert_eq!(parsed.pads_deck, None);
+        assert_eq!(parsed.keys_chan, Some(2));
+        assert_eq!(parsed.pads_chan, None);
+        assert_eq!(parsed.legacy_keys_deck, None);
+        assert_eq!(parsed.legacy_pads_deck, None);
         // Wrong length -> whole array falls back to defaults.
         assert_eq!(parsed.knob_actions, default_actions());
 
@@ -1602,15 +1704,134 @@ mod tests {
         let parsed = MpkSettings::from_persisted(&json!({})).expect("object");
         assert_eq!(parsed, MpkSettings::default());
 
-        // Wrong-typed deck ids sanitize to null instead of failing the file.
+        // Old files carrying keysDeck/padsDeck (even null) need one rewrite.
+        let parsed = MpkSettings::from_persisted(&json!({
+            "keysDeck": null,
+            "padsDeck": null,
+            "knobActions": default_actions(),
+        }))
+        .expect("legacy null object");
+        assert_eq!(parsed.keys_chan, None);
+        assert_eq!(parsed.pads_chan, None);
+        assert!(parsed.legacy_present);
+
+        // Out-of-range and wrong-typed channel values are ignored.
+        let parsed = MpkSettings::from_persisted(&json!({
+            "keysChan": 16,
+            "padsChan": -1,
+        }))
+        .expect("object");
+        assert_eq!(parsed.keys_chan, None);
+        assert_eq!(parsed.pads_chan, None);
+        assert_eq!(parsed.legacy_keys_deck, None);
+        assert_eq!(parsed.legacy_pads_deck, None);
+        for value in [json!("2"), json!(1.5), json!(true)] {
+            let parsed =
+                MpkSettings::from_persisted(&json!({"keysChan": value})).expect("object");
+            assert_eq!(parsed.keys_chan, None, "keysChan={value}");
+        }
+
+        // Old deck ids parse as legacy when the new channel field is absent.
+        let parsed = MpkSettings::from_persisted(&json!({
+            "keysDeck": 2,
+            "padsDeck": 5,
+            "knobActions": default_actions(),
+        }))
+        .expect("object");
+        assert_eq!(parsed.keys_chan, None);
+        assert_eq!(parsed.pads_chan, None);
+        assert_eq!(parsed.legacy_keys_deck, Some(2));
+        assert_eq!(parsed.legacy_pads_deck, Some(5));
+        assert!(parsed.legacy_present);
+
+        // Invalid legacy deck ids are still flagged for a format rewrite.
         let parsed =
             MpkSettings::from_persisted(&json!({"keysDeck": -1, "padsDeck": 2.5})).expect("object");
-        assert_eq!(parsed.keys_deck, None);
-        assert_eq!(parsed.pads_deck, None);
+        assert_eq!(parsed.legacy_keys_deck, None);
+        assert_eq!(parsed.legacy_pads_deck, None);
+
+        // New fields (even explicit null) take precedence over legacy ids.
+        let parsed = MpkSettings::from_persisted(&json!({
+            "keysChan": null,
+            "keysDeck": 2,
+            "padsChan": 4,
+            "padsDeck": 5,
+        }))
+        .expect("object");
+        assert_eq!(parsed.keys_chan, None);
+        assert_eq!(parsed.pads_chan, Some(4));
+        assert_eq!(parsed.legacy_keys_deck, None);
+        assert_eq!(parsed.legacy_pads_deck, None);
+        assert!(!parsed.legacy_present);
 
         // Non-object documents are rejected outright.
         assert!(MpkSettings::from_persisted(&json!([])).is_none());
         assert!(MpkSettings::from_persisted(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn legacy_deck_ids_migrate_once_to_stable_channels() {
+        let snap = parse_snapshot(&sample_state());
+        let mut settings = MpkSettings::from_persisted(&json!({
+            "keysDeck": 2,
+            "padsDeck": 1,
+        }))
+        .expect("legacy object");
+        assert_eq!(settings.legacy_keys_deck, Some(2));
+        assert_eq!(settings.legacy_pads_deck, Some(1));
+        assert!(settings.legacy_present);
+
+        // No live snapshot yet: keep legacy values.
+        assert!(!settings.migrate_legacy(&[], false));
+        assert_eq!(settings.legacy_keys_deck, Some(2));
+        assert_eq!(settings.legacy_pads_deck, Some(1));
+        assert_eq!(settings.keys_chan, None);
+        assert_eq!(settings.pads_chan, None);
+
+        // Live snapshot available: deck ids resolve to their MIDI channels.
+        assert!(settings.migrate_legacy(&snap.decks, true));
+        assert_eq!(settings.keys_chan, Some(1)); // deck 2 -> chan 1
+        assert_eq!(settings.pads_chan, Some(0)); // deck 1 -> chan 0
+        assert_eq!(settings.legacy_keys_deck, None);
+        assert_eq!(settings.legacy_pads_deck, None);
+        assert!(!settings.legacy_present);
+
+        // Migration runs once; later calls are no-ops.
+        assert!(!settings.migrate_legacy(&snap.decks, true));
+
+        // A legacy null file rewrites once even though no id needs resolving.
+        let mut legacy_null = MpkSettings::from_persisted(&json!({
+            "keysDeck": null,
+            "padsDeck": null,
+        }))
+        .expect("legacy null object");
+        assert!(legacy_null.migrate_legacy(&snap.decks, true));
+        assert_eq!(legacy_null.keys_chan, None);
+        assert_eq!(legacy_null.pads_chan, None);
+        assert!(!legacy_null.legacy_present);
+        assert!(!legacy_null.migrate_legacy(&snap.decks, true));
+
+        // A legacy deck id that no longer exists migrates to follow (null).
+        let mut missing = MpkSettings::from_persisted(&json!({
+            "keysDeck": 99,
+            "padsDeck": 99,
+        }))
+        .expect("legacy object");
+        assert!(missing.migrate_legacy(&snap.decks, true));
+        assert_eq!(missing.keys_chan, None);
+        assert_eq!(missing.pads_chan, None);
+        assert_eq!(missing.legacy_keys_deck, None);
+        assert_eq!(missing.legacy_pads_deck, None);
+
+        // New channel fields are never migrated from legacy ids.
+        let mut mixed = MpkSettings::from_persisted(&json!({
+            "keysChan": 3,
+            "keysDeck": 2,
+        }))
+        .expect("mixed object");
+        assert!(!mixed.migrate_legacy(&snap.decks, true));
+        assert_eq!(mixed.keys_chan, Some(3));
+        assert_eq!(mixed.legacy_keys_deck, None);
     }
 
     #[test]
@@ -1619,19 +1840,27 @@ mod tests {
         assert_eq!(load_settings_at(&path), MpkSettings::default());
 
         let mut first = MpkSettings::default();
-        first.keys_deck = Some(2);
+        first.keys_chan = Some(2);
+        first.legacy_keys_deck = Some(9);
         first.knob_actions[0] = "none".into();
         save_settings_at(&path, &first).expect("save first");
         assert!(!sibling(&path, ".tmp").exists());
         assert!(!sibling(&path, ".bak").exists());
-        assert_eq!(load_settings_at(&path), first);
+        let mut expected = first.clone();
+        expected.legacy_keys_deck = None; // transient legacy fields are skipped
+        assert_eq!(load_settings_at(&path), expected);
         let first_text = std::fs::read_to_string(&path).expect("first text");
-        assert!(first_text.contains("\"keysDeck\": 2"));
+        assert!(first_text.contains("\"keysChan\": 2"));
+        assert!(!first_text.contains("keysDeck"));
+        assert!(!first_text.contains("legacy"));
 
         let second = MpkSettings {
-            keys_deck: None,
-            pads_deck: Some(4),
+            keys_chan: None,
+            pads_chan: Some(4),
             knob_actions: default_actions(),
+            legacy_keys_deck: None,
+            legacy_pads_deck: None,
+            legacy_present: false,
         };
         save_settings_at(&path, &second).expect("save second");
         assert_eq!(load_settings_at(&path), second);
@@ -1642,7 +1871,7 @@ mod tests {
 
         // A corrupt main document falls back to the last valid backup.
         std::fs::write(&path, b"{not json").expect("corrupt main");
-        assert_eq!(load_settings_at(&path), first);
+        assert_eq!(load_settings_at(&path), expected);
 
         // A corrupt file must not clobber a good backup.
         save_settings_at(&path, &second).expect("save over corrupt");
@@ -1650,6 +1879,13 @@ mod tests {
             std::fs::read_to_string(sibling(&path, ".bak")).expect("bak kept"),
             first_text
         );
+
+        // Out-of-range channels sanitize to null on save.
+        let mut invalid_chan = MpkSettings::default();
+        invalid_chan.keys_chan = Some(16);
+        invalid_chan.pads_chan = Some(200);
+        save_settings_at(&path, &invalid_chan).expect("save sanitized channels");
+        assert_eq!(load_settings_at(&path), MpkSettings::default());
 
         // Invalid knob actions are sanitized on save.
         let mut invalid = MpkSettings::default();
@@ -1835,45 +2071,66 @@ mod tests {
     }
 
     #[test]
-    fn targets_follow_focus_fixed_decks_and_missing_deck_fallback() {
+    fn targets_resolve_focus_and_stable_channels() {
         let snap = parse_snapshot(&sample_state());
         let mut settings = MpkSettings::default();
         let targets = resolve_targets(&snap.decks, snap.focused, &settings);
-        assert_eq!(targets.keys_deck, Some(1));
-        assert_eq!(targets.pads_deck, Some(1));
         assert_eq!(targets.keys_chan, 0);
         assert_eq!(targets.pads_chan, 0);
+        assert_eq!(targets.keys_deck, Some(1));
+        assert_eq!(targets.pads_deck, Some(1));
 
         // Keys and pads follow a different focused deck.
         let targets = resolve_targets(&snap.decks, Some(2), &settings);
-        assert_eq!(targets.keys_deck, Some(2));
-        assert_eq!(targets.pads_deck, Some(2));
         assert_eq!(targets.keys_chan, 1);
         assert_eq!(targets.pads_chan, 1);
-
-        // Fixed keys deck overrides focus; pads follow the keys target.
-        settings.keys_deck = Some(1);
-        let targets = resolve_targets(&snap.decks, Some(2), &settings);
-        assert_eq!(targets.keys_deck, Some(1));
-        assert_eq!(targets.pads_deck, Some(1));
-        assert_eq!(targets.keys_chan, 0);
-
-        // Fixed pads deck overrides the keys target independently.
-        settings.pads_deck = Some(2);
-        let targets = resolve_targets(&snap.decks, Some(1), &settings);
-        assert_eq!(targets.keys_deck, Some(1));
-        assert_eq!(targets.pads_deck, Some(2));
-        assert_eq!(targets.keys_chan, 0);
-        assert_eq!(targets.pads_chan, 1);
-
-        // Missing saved decks fall back to the focused deck.
-        settings.keys_deck = Some(99);
-        settings.pads_deck = Some(99);
-        let targets = resolve_targets(&snap.decks, Some(2), &settings);
         assert_eq!(targets.keys_deck, Some(2));
         assert_eq!(targets.pads_deck, Some(2));
 
-        // No decks -> channel 0.
+        // Fixed keys channel overrides focus; pads follow the keys target.
+        settings.keys_chan = Some(0);
+        let targets = resolve_targets(&snap.decks, Some(2), &settings);
+        assert_eq!(targets.keys_chan, 0);
+        assert_eq!(targets.keys_deck, Some(1));
+        assert_eq!(targets.pads_chan, 0);
+        assert_eq!(targets.pads_deck, Some(1));
+
+        // Fixed pads channel overrides the keys target independently.
+        settings.pads_chan = Some(1);
+        let targets = resolve_targets(&snap.decks, Some(1), &settings);
+        assert_eq!(targets.keys_chan, 0);
+        assert_eq!(targets.keys_deck, Some(1));
+        assert_eq!(targets.pads_chan, 1);
+        assert_eq!(targets.pads_deck, Some(2));
+
+        // A fixed channel with no live deck still resolves that channel;
+        // matching deck/title stays None.
+        settings.keys_chan = Some(9);
+        settings.pads_chan = Some(10);
+        let targets = resolve_targets(&snap.decks, Some(2), &settings);
+        assert_eq!(targets.keys_chan, 9);
+        assert_eq!(targets.pads_chan, 10);
+        assert_eq!(targets.keys_deck, None);
+        assert_eq!(targets.pads_deck, None);
+
+        // Pads follow a fixed keys channel when padsChan is null.
+        settings.keys_chan = Some(9);
+        settings.pads_chan = None;
+        let targets = resolve_targets(&snap.decks, Some(2), &settings);
+        assert_eq!(targets.keys_chan, 9);
+        assert_eq!(targets.pads_chan, 9);
+        assert_eq!(targets.keys_deck, None);
+        assert_eq!(targets.pads_deck, None);
+
+        // Missing focused id falls back to the first deck under follow mode.
+        settings.keys_chan = None;
+        settings.pads_chan = None;
+        let targets = resolve_targets(&snap.decks, Some(99), &settings);
+        assert_eq!(targets.keys_deck, Some(1));
+        assert_eq!(targets.keys_chan, 0);
+        assert_eq!(targets.pads_deck, Some(1));
+
+        // No decks -> channel 0 fallbacks.
         let targets = resolve_targets(&[], None, &settings);
         assert_eq!(targets.keys_deck, None);
         assert_eq!(targets.pads_deck, None);
@@ -1906,10 +2163,12 @@ mod tests {
             view["devices"][0]["ccs"],
             json!([48, 49, 50, 51, 52, 53, 54, 55])
         );
-        assert_eq!(view["keysDeck"], Value::Null);
-        assert_eq!(view["padsDeck"], Value::Null);
-        assert_eq!(view["keysChan"], 0);
-        assert_eq!(view["padsChan"], 0);
+        assert_eq!(view["keysChan"], Value::Null);
+        assert_eq!(view["padsChan"], Value::Null);
+        assert_eq!(view["keysTarget"], 0);
+        assert_eq!(view["padsTarget"], 0);
+        assert!(view.get("keysDeck").is_none());
+        assert!(view.get("padsDeck").is_none());
         assert_eq!(view["keysTitle"], "ZynAddSubFX");
         assert_eq!(view["padsTitle"], "ZynAddSubFX");
         assert_eq!(view["focusedDeck"], 1);
@@ -1934,11 +2193,11 @@ mod tests {
         assert_eq!(view["decks"][1]["engine"], "JC303");
         assert_eq!(view["decks"][1]["chan"], 1);
 
-        // Saved decks that no longer exist are reported as null; a fixed
-        // pads deck moves padsChan/padsTitle independently.
+        // Saved channels are echoed even when no deck uses them; resolved
+        // targets/titles come from the deck on that channel.
         let mut fixed = MpkSettings::default();
-        fixed.keys_deck = Some(99);
-        fixed.pads_deck = Some(2);
+        fixed.keys_chan = Some(9);
+        fixed.pads_chan = Some(1);
         let view = build_view(
             &[],
             &fixed,
@@ -1948,15 +2207,35 @@ mod tests {
             None,
         );
         assert_eq!(view["owned"], false);
-        assert_eq!(view["keysDeck"], Value::Null);
-        assert_eq!(view["padsDeck"], 2);
-        assert_eq!(view["keysChan"], 0);
+        assert_eq!(view["keysChan"], 9);
         assert_eq!(view["padsChan"], 1);
-        assert_eq!(view["keysTitle"], "ZynAddSubFX");
+        assert_eq!(view["keysTarget"], 9);
+        assert_eq!(view["padsTarget"], 1);
+        assert_eq!(view["keysTitle"], Value::Null);
         assert_eq!(view["padsTitle"], "JC303");
         assert_eq!(view["lastAction"], Value::Null);
 
-        // No decks -> every focused field is null.
+        // A fixed keys channel with a live deck resolves title by channel;
+        // pads with null padsChan follow the fixed keys channel.
+        fixed.keys_chan = Some(0);
+        fixed.pads_chan = None;
+        let view = build_view(
+            &[],
+            &fixed,
+            &snap.decks,
+            snap.focused,
+            &[None; KNOB_COUNT],
+            None,
+        );
+        assert_eq!(view["keysChan"], 0);
+        assert_eq!(view["padsChan"], Value::Null);
+        assert_eq!(view["keysTarget"], 0);
+        assert_eq!(view["padsTarget"], 0);
+        assert_eq!(view["keysTitle"], "ZynAddSubFX");
+        assert_eq!(view["padsTitle"], "ZynAddSubFX");
+
+        // No decks -> every focused field is null and channels echo saved
+        // settings (resolved fallback 0 when null).
         let empty = build_view(
             &[],
             &MpkSettings::default(),
@@ -1965,6 +2244,10 @@ mod tests {
             &[None; KNOB_COUNT],
             None,
         );
+        assert_eq!(empty["keysChan"], Value::Null);
+        assert_eq!(empty["padsChan"], Value::Null);
+        assert_eq!(empty["keysTarget"], 0);
+        assert_eq!(empty["padsTarget"], 0);
         assert_eq!(empty["focusedDeck"], Value::Null);
         assert_eq!(empty["focusedTitle"], Value::Null);
         assert_eq!(empty["focusedChan"], Value::Null);
@@ -1979,29 +2262,37 @@ mod tests {
     fn action_validation_accepts_valid_and_rejects_bad_bodies() {
         assert_eq!(
             parse_action(&json!({"action": "set"})),
-            Err("at least one of keysDeck, padsDeck, knobActions is required".to_string())
+            Err("at least one of keysChan, padsChan, knobActions is required".to_string())
         );
         assert_eq!(
-            parse_action(&json!({"action": "set", "keysDeck": null})).unwrap(),
+            parse_action(&json!({"action": "set", "keysChan": null})).unwrap(),
             MpkAction::Set {
-                keys_deck: Some(None),
-                pads_deck: None,
+                keys_chan: Some(None),
+                pads_chan: None,
                 knob_actions: None,
             }
         );
         assert_eq!(
-            parse_action(&json!({"action": "set", "keysDeck": 2, "padsDeck": 3})).unwrap(),
+            parse_action(&json!({"action": "set", "keysChan": 2, "padsChan": 15})).unwrap(),
             MpkAction::Set {
-                keys_deck: Some(Some(2)),
-                pads_deck: Some(Some(3)),
+                keys_chan: Some(Some(2)),
+                pads_chan: Some(Some(15)),
+                knob_actions: None,
+            }
+        );
+        assert_eq!(
+            parse_action(&json!({"action": "set", "padsChan": 0})).unwrap(),
+            MpkAction::Set {
+                keys_chan: None,
+                pads_chan: Some(Some(0)),
                 knob_actions: None,
             }
         );
         assert_eq!(
             parse_action(&json!({"action": "set", "knobActions": default_actions()})).unwrap(),
             MpkAction::Set {
-                keys_deck: None,
-                pads_deck: None,
+                keys_chan: None,
+                pads_chan: None,
                 knob_actions: Some(default_actions()),
             }
         );
@@ -2027,10 +2318,15 @@ mod tests {
             json!({"action": 1}),
             json!({"action": "bogus"}),
             json!({"action": "set", "unknown": 1}),
-            json!({"action": "set", "keysDeck": "2"}),
-            json!({"action": "set", "keysDeck": -1}),
-            json!({"action": "set", "keysDeck": true}),
-            json!({"action": "set", "padsDeck": 1.5}),
+            json!({"action": "set", "keysDeck": 2}),
+            json!({"action": "set", "padsDeck": 2}),
+            json!({"action": "set", "keysChan": 1, "keysDeck": 2}),
+            json!({"action": "set", "keysChan": "2"}),
+            json!({"action": "set", "keysChan": -1}),
+            json!({"action": "set", "keysChan": true}),
+            json!({"action": "set", "keysChan": 16}),
+            json!({"action": "set", "padsChan": 1.5}),
+            json!({"action": "set", "padsChan": 16}),
             json!({"action": "set", "knobActions": ["presets"]}),
             json!({"action": "set", "knobActions": [
                 "presets", "focusDeck", "rack1", "rack2", "rack3", "rack4", "level", "rack9"

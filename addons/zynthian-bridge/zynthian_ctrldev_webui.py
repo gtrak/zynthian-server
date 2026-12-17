@@ -80,7 +80,17 @@ LOG_FILE = os.path.join(STATE_DIR, "driver.log")
 RESPONSES_DIR = os.path.join(STATE_DIR, "responses")
 # Decks survive a Zynthian UI restart: we own this little save file because
 # Zynthian's own "last state" restore is broken on this box (zynseq UTF-8 bug).
+# Topology only: midi_chan/title/engine per deck; live sound/mix state is
+# derived from chain_manager every time.
 DECKS_FILE = "/zynthian/zynthian-my-data/webui-decks.json"
+# Hidden recovery snapshot: a real Zynthian .zss snapshot (chains/mixer/
+# presets, sequences excluded on load) saved debounced after mutations.
+RECOVERY_FILE = "/zynthian/zynthian-my-data/webui-deck-recovery.zss"
+RECOVERY_INTERVAL = 2.0
+RECOVERY_DIRTY_COMMANDS = (
+    "add_chain", "remove_chain", "set_engine", "set_preset", "preset_step",
+    "rename", "mixer", "set_param", "add_fx", "remove_fx", "focus", "route",
+)
 
 SNAPSHOT_DIR = "/zynthian/zynthian-my-data/snapshots"
 # Internal snapshots Zynthian writes itself: never listed as user snapshots.
@@ -88,7 +98,8 @@ SNAPSHOT_RESERVED = ("last_state.zss", "recovery.zss")
 # Strict user snapshot basename (no path separators, no '..').
 SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}\.zss$")
 SNAPSHOT_COMMANDS = ("snapshot_list", "snapshot_save", "snapshot_load",
-                     "zs3_list", "zs3_load", "zs3_next", "zs3_prev", "zs3_save")
+                     "zs3_list", "zs3_load", "zs3_next", "zs3_prev", "zs3_save",
+                     "deck_recovery_status", "deck_recovery_save", "deck_recovery_load")
 
 SYSEX_MFR = 0x7D
 
@@ -151,6 +162,9 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
     def init(self):
         os.makedirs(STATE_DIR, exist_ok=True)
         self._init_ts = time.time()
+        self._recovery_dirty = False
+        self._recovery_last_save = time.time()
+        self._recovery_saving = False
         self.managed = set()
         try:
             self.log("init izmip=%s dev_id=%s" % (self.idev, zynautoconnect.get_midi_in_devid(self.idev)))
@@ -216,11 +230,16 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
                 # restart races Zynthian's own half-restore; saving then used
                 # to truncate the saved decks to whatever single chain was up.
                 if not msg.get("restore") and msg.get("cmd") in (
-                        "add_chain", "remove_chain", "set_engine",
-                        "set_preset", "preset_step", "mixer", "rename"):
+                        "add_chain", "remove_chain", "set_engine", "rename"):
                     self.save_decks()
             except Exception as e:
                 self.log("save_decks: %s" % e)
+        try:
+            if msg.get("cmd") in RECOVERY_DIRTY_COMMANDS:
+                self._recovery_dirty = True
+            self.maybe_save_recovery()
+        except Exception as e:
+            self.log("recovery save: %s" % e)
         # every command answers with fresh state, tagged with the request id
         # (lp_own/mpk_own/mpk_release are silent idempotent maintenance
         # commands: do not rewrite the state file for them; snapshot/ZS3
@@ -380,36 +399,16 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
         return getattr(proc, "eng_code", "ZY") or "ZY"
 
     def deck_record(self, chain):
+        """Minimal deck topology record (live sound/mix state is not copied)."""
         proc = self.synth_proc(chain)
-        rec = {
+        return {
             "midi_chan": chain.midi_chan,
             "title": chain.get_title(),
             "engine": self.engine_key(proc) if proc else None,
-            "bank": None,
-            "preset_index": None,
-            "preset_name": None,
         }
-        if proc is not None:
-            preset_name = proc.get_preset_name()
-            rec["preset_name"] = preset_name
-            if preset_name:
-                rec["bank"] = proc.get_bank_index()
-                rec["preset_index"] = proc.get_preset_index()
-        zmix, mchan = self.zmix_of(chain)
-        if zmix is not None:
-            rec["level"] = round(float(zmix.get_level(mchan)), 4)
-            rec["balance"] = round(float(zmix.get_balance(mchan)), 4)
-            rec["mute"] = bool(zmix.get_mute(mchan))
-        return rec
 
-    def save_decks(self):
-        """Persist all healthy decks; one record per MIDI channel (decks are lanes).
-
-        Deck management is done both by our UI commands and, historically, the
-        native UI; persist every healthy non-main chain (deduped by channel) so
-        rename/delete/add/instrument edits always survive a UI/boot restart.
-        The first chain id wins if a duplicate lane somehow exists.
-        """
+    def healthy_deck_records(self):
+        """Minimal records for all healthy non-main chains, one per channel."""
         cm = self.chain_manager
         decks = []
         seen = set()
@@ -423,6 +422,18 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
                 continue
             seen.add(key)
             decks.append(self.deck_record(c))
+        return decks
+
+    def save_decks(self):
+        """Persist the minimal deck topology; one record per MIDI channel.
+
+        The saved mapping is a lane topology only (`midi_chan`, `title`,
+        `engine`); preset/bank/FX/mixer state lives in Zynthian and is derived
+        from chain_manager for `/api/state`.  The first chain id wins if a
+        duplicate lane somehow exists.  Old files carrying extra fields are
+        parsed leniently everywhere (only `midi_chan`/`engine` are read).
+        """
+        decks = self.healthy_deck_records()
         # keep the previous good file as a manual safety net (.bak)
         try:
             with open(DECKS_FILE, "rb") as src, open(DECKS_FILE + ".bak", "wb") as dst:
@@ -845,6 +856,158 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
         self.log("save_snapshot %s -> %s" % (path, ok))
 
     # ------------------------------------------------------- snapshots / ZS3
+    # ------------------------------------------------------------ deck recovery
+    def deck_recovery_status(self):
+        """Status of the hidden recovery snapshot + live healthy deck count."""
+        exists = False
+        size = 0
+        modified = None
+        try:
+            st = os.stat(RECOVERY_FILE)
+            exists = True
+            size = int(st.st_size)
+            modified = float(st.st_mtime)
+        except OSError:
+            pass
+        decks = 0
+        try:
+            decks = len(self.healthy_deck_records())
+        except Exception as e:
+            self.log("deck_recovery_status decks: %s" % e)
+        return {
+            "path": RECOVERY_FILE,
+            "exists": exists,
+            "size": size,
+            "modified": modified,
+            "decks": decks,
+        }
+
+    def save_recovery_snapshot(self, force=False, reason="auto"):
+        """Save the hidden recovery snapshot from the live state.
+
+        Debounced unless `force`; skipped while another save is running.
+        `state_manager.last_snapshot_fpath` is preserved around the save so
+        the hidden file never becomes the snapshot UI's current snapshot.
+        """
+        if getattr(self, "_recovery_saving", False):
+            return False
+        if not force:
+            if not getattr(self, "_recovery_dirty", False):
+                return False
+            if time.time() - getattr(self, "_recovery_last_save", 0) < RECOVERY_INTERVAL:
+                return False
+        self._recovery_saving = True
+        sm = self.state_manager
+        tmp = RECOVERY_FILE + ".tmp"
+        prev = getattr(sm, "last_snapshot_fpath", "")
+        ok = False
+        try:
+            os.makedirs(os.path.dirname(RECOVERY_FILE), exist_ok=True)
+            try:
+                saved = sm.save_snapshot(tmp)
+                if not saved:
+                    raise RuntimeError("save_snapshot returned false")
+                os.replace(tmp, RECOVERY_FILE)
+                ok = True
+            finally:
+                try:
+                    sm.last_snapshot_fpath = prev
+                except Exception:
+                    pass
+        except Exception as e:
+            self.log("recovery snapshot failed (%s): %s" % (reason, e))
+        finally:
+            if not ok:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+            self._recovery_saving = False
+        if ok:
+            self._recovery_dirty = False
+            self._recovery_last_save = time.time()
+            try:
+                self.save_decks()
+            except Exception as e:
+                self.log("recovery save_decks: %s" % e)
+            if reason not in ("auto", "debounce"):
+                self.log("recovery snapshot saved (%s)" % reason)
+            return True
+        return False
+
+    def maybe_save_recovery(self):
+        if getattr(self, "_recovery_dirty", False) and (
+                time.time() - getattr(self, "_recovery_last_save", 0) >= RECOVERY_INTERVAL):
+            self.save_recovery_snapshot(force=False, reason="debounce")
+
+    def deck_recovery_load_cmd(self):
+        """Restore the hidden recovery snapshot (chains/mixer/presets only).
+
+        `load_sequences=False` leaves zynseq scenes untouched.  The hidden
+        file is never listed as a user snapshot; `last_snapshot_fpath` is
+        preserved so the snapshot UI keeps its current snapshot.
+        """
+        path = RECOVERY_FILE
+        if not os.path.exists(path):
+            raise CmdError("no deck recovery snapshot", "not_found")
+        root = os.path.realpath(os.path.dirname(path))
+        expected = os.path.join(root, os.path.basename(path))
+        real = os.path.realpath(path)
+        if os.path.islink(path) or real != expected or not os.path.isfile(path):
+            raise CmdError("invalid deck recovery snapshot path")
+        sm = self.state_manager
+        prev_snapshot = getattr(sm, "last_snapshot_fpath", "")
+        prev_tempo = None
+        prev_phrase = None
+        try:
+            prev_tempo = float(sm.zynseq.get_tempo())
+        except Exception:
+            pass
+        try:
+            prev_phrase = int(getattr(sm.zynseq, "phrase", 0))
+        except Exception:
+            prev_phrase = None
+        try:
+            state = sm.load_snapshot(path, load_chains=True, load_sequences=False)
+        except Exception as e:
+            self.log("deck_recovery_load: %s" % e)
+            state = None
+        finally:
+            try:
+                sm.last_snapshot_fpath = prev_snapshot
+            except Exception:
+                pass
+        if state is None:
+            raise CmdError("load_snapshot failed for deck recovery snapshot", "internal")
+        # Loading the snapshot's zs3-0 state also touches the sequence tempo
+        # controller / selected phrase via the restored chains; sequences are
+        # meant to be untouched (load_sequences=False), so restore them.
+        if prev_tempo is not None:
+            try:
+                sm.set_tempo(prev_tempo)
+            except Exception as e:
+                self.log("deck_recovery_load tempo restore: %s" % e)
+        if prev_phrase is not None:
+            try:
+                sm.zynseq.select_phrase(prev_phrase, True)
+            except Exception as e:
+                self.log("deck_recovery_load phrase restore: %s" % e)
+        cm = self.chain_manager
+        self.managed = {cid for cid in cm.chains if cid != 0}
+        self.lp_own()
+        self.mpk_own()
+        self.own_webui_input()
+        try:
+            self.save_decks()
+        except Exception as e:
+            self.log("save_decks after deck_recovery_load: %s" % e)
+        self._recovery_dirty = False
+        self.log("deck_recovery_load -> ok")
+        data = self.deck_recovery_status()
+        data["loaded"] = True
+        return data, True
+
     def write_snapshot_response(self, cmd, req_id, data=None, error=None, error_kind=None):
         """Write one snapshot/ZS3 reply to its own per-request response file.
 
@@ -920,6 +1083,16 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
             return self.zs3_step(True)
         if cmd == "zs3_prev":
             return self.zs3_step(False)
+        if cmd == "deck_recovery_status":
+            return self.deck_recovery_status(), False
+        if cmd == "deck_recovery_save":
+            if not self.save_recovery_snapshot(force=True, reason="manual"):
+                raise CmdError("could not save deck recovery snapshot", "internal")
+            data = self.deck_recovery_status()
+            data["saved"] = True
+            return data, False
+        if cmd == "deck_recovery_load":
+            return self.deck_recovery_load_cmd()
         raise CmdError("unknown snapshot command %s" % cmd)
 
     def snapshot_root(self):
@@ -1076,6 +1249,11 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
             self.save_decks()
         except Exception as e:
             self.log("save_decks after snapshot_load: %s" % e)
+        self._recovery_dirty = True
+        try:
+            self.save_recovery_snapshot(force=True, reason="snapshot_load")
+        except Exception as e:
+            self.log("recovery save after snapshot_load: %s" % e)
         self.log("snapshot_load %s -> ok" % name)
         data = self.snapshot_view()
         data["loaded"] = name
@@ -1134,6 +1312,11 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
             self.save_decks()
         except Exception as e:
             self.log("save_decks after zs3_load: %s" % e)
+        self._recovery_dirty = True
+        try:
+            self.save_recovery_snapshot(force=True, reason="zs3_load")
+        except Exception as e:
+            self.log("recovery save after zs3_load: %s" % e)
         self.log("zs3_load %s -> ok" % zid)
         data = self.snapshot_view()
         data["loaded_zs3"] = zid
@@ -1164,6 +1347,11 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
             self.save_decks()
         except Exception as e:
             self.log("save_decks after zs3 step: %s" % e)
+        self._recovery_dirty = True
+        try:
+            self.save_recovery_snapshot(force=True, reason="zs3_step")
+        except Exception as e:
+            self.log("recovery save after zs3 step: %s" % e)
         cur = getattr(sm, "last_zs3_id", None)
         self.log("zs3_%s -> %s" % ("next" if forward else "prev", cur))
         data = self.snapshot_view()
@@ -1301,11 +1489,29 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
         zmix, mchan = self.zmix_of(chain)
         if zmix is None:
             return
-        if "level" in msg:
-            zmix.set_level(mchan, msg["level"])
-        if "balance" in msg:
-            zmix.set_balance(mchan, msg["balance"])
-        if "mute" in msg:
-            zmix.set_mute(mchan, bool(msg["mute"]))
-        if "solo" in msg:
-            zmix.set_solo(mchan, bool(msg["solo"]))
+        # Drive the mixer processor's zcontrollers when available: they both
+        # update zynmixer (via send_controller_value) and keep the processor
+        # state current so snapshots/recovery capture the live level, balance,
+        # mute and solo (the raw zmix setters bypass the zctrl value).
+        proc = getattr(chain, "zynmixer_proc", None)
+        ctrls = getattr(proc, "controllers_dict", {}) if proc is not None else {}
+        for field in ("level", "balance", "mute", "solo"):
+            if field not in msg:
+                continue
+            value = msg[field]
+            if field in ("mute", "solo"):
+                value = 1 if bool(value) else 0
+            zc = ctrls.get(field)
+            if zc is not None:
+                try:
+                    if zc.value == value:
+                        zc.send_value()
+                    else:
+                        zc.set_value(value)
+                    continue
+                except Exception as e:
+                    self.log("mixer ctrl %s: %s" % (field, e))
+            try:
+                getattr(zmix, "set_" + field)(mchan, value)
+            except Exception as e:
+                self.log("mixer %s: %s" % (field, e))

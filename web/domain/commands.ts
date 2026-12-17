@@ -45,8 +45,8 @@ export type LpActionPayload = typeof LpActionPayload.Type
 
 export const MpkActionPayload = UiSchema.TaggedEnum({
   Set: {
-    keysDeck: Schema.optional(Schema.NullOr(Schema.Int)),
-    padsDeck: Schema.optional(Schema.NullOr(Schema.Int)),
+    keysChan: Schema.optional(Schema.NullOr(Schema.Int)),
+    padsChan: Schema.optional(Schema.NullOr(Schema.Int)),
     knobActions: Schema.optional(Schema.Array(Schema.String)),
   },
   Preset: { step: Schema.Int },

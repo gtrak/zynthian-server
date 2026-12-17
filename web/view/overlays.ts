@@ -693,7 +693,10 @@ export const backupPanelBody = (h: H, model: AppModel): unknown => {
   return h.div.class("snap-section backup-section").children(
     h.div.class("snap-sec-head").children(
       h.b().children("Backup & restore"),
-      h.span.class("hint").children("decks, routes, sequencer, setlist, launchpad, mpk and favorites"),
+      h
+        .span()
+        .class("hint")
+        .children("decks + recovery snapshot, routes, sequencer, setlist, launchpad, mpk and favorites"),
     ),
     h.div.class("backup-row").children(
       h.a

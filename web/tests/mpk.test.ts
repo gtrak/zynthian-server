@@ -26,6 +26,7 @@ import { baseModel, bootstrappedMsg, mpkStateFixture } from "./fixtures.js"
 const step = (m: AppModel, msg: AppMessage) => update(m, msg)
 const tags = (cmds: ReadonlyArray<{ readonly _tag: string }>) => cmds.map((c) => c._tag)
 const attrsOf = (node: Locator.Node | undefined) => node?.attrs ?? {}
+const propsOf = (node: Locator.Node | undefined) => node?.props ?? {}
 
 const harness = (
   model: AppModel,
@@ -71,10 +72,10 @@ describe("MPK state normalization", () => {
       ok: true,
       devices: [],
       owned: false,
-      keysDeck: null,
-      padsDeck: null,
-      keysChan: 0,
-      padsChan: 0,
+      keysChan: null,
+      padsChan: null,
+      keysTarget: 0,
+      padsTarget: 0,
       keysTitle: null,
       padsTitle: null,
       focusedDeck: null,
@@ -103,9 +104,44 @@ describe("MPK state normalization", () => {
     expect(nullable.ok).toBe(false)
     expect(nullable.devices).toEqual([])
     expect(nullable.decks).toEqual([])
+    expect(nullable.keysChan).toBeNull()
+    expect(nullable.padsChan).toBeNull()
+    expect(nullable.keysTarget).toBe(0)
+    expect(nullable.padsTarget).toBe(0)
     expect(nullable.knobActions).toEqual([...MPK_DEFAULT_KNOB_ACTIONS])
     expect(nullable.knobCcs).toHaveLength(8)
     expect(nullable.knobValues).toEqual([null, null, null, null, null, null, null, null])
+  })
+
+  test("keeps saved channels nullable, rounds/clamps them and ignores legacy deck fields", () => {
+    const legacy = normalizeMpkState(
+      Schema.decodeUnknownSync(RawMpkState)({ keysDeck: 2, padsDeck: 3 }),
+    )
+    expect(legacy.keysChan).toBeNull()
+    expect(legacy.padsChan).toBeNull()
+    expect(legacy.keysTarget).toBe(0)
+    expect(legacy.padsTarget).toBe(0)
+    expect(legacy).not.toHaveProperty("keysDeck")
+    expect(legacy).not.toHaveProperty("padsDeck")
+
+    const rounded = normalizeMpkState(
+      Schema.decodeUnknownSync(RawMpkState)({
+        keysChan: 7.6,
+        padsChan: 0.2,
+        keysTarget: 15,
+        padsTarget: 16,
+      }),
+    )
+    expect(rounded.keysChan).toBe(8)
+    expect(rounded.padsChan).toBe(0)
+    expect(rounded.keysTarget).toBe(15)
+    expect(rounded.padsTarget).toBe(15)
+
+    const cleared = normalizeMpkState(
+      Schema.decodeUnknownSync(RawMpkState)({ keysChan: null, padsChan: null }),
+    )
+    expect(cleared.keysChan).toBeNull()
+    expect(cleared.padsChan).toBeNull()
   })
 
   test("sanitizes devices, knob actions, cc/value arrays and decks", () => {
@@ -123,10 +159,10 @@ describe("MPK state normalization", () => {
         { name: "MPK mini play", kind: "gen1", ccs: [48, 49, 50, 51, 52, 53, 54] },
       ],
       owned: true,
-      keysDeck: 2.6,
-      padsDeck: null,
       keysChan: 42,
       padsChan: -2,
+      keysTarget: 19,
+      padsTarget: 3.7,
       keysTitle: "  Keys deck  ",
       padsTitle: "   ",
       focusedDeck: 2,
@@ -178,10 +214,10 @@ describe("MPK state normalization", () => {
         ccs: [48, 49, 50, 51, 52, 53, 54, 55],
       },
     ])
-    expect(mpk.keysDeck).toBe(3)
-    expect(mpk.padsDeck).toBeNull()
     expect(mpk.keysChan).toBe(15)
     expect(mpk.padsChan).toBe(0)
+    expect(mpk.keysTarget).toBe(15)
+    expect(mpk.padsTarget).toBe(4)
     expect(mpk.keysTitle).toBe("Keys deck")
     expect(mpk.padsTitle).toBeNull()
     expect(mpk.focusedDeck).toBe(2)
@@ -283,20 +319,24 @@ describe("MPK profile update transitions", () => {
     expect(step(m, AppMessage.ClickedMpkFocusStep({ step: 0 }))).toEqual([m, []])
   })
 
-  test("routing selects emit Set commands with deck ids or null", () => {
+  test("routing selects emit Set commands with channels or null and ignore invalid channels", () => {
     const m = { ...baseModel(), mpk: mpkStateFixture() }
-    expect(step(m, AppMessage.SelectedMpkKeysDeck({ deckId: 4 }))[1]).toEqual([
-      { _tag: "MpkAction", action: { _tag: "Set", keysDeck: 4 } },
+    expect(step(m, AppMessage.SelectedMpkKeysChan({ chan: 4 }))[1]).toEqual([
+      { _tag: "MpkAction", action: { _tag: "Set", keysChan: 4 } },
     ])
-    expect(step(m, AppMessage.SelectedMpkKeysDeck({ deckId: null }))[1]).toEqual([
-      { _tag: "MpkAction", action: { _tag: "Set", keysDeck: null } },
+    expect(step(m, AppMessage.SelectedMpkKeysChan({ chan: null }))[1]).toEqual([
+      { _tag: "MpkAction", action: { _tag: "Set", keysChan: null } },
     ])
-    expect(step(m, AppMessage.SelectedMpkPadsDeck({ deckId: 3 }))[1]).toEqual([
-      { _tag: "MpkAction", action: { _tag: "Set", padsDeck: 3 } },
+    expect(step(m, AppMessage.SelectedMpkPadsChan({ chan: 3 }))[1]).toEqual([
+      { _tag: "MpkAction", action: { _tag: "Set", padsChan: 3 } },
     ])
-    expect(step(m, AppMessage.SelectedMpkPadsDeck({ deckId: null }))[1]).toEqual([
-      { _tag: "MpkAction", action: { _tag: "Set", padsDeck: null } },
+    expect(step(m, AppMessage.SelectedMpkPadsChan({ chan: null }))[1]).toEqual([
+      { _tag: "MpkAction", action: { _tag: "Set", padsChan: null } },
     ])
+    for (const chan of [-1, 16, 1.5]) {
+      expect(step(m, AppMessage.SelectedMpkKeysChan({ chan }))).toEqual([m, []])
+      expect(step(m, AppMessage.SelectedMpkPadsChan({ chan }))).toEqual([m, []])
+    }
   })
 
   test("knob action selects replace only the chosen index and validate input", () => {
@@ -377,8 +417,12 @@ describe("MPK device integration", () => {
     expect(tags(pollCmds)).not.toContain("FetchRoutes")
   })
 
-  test("the backup allowlist includes webui-mpk.json", () => {
+  test("the backup allowlist includes webui-mpk.json and the recovery snapshot", () => {
     expect(BACKUP_FILES).toContain("webui-mpk.json")
+    expect(BACKUP_FILES).toContain("webui-deck-recovery.zss")
+    expect(BACKUP_FILES.indexOf("webui-deck-recovery.zss")).toBe(
+      BACKUP_FILES.indexOf("webui-decks.json") + 1,
+    )
   })
 })
 
@@ -495,16 +539,174 @@ describe("MPK profile panel view", () => {
           const s = yield* HtmlScene.make(renderProfile(model, messages), {})
           s.click(Locator.attr("id", "mpk-prev-deck"))
           s.click(Locator.attr("id", "mpk-next-preset"))
-          s.change(Locator.attr("id", "mpk-keys-deck"), "deck:4")
+          s.change(Locator.attr("id", "mpk-keys-deck"), "chan:9")
           s.change(Locator.attr("id", "mpk-pads-deck"), "follow")
           s.change(Locator.attr("id", "mpk-knob-3"), "level")
           expect(messages).toEqual([
             AppMessage.ClickedMpkFocusStep({ step: -1 }),
             AppMessage.ClickedMpkPresetStep({ step: 1 }),
-            AppMessage.SelectedMpkKeysDeck({ deckId: 4 }),
-            AppMessage.SelectedMpkPadsDeck({ deckId: null }),
+            AppMessage.SelectedMpkKeysChan({ chan: 9 }),
+            AppMessage.SelectedMpkPadsChan({ chan: null }),
             AppMessage.SelectedMpkKnobAction({ index: 3, action: "level" }),
           ])
+        }),
+      ),
+    )
+  })
+
+  test("routing selects ignore malformed or out-of-range channel values", async () => {
+    const messages: AppMessage[] = []
+    const model: AppModel = { ...baseModel(), mpk: mpkStateFixture() }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const s = yield* HtmlScene.make(renderProfile(model, messages), {})
+          s.change(Locator.attr("id", "mpk-keys-deck"), "deck:4").expectIgnored()
+          s.change(Locator.attr("id", "mpk-keys-deck"), "chan:16").expectIgnored()
+          s.change(Locator.attr("id", "mpk-pads-deck"), "chan:-1").expectIgnored()
+          s.change(Locator.attr("id", "mpk-pads-deck"), "chan:").expectIgnored()
+          expect(messages).toEqual([])
+        }),
+      ),
+    )
+  })
+
+  test("routing selects show saved channels, fallback options and dedupe decks by channel", async () => {
+    const decks = [
+      {
+        id: 2,
+        title: "ZynAddSubFX",
+        chan: 0,
+        engine: "ZynAddSubFX",
+        bank: null,
+        preset: "Brass",
+        focused: true,
+      },
+      {
+        id: 3,
+        title: "RipplerX",
+        chan: 1,
+        engine: "RipplerX",
+        bank: null,
+        preset: "Bells",
+        focused: false,
+      },
+      {
+        id: 4,
+        title: "Duplicate",
+        chan: 1,
+        engine: "RipplerX",
+        bank: null,
+        preset: null,
+        focused: false,
+      },
+      {
+        id: 5,
+        title: "Drums",
+        chan: 9,
+        engine: "FluidSynth",
+        bank: null,
+        preset: "Kit",
+        focused: false,
+      },
+      {
+        id: 6,
+        title: "No channel",
+        chan: null,
+        engine: "FluidSynth",
+        bank: null,
+        preset: null,
+        focused: false,
+      },
+    ]
+    const saved: AppModel = {
+      ...baseModel(),
+      mpk: mpkStateFixture({
+        decks,
+        keysChan: 9,
+        padsChan: 5,
+        keysTarget: 9,
+        padsTarget: 5,
+        keysTitle: "Drums",
+        padsTitle: null,
+      }),
+    }
+    const missingKeys: AppModel = {
+      ...baseModel(),
+      mpk: mpkStateFixture({
+        decks,
+        keysChan: 12,
+        padsChan: null,
+        keysTarget: 12,
+        padsTarget: 0,
+        keysTitle: null,
+        padsTitle: "ZynAddSubFX",
+      }),
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const s = yield* HtmlScene.make(renderProfile(saved), {})
+          s.expect(Locator.attr("id", "mpk-keys-deck")).toHaveValue("chan:9")
+          s.expect(Locator.attr("id", "mpk-pads-deck")).toHaveValue("chan:5")
+          const keysOptions = s.all(
+            Locator.inside(Locator.attr("id", "mpk-keys-deck"), Locator.tag("option")),
+          )
+          expect(keysOptions.map((o) => Locator.textOf(o))).toEqual([
+            "Follow focused deck",
+            "ZynAddSubFX (ch 0)",
+            "RipplerX (ch 1)",
+            "Drums (ch 9)",
+          ])
+          expect(keysOptions.map((o) => propsOf(o).selected)).toEqual([
+            false,
+            false,
+            false,
+            true,
+          ])
+          const padsOptions = s.all(
+            Locator.inside(Locator.attr("id", "mpk-pads-deck"), Locator.tag("option")),
+          )
+          expect(padsOptions.map((o) => Locator.textOf(o))).toEqual([
+            "Follow keys",
+            "channel 5 (no deck)",
+            "ZynAddSubFX (ch 0)",
+            "RipplerX (ch 1)",
+            "Drums (ch 9)",
+          ])
+          expect(padsOptions.map((o) => propsOf(o).selected)).toEqual([
+            false,
+            true,
+            false,
+            false,
+            false,
+          ])
+          s
+            .expect(Locator.attr("id", "mpk-targets"))
+            .toHaveText("keys → Drums · pads → ch 5")
+
+          const m = yield* HtmlScene.make(renderProfile(missingKeys), {})
+          m.expect(Locator.attr("id", "mpk-keys-deck")).toHaveValue("chan:12")
+          const missingKeysOptions = m.all(
+            Locator.inside(Locator.attr("id", "mpk-keys-deck"), Locator.tag("option")),
+          )
+          expect(missingKeysOptions.map((o) => Locator.textOf(o))).toEqual([
+            "Follow focused deck",
+            "channel 12 (no deck)",
+            "ZynAddSubFX (ch 0)",
+            "RipplerX (ch 1)",
+            "Drums (ch 9)",
+          ])
+          expect(missingKeysOptions.map((o) => propsOf(o).selected)).toEqual([
+            false,
+            true,
+            false,
+            false,
+            false,
+          ])
+          m
+            .expect(Locator.attr("id", "mpk-targets"))
+            .toHaveText("keys → ch 12 · pads → ZynAddSubFX")
         }),
       ),
     )

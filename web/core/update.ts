@@ -136,6 +136,9 @@ type UpdateResult = readonly [AppModel, ReadonlyArray<CoreCmd>]
 
 const noCmd = (model: AppModel): UpdateResult => [model, []]
 
+const validMpkChan = (chan: number | null): boolean =>
+  chan === null || (Number.isInteger(chan) && chan >= 0 && chan <= 15)
+
 const SETTINGS_KEY = { semitoneMap: { a: 0, w: 1, s: 2, e: 3, d: 4, f: 5, t: 6, g: 7, y: 8, h: 9, u: 10, j: 11, k: 12, o: 13, l: 14, p: 15 } as Readonly<Record<string, number>> }
 
 const withStatus = (model: AppModel, text: string, tone: AppModel["status"]["tone"]): AppModel => ({
@@ -725,12 +728,14 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       return [model, [{ _tag: "MpkAction", action: { _tag: "Focus", step } }]]
     }
 
-    case "SelectedMpkKeysDeck": {
-      return [model, [{ _tag: "MpkAction", action: { _tag: "Set", keysDeck: msg.deckId } }]]
+    case "SelectedMpkKeysChan": {
+      if (!validMpkChan(msg.chan)) return noCmd(model)
+      return [model, [{ _tag: "MpkAction", action: { _tag: "Set", keysChan: msg.chan } }]]
     }
 
-    case "SelectedMpkPadsDeck": {
-      return [model, [{ _tag: "MpkAction", action: { _tag: "Set", padsDeck: msg.deckId } }]]
+    case "SelectedMpkPadsChan": {
+      if (!validMpkChan(msg.chan)) return noCmd(model)
+      return [model, [{ _tag: "MpkAction", action: { _tag: "Set", padsChan: msg.chan } }]]
     }
 
     case "SelectedMpkKnobAction": {

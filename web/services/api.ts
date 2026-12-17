@@ -139,8 +139,8 @@ const mpkActionToJson = (action: MpkActionPayload): Record<string, unknown> => {
   switch (action._tag) {
     case "Set": {
       const out: Record<string, unknown> = { action: "set" }
-      if (action.keysDeck !== undefined) out.keysDeck = action.keysDeck
-      if (action.padsDeck !== undefined) out.padsDeck = action.padsDeck
+      if (action.keysChan !== undefined) out.keysChan = action.keysChan
+      if (action.padsChan !== undefined) out.padsChan = action.padsChan
       if (action.knobActions !== undefined) out.knobActions = action.knobActions
       return out
     }
