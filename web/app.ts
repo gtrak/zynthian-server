@@ -70,6 +70,16 @@ const lpPoll = Effect.gen(function*() {
   )
 })
 
+const mpkPoll = Effect.gen(function*() {
+  const api = yield* Api
+  return yield* api.mpkState.pipe(
+    Effect.match({
+      onSuccess: (mpk) => AppMessage.MpkPolled({ mpk }),
+      onFailure: (e) => AppMessage.MpkRefreshFailed({ message: e.message }),
+    }),
+  )
+})
+
 const seqPoll = (scene: number) =>
   Effect.gen(function*() {
     const api = yield* Api
@@ -198,6 +208,7 @@ export const AppNoDeps = Html.component({
     const subs = [
       Subscription.make("poll-state", pollStream(Duration.millis(1500), statePoll)),
       Subscription.make("poll-lp", pollStream(Duration.millis(500), lpPoll)),
+      Subscription.make("poll-mpk", pollStream(Duration.millis(500), mpkPoll)),
       Subscription.make("midi", midiStream),
       Subscription.make("monitor", monitorStream),
       Subscription.make("platform-history", historyStream),

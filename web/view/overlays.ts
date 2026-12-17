@@ -9,6 +9,7 @@ import {
   deckTitle,
   decksOf,
   isLaunchpadName,
+  isMpkName,
   physicalDevices,
   searchEngines,
   searchPresets,
@@ -31,6 +32,7 @@ import {
 import { isCompactViewport } from "../core/navigation.js"
 import { backupConfirmText, backupStatusText } from "../core/backup.js"
 import { lpHelpBody } from "./sheets.js"
+import { mpkProfileBody } from "./mpk.js"
 import { setlistPanelBody } from "./setlist.js"
 import { snapshotPanelBody } from "./snapshots.js"
 import { FocusInputMount, ModalFocusMount } from "../mounts/focus.js"
@@ -454,7 +456,7 @@ const deviceRouteOverlay = (h: H, model: AppModel, name: string) => {
   )
 }
 
-const deviceInfoOverlay = (h: H, name: string) =>
+const deviceInfoOverlay = (h: H, model: AppModel, name: string) =>
   h.div.class("modal").attrs({ tabindex: "-1" }).children(
     h.div.class("modal-head").children(
       h.b.id("browser-overlay-title").children(name),
@@ -465,12 +467,17 @@ const deviceInfoOverlay = (h: H, name: string) =>
         .on("click", () => AppMessage.ClickedCloseBrowserOverlay())
         .children("close"),
     ),
-    h
-      .div()
-      .class("hint")
-      .children(
-        "Owned by the Rust Launchpad surface (headless): pads play the armed deck; Session/Note/Custom switch stepper/notes/roll; hold Session ≥ 0.5 s for setlist. Use the pads view or /api/lp/state to inspect it.",
-      ),
+    isMpkName(name)
+      ? h
+          .div()
+          .class("browser-list one")
+          .children(...(mpkProfileBody(h, model) as never[]))
+      : h
+          .div()
+          .class("hint")
+          .children(
+            "Owned by the Rust Launchpad surface (headless): pads play the armed deck; Session/Note/Custom switch stepper/notes/roll; hold Session ≥ 0.5 s for setlist. Use the pads view or /api/lp/state to inspect it.",
+          ),
   )
 
 const renameDeckOverlay = (h: H, model: AppModel) => {
@@ -574,7 +581,7 @@ export const browserOverlayNode = (h: H, model: AppModel) => {
       content = presetsOverlay(h, model)
       break
     case "DeviceInfo":
-      content = deviceInfoOverlay(h, ov.name)
+      content = deviceInfoOverlay(h, model, ov.name)
       break
     case "DeviceRoute":
       content = deviceRouteOverlay(h, model, ov.name)
@@ -686,7 +693,7 @@ export const backupPanelBody = (h: H, model: AppModel): unknown => {
   return h.div.class("snap-section backup-section").children(
     h.div.class("snap-sec-head").children(
       h.b().children("Backup & restore"),
-      h.span.class("hint").children("decks, routes, sequencer, setlist, launchpad and favorites"),
+      h.span.class("hint").children("decks, routes, sequencer, setlist, launchpad, mpk and favorites"),
     ),
     h.div.class("backup-row").children(
       h.a

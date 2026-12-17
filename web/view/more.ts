@@ -8,12 +8,14 @@ import {
   deckTitle,
   focusDeck,
   isLaunchpadName,
+  isMpkName,
   physicalDevices,
   synthOf,
 } from "../core/decks.js"
 import { moreTitle, routeOfHash } from "../core/navigation.js"
 import { monitorLatencyText } from "../core/monitor.js"
 import { deviceRoutingContent, healthPanelBody } from "./overlays.js"
+import { mpkProfileBody } from "./mpk.js"
 import { setlistPanelBody } from "./setlist.js"
 import { snapshotPanelBody } from "./snapshots.js"
 
@@ -62,18 +64,21 @@ const moreDevices = (h: H, model: AppModel) => {
   for (const d of list) {
     const follows = d.zmips.some((z) => model.devFollow.includes(z))
     const lp = isLaunchpadName(d.name)
+    const mpk = isMpkName(d.name)
     const sub = lp
       ? `Launchpad — owned by the hardware surface${model.lp.armedTitle ? ` (plays ${model.lp.armedTitle})` : ""}`
       : follows
         ? "follows the focused deck"
-        : "routed by MIDI channel / deck"
+        : mpk
+          ? "MPK mini play — keys, pads and knobs; A1 selects sounds"
+          : "routed by MIDI channel / deck"
     nodes.push(
       h.button
         .class("m-more-item")
         .attrs({ type: "button" })
         .on("click", () => AppMessage.ClickedMoreDevice({ name: d.name }))
         .children(
-          h.span.class("m-more-ic").children(lp ? "▦" : "🎹"),
+          h.span.class("m-more-ic").children(lp ? "▦" : mpk ? "🎛" : "🎹"),
           h.span.class("m-more-txt").children(h.b().children(d.name), h.span().children(sub)),
           h.span.class("m-chev").children("›"),
         ),
@@ -82,7 +87,7 @@ const moreDevices = (h: H, model: AppModel) => {
   return nodes
 }
 
-const moreDevicePage = (h: H, model: AppModel, name: string) => {
+const moreDevicePage = (h: H, model: AppModel, name: string): unknown[] => {
   const dev = physicalDevices(model).find((d) => d.name === name)
   if (dev === undefined) {
     return [h.div.class("m-empty").children("Device not found — it may have been unplugged")]
@@ -103,6 +108,9 @@ const moreDevicePage = (h: H, model: AppModel, name: string) => {
           .children(`Armed deck: ${model.lp.armedTitle ?? "—"} (ch ${model.lp.armedChan})`),
       ),
     ]
+  }
+  if (isMpkName(dev.name)) {
+    return mpkProfileBody(h, model)
   }
   return [
     h

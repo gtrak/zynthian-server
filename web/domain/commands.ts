@@ -43,6 +43,18 @@ export const LpActionPayload = UiSchema.TaggedEnum({
 })
 export type LpActionPayload = typeof LpActionPayload.Type
 
+export const MpkActionPayload = UiSchema.TaggedEnum({
+  Set: {
+    keysDeck: Schema.optional(Schema.NullOr(Schema.Int)),
+    padsDeck: Schema.optional(Schema.NullOr(Schema.Int)),
+    knobActions: Schema.optional(Schema.Array(Schema.String)),
+  },
+  Preset: { step: Schema.Int },
+  Focus: { step: Schema.Int },
+  Cc: { cc: Schema.Int, value: Schema.Int },
+})
+export type MpkActionPayload = typeof MpkActionPayload.Type
+
 export const SeqRequest = UiSchema.TaggedEnum({
   NoteAdd: {
     phrase: Schema.Int,
@@ -122,8 +134,9 @@ export const CoreCmd = UiSchema.TaggedEnum({
 
   // Message-returning commands.
   Bootstrap: {},
-  RefreshAll: { reason: Schema.Literals(["lp", "restore"]) },
+  RefreshAll: { reason: Schema.Literals(["lp", "restore", "mpk"]) },
   LpAction: { action: LpActionPayload },
+  MpkAction: { action: MpkActionPayload },
   FetchLp: {},
   FetchHealth: {},
   InspectBackupFile: {},

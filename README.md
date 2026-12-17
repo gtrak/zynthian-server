@@ -4,7 +4,7 @@ A complete, low-latency **web + Launchpad instrument for a headless Zynthian box
 
 `zynthian-server` turns a Raspberry Pi running [Zynthian](https://zynthian.org) into a
 playable, self-contained instrument with **no monitor, no keyboard and no X11 required**:
-physical MIDI controllers and Launchpads play the synths directly through JACK, the
+physical MIDI controllers, Launchpads and Akai MPK mini play play the synths directly through JACK, the
 sequencer runs in Zynthian's own `zynseq` engine, and a strict TypeScript SPA provides
 observability, deep editing, mixing, snapshots, audio monitoring and VNC when you want a
 screen.
@@ -101,10 +101,11 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   `Authorization: Bearer`), all `/api/*`, `/ws/*` (MIDI/audio/VNC) and static assets are
   protected, and a `GET /api/version` endpoint identifies the running build.
 * **Backup & restore**: download the allowlisted config files (decks, routes, seq
-  metadata, setlist, Launchpad, favourites) as one JSON envelope and restore them
+  metadata, setlist, Launchpad/MPK settings, favourites) as one JSON envelope and restore them
   through a validated, confirmed, atomic flow with pre-restore backups.
 * **Launchpad help** in-app: connection state, current mode/armed deck, and the complete
-  button reference.
+  button reference; the MPK mini play profile panel covers routing, knob actions,
+  preset/focus control and verified hardware notes.
 
 ## Screenshots
 
@@ -144,7 +145,7 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 Key design points:
 
 * **The box owns the performance state.** Sequencer patterns/scheduling live in
-  `zynseq`; decks and Launchpad settings are persisted on the box; the browser is a view
+  `zynseq`; decks and Launchpad/MPK settings are persisted on the box; the browser is a view
   and remote.
 * **No browser in the hardware note path.** Launchpad pad events are transformed in the
   JACK realtime callback and written to `midi_out` in the same cycle/offset.
@@ -158,18 +159,18 @@ Key design points:
 Deeper reading: [Architecture](docs/ARCHITECTURE.md),
 [HTTP/WebSocket API](docs/API.md), [Deployment & operations](docs/DEPLOYMENT.md),
 [Development](docs/DEVELOPMENT.md), [UX design](docs/UX.md),
-[Launchpad MIDI reference](docs/launchpad.md),
+[Launchpad MIDI reference](docs/launchpad.md), [MPK mini play reference](docs/mpk-mini-play.md),
 [Zynthian platform research](docs/platform.md), and the
 [GPL addon protocol](addons/zynthian-bridge/PROTOCOL.md).
 
 ## Repository layout
 
 ```text
-Cargo.toml, src/                 MIT Rust server (HTTP/WS, JACK, MIDI, Launchpad, seq/snapshots)
+Cargo.toml, src/                 MIT Rust server (HTTP/WS, JACK, MIDI, Launchpad, MPK, seq/snapshots)
 web/, public/style.css           Effect UI SPA sources (strict TypeScript); tsc type-checks, esbuild bundles
 addons/zynthian-bridge/          GPL-3.0-or-later addon: engine daemon, shim, ctrldev driver
 ops/                             idempotent provisioning/deploy scripts + justfile recipes
-docs/                            architecture, API, deployment, UX, Launchpad and screenshots
+docs/                            architecture, API, deployment, UX, Launchpad/MPK references, screenshots
 examples/                        curl tour, standalone WebSocket note player, Launchpad sheet
 ```
 
@@ -252,7 +253,7 @@ troubleshooting.
 * [`examples/play-note.html`](examples/play-note.html) — standalone browser example that
   sends MIDI notes over `/ws/midi` and demonstrates panic.
 * [`examples/launchpad-cheatsheet.md`](examples/launchpad-cheatsheet.md) — printable
-  Launchpad X / MK1 button map.
+  Launchpad X / MK1 button map and the MPK mini play profile.
 
 ## Tests
 

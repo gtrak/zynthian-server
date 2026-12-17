@@ -1,9 +1,11 @@
 import {
   DEFAULT_PROPS,
   EMPTY_MODEL,
+  MPK_DEFAULT_KNOB_ACTIONS,
   type AppModel,
   type Controller,
   type Deck,
+  type MpkState,
   type Processor,
 } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
@@ -203,6 +205,66 @@ export const seqArrangementViewFixture = (
   playing: overrides.playing ?? false,
   currentIndex: overrides.currentIndex ?? null,
   currentRepeat: overrides.currentRepeat ?? 0,
+})
+
+export const mpkStateFixture = (overrides: Partial<MpkState> = {}): MpkState => ({
+  ok: true,
+  devices: [
+    {
+      name: "MPK mini play",
+      capture: 3,
+      zmip: 2,
+      kind: "gen1",
+      ccs: [48, 49, 50, 51, 52, 53, 54, 55],
+    },
+  ],
+  owned: true,
+  keysDeck: null,
+  padsDeck: null,
+  keysChan: 0,
+  padsChan: 0,
+  keysTitle: "ZynAddSubFX",
+  padsTitle: "ZynAddSubFX",
+  focusedDeck: 2,
+  focusedTitle: "ZynAddSubFX",
+  focusedChan: 0,
+  focusedEngine: "ZynAddSubFX",
+  focusedBank: null,
+  focusedPreset: "Brass",
+  knobActions: [...MPK_DEFAULT_KNOB_ACTIONS],
+  knobCcs: [48, 49, 50, 51, 52, 53, 54, 55],
+  knobValues: [null, null, null, null, null, null, null, null],
+  lastAction: null,
+  decks: [
+    {
+      id: 2,
+      title: "ZynAddSubFX",
+      chan: 0,
+      engine: "ZynAddSubFX",
+      bank: null,
+      preset: "Brass",
+      focused: true,
+    },
+    {
+      id: 3,
+      title: "RipplerX",
+      chan: 1,
+      engine: "RipplerX",
+      bank: null,
+      preset: "Bells",
+      focused: false,
+    },
+    {
+      id: 4,
+      title: "Drums",
+      chan: 9,
+      engine: "FluidSynth",
+      bank: null,
+      preset: "Kit",
+      focused: false,
+    },
+  ],
+  ...overrides,
 })
 
 export const bootstrappedMsg = (model: AppModel = baseModel()): AppMessage =>

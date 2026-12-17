@@ -3,7 +3,7 @@
 
 import { Context, Effect, Layer, Predicate, Schema } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/http"
-import type { LpActionPayload } from "../domain/commands.js"
+import type { LpActionPayload, MpkActionPayload } from "../domain/commands.js"
 import type {
   ApiState,
   Catalog,
@@ -12,6 +12,7 @@ import type {
   FavoritesView,
   HealthReport,
   LpState,
+  MpkState,
   RouteRule,
   RouteZone,
   SeqArrangementView,
@@ -34,6 +35,7 @@ import {
   RawFavoritesReply,
   RawHealth,
   RawLpState,
+  RawMpkState,
   RawRoutes,
   RawSeqArrangementReply,
   RawSeqHistoryReply,
@@ -52,6 +54,7 @@ import {
   normalizeFavoritesReply,
   normalizeHealth,
   normalizeLpState,
+  normalizeMpkState,
   normalizeRoutes,
   normalizeSeqArrangementReply,
   normalizeSeqHistoryReply,
@@ -132,6 +135,24 @@ const errorMessageOf = (body: unknown, status: number): string => {
   return `HTTP ${status}`
 }
 
+const mpkActionToJson = (action: MpkActionPayload): Record<string, unknown> => {
+  switch (action._tag) {
+    case "Set": {
+      const out: Record<string, unknown> = { action: "set" }
+      if (action.keysDeck !== undefined) out.keysDeck = action.keysDeck
+      if (action.padsDeck !== undefined) out.padsDeck = action.padsDeck
+      if (action.knobActions !== undefined) out.knobActions = action.knobActions
+      return out
+    }
+    case "Preset":
+      return { action: "preset", step: action.step }
+    case "Focus":
+      return { action: "focus", step: action.step }
+    case "Cc":
+      return { action: "cc", cc: action.cc, value: action.value }
+  }
+}
+
 const actionToJson = (action: LpActionPayload): Record<string, unknown> => {
   switch (action._tag) {
     case "Top":
@@ -165,6 +186,8 @@ export class Api extends Context.Service<
     readonly catalog: (kind: "engines" | "banks" | "presets") => Effect.Effect<Catalog, ApiError>
     readonly lpState: Effect.Effect<LpState, ApiError>
     readonly lpAction: (action: LpActionPayload) => Effect.Effect<LpState, ApiError>
+    readonly mpkState: Effect.Effect<MpkState, ApiError>
+    readonly mpkAction: (action: MpkActionPayload) => Effect.Effect<MpkState, ApiError>
     readonly seqState: Effect.Effect<SeqState, ApiError>
     readonly seqPlayhead: Effect.Effect<SeqPlayhead, ApiError>
     readonly seqPost: (path: SeqPath, body: unknown) => Effect.Effect<SeqState, ApiError>
@@ -287,6 +310,14 @@ export class Api extends Context.Service<
         const raw = yield* decode(RawLpState, yield* req)
         if (!raw.ok) return yield* new ApiError({ message: "Launchpad mirror unavailable", status: null })
         return normalizeLpState(raw)
+      })
+
+      const mpkRaw = Effect.fnUntraced(function*(req: Effect.Effect<unknown, ApiError>) {
+        const raw = yield* decode(RawMpkState, yield* req)
+        if (raw.ok === false) {
+          return yield* new ApiError({ message: "MPK state unavailable", status: null })
+        }
+        return normalizeMpkState(raw)
       })
 
       const seqRaw = Effect.fnUntraced(function*(req: Effect.Effect<unknown, ApiError>) {
@@ -548,6 +579,10 @@ export class Api extends Context.Service<
         lpState: lpRaw(jsonOrDie("/lp/state", "GET")),
         lpAction: Effect.fnUntraced(function*(action: LpActionPayload) {
           return yield* lpRaw(jsonOrDie("/lp/action", "POST", actionToJson(action)))
+        }),
+        mpkState: mpkRaw(jsonOrDie("/mpk/state", "GET")),
+        mpkAction: Effect.fnUntraced(function*(action: MpkActionPayload) {
+          return yield* mpkRaw(jsonOrDie("/mpk/action", "POST", mpkActionToJson(action)))
         }),
         seqState: seqRaw(jsonOrDie("/seq/state", "GET")),
         seqPlayhead: playheadRaw(jsonOrDie("/seq/playhead", "GET")),

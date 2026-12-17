@@ -16,6 +16,7 @@ export const BACKUP_FILES: ReadonlyArray<string> = [
   "webui-setlist.json",
   "webui-launchpad.json",
   "webui-favorites.json",
+  "webui-mpk.json",
 ]
 
 export type JsonParseResult =

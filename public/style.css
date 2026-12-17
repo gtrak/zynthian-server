@@ -874,6 +874,10 @@ body[data-mtab="seq"] #seq {
   .m-more-body .dev-row { padding: 9px 10px; }
   .m-more-body .dev-row select, .m-more-body .dev-row input { min-height: 38px; }
   .m-more-body .dev-row .bi-name { flex: 1 1 100%; font-size: 14px; }
+  /* MPK mini play profile: touch-sized selects in the shared profile cards. */
+  .m-more-body .lp-row select {
+    min-height: 40px; min-width: 0; flex: 1 1 160px; max-width: 100%; font-size: 13px;
+  }
   /* Device routing zone editor controls keep a 40px touch target when compact. */
   .dev-row .mini, .zone-actions .mini, .zone-row .mini {
     min-height: 40px; min-width: 40px; padding: 6px 10px; font-size: 12px;
@@ -1086,6 +1090,9 @@ body[data-mtab="seq"] #seq {
 .lp-text { flex: 1; color: var(--dim); line-height: 1.4; }
 .lp-card.lp-warn { border-color: var(--accent-2); }
 .lp-card.lp-warn h4 { color: var(--accent-2); }
+.mpk-knob-row { align-items: center; flex-wrap: wrap; }
+.mpk-knob-row select { flex: 1 1 160px; min-width: 0; max-width: 100%; }
+.mpk-knob-row .lp-pill { min-width: 30px; text-align: center; }
 .lp-state { display: flex; flex-wrap: wrap; gap: 6px; }
 .lp-pill { font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; color: var(--dim); }
 @media (max-width: 1099px) {

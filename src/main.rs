@@ -20,6 +20,7 @@ mod health_api;
 mod jack;
 mod launchpad;
 mod midi;
+mod mpk;
 mod seq_api;
 mod seq_arrangement;
 mod seq_record;
@@ -57,6 +58,8 @@ pub struct AppState {
     pub cmd_seq: Arc<AtomicUsize>,
     /// Hardware-first Launchpad surface (`launchpad.rs`).
     pub lp: Arc<launchpad::LpHandle>,
+    /// Hardware-first MPK mini play profile (`mpk.rs`).
+    pub mpk: Arc<mpk::MpkHandle>,
     /// Server-side MIDI recorder (`seq_record.rs`).
     pub record: Arc<seq_record::RecordHandle>,
     /// Song arrangement runner (`seq_arrangement.rs`).
@@ -315,6 +318,7 @@ async fn main() {
     ));
     let arrangement = Arc::new(seq_arrangement::ArrangementHandle::new(seq.clone()));
     let lp = launchpad::spawn(bridge.clone(), seq.clone(), cmd_seq.clone());
+    let mpk = mpk::spawn(bridge.clone(), cmd_seq.clone());
     // Optional access token (`WEBUI_TOKEN`): unset/empty keeps the trusted-LAN
     // behaviour; a non-empty value puts every request behind the auth layer.
     // The config goes into the router context (shared with the auth handlers).
@@ -329,6 +333,7 @@ async fn main() {
         seq,
         cmd_seq,
         lp,
+        mpk,
         record,
         arrangement,
         audio_tx: audio_tx.clone(),
@@ -405,6 +410,7 @@ async fn main() {
                     any = true;
                     let _ = state.tap_tx.send(ev);
                     state.lp.on_tap(ev);
+                    state.mpk.on_tap(ev);
                 }
                 if !any {
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -479,10 +485,12 @@ async fn main() {
         });
     }
 
-    // Graceful shutdown: hand the Launchpad back to Live mode and let the RT
-    // callback flush the SysEx before exiting (systemd sends SIGTERM).
+    // Graceful shutdown: hand the Launchpad back to Live mode, return the raw
+    // MPK port to Zynthian and let the RT callback flush the SysEx before
+    // exiting (systemd sends SIGTERM).
     tokio::spawn({
         let lp = state.lp.clone();
+        let mpk = state.mpk.clone();
         async move {
             let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
             let term = async {
@@ -497,17 +505,19 @@ async fn main() {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = term => {}
             }
-            eprintln!("launchpad: shutdown signal received");
+            eprintln!("shutdown: signal received");
             // Hard exit bound: if the runtime or a libjack call wedges during
             // teardown, systemd would otherwise SIGKILL us after 90 s (which
-            // can leave jackd wedged).  Give the Live-mode SysEx 600 ms.
+            // can leave jackd wedged).  Give the Live-mode + MPK-release SysEx
+            // 900 ms.
             std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(600));
+                std::thread::sleep(std::time::Duration::from_millis(900));
                 std::process::exit(0);
             });
             lp.shutdown().await;
+            mpk.shutdown().await;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            eprintln!("launchpad: exit (Live mode sent)");
+            eprintln!("shutdown: exit (Live mode + MPK release sent)");
             std::process::exit(0);
         }
     });
@@ -1422,6 +1432,28 @@ async fn api_lp_action(
 ) -> Result<topcoat::router::content::Json<serde_json::Value>> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
     Ok(topcoat::router::content::Json(state.lp.action(action).await))
+}
+
+// ---------------------------------------------------------------------------
+// MPK mini play profile mirror/remote (hardware-first: the Rust service owns
+// the MPK; the browser profile panel reads this state and posts actions).
+
+#[route(GET "/api/mpk/state")]
+async fn api_mpk_state(cx: &Cx) -> Result<topcoat::router::content::Json<serde_json::Value>> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(topcoat::router::content::Json(state.mpk.view()))
+}
+
+#[route(POST "/api/mpk/action")]
+async fn api_mpk_action(cx: &Cx, Json(action): Json<serde_json::Value>) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    match state.mpk.action(action).await {
+        Ok(view) => Ok((StatusCode::OK, Json(view))),
+        Err(error) => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": error})),
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------

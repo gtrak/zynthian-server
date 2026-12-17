@@ -334,6 +334,107 @@ impl TransformTable {
     }
 }
 
+/// Which MPK mini play generation owns a tap port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MpkKind {
+    #[default]
+    None,
+    Gen1,
+    Mk3,
+}
+
+/// Lock-free MPK mini play transform table applied in the realtime callback.
+///
+/// `mpk.rs` rebuilds and publishes this table whenever the detected MPK
+/// devices, target channels or mapped knob CCs change.  Unlike the Launchpad
+/// table it handles every channel message from an owned capture: keys and
+/// controls (channel 1 / wire 0) are rewritten to `keys_chan`, pads (any
+/// other channel) to `pads_chan`, mapped knob CCs are dropped (the async MPK
+/// task consumes them) and non-channel messages are dropped (the raw device is
+/// unrouted by ctrldev `mpk_own` while owned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MpkTransformTable {
+    /// Tap slot (`webui:in{N}`, 0-based) -> MPK generation (`None` = not MPK).
+    pub kind: [MpkKind; MAX_TAPS],
+    /// Tap slot -> JACK capture index (`system:midi_capture_N`, 0 = unassigned).
+    pub capture: [u8; MAX_TAPS],
+    /// Target channel for keys/controls (hardware channel 1, 0..15).
+    pub keys_chan: u8,
+    /// Target channel for pads (every other hardware channel, 0..15).
+    pub pads_chan: u8,
+    /// Mapped knob CCs suppressed on the keys channel (handled by `mpk.rs`).
+    pub consume_cc: [bool; 128],
+}
+
+impl Default for MpkTransformTable {
+    fn default() -> Self {
+        Self {
+            kind: [MpkKind::None; MAX_TAPS],
+            capture: [0; MAX_TAPS],
+            keys_chan: 0,
+            pads_chan: 0,
+            consume_cc: [false; 128],
+        }
+    }
+}
+
+impl MpkTransformTable {
+    /// MPK generation of a capture index, or [`MpkKind::None`] when this
+    /// table does not own it.
+    pub fn kind_of_capture(&self, capture: u8) -> MpkKind {
+        if capture == 0 {
+            return MpkKind::None;
+        }
+        for slot in 0..MAX_TAPS {
+            if self.capture[slot] == capture && self.kind[slot] != MpkKind::None {
+                return self.kind[slot];
+            }
+        }
+        MpkKind::None
+    }
+
+    /// Rewrite one tapped MIDI message from an owned MPK capture into `out`.
+    ///
+    /// Channel voice messages (`0x80..=0xEF`) are rewritten from the hardware
+    /// keys channel (wire 0) to `keys_chan` and from every other channel to
+    /// `pads_chan`; mapped knob CCs on the keys channel are suppressed while
+    /// unmapped CCs pass through.  Note-On with velocity 0 is normalized to
+    /// Note-Off.  Returns `Some(len)` (2 or 3) on success; non-channel
+    /// messages (SysEx/clock/realtime), short packets and unowned captures
+    /// return `None`.
+    pub fn transform(&self, capture: u8, bytes: &[u8], out: &mut [u8; 3]) -> Option<u8> {
+        if self.kind_of_capture(capture) == MpkKind::None || bytes.is_empty() {
+            return None;
+        }
+        let status = bytes[0];
+        if !(0x80..0xF0).contains(&status) {
+            return None;
+        }
+        let msg_kind = status & 0xF0;
+        let src = status & 0x0F;
+        let len: usize = if msg_kind == 0xC0 || msg_kind == 0xD0 { 2 } else { 3 };
+        if bytes.len() < len {
+            return None;
+        }
+        if msg_kind == 0xB0 && src == 0 && self.consume_cc[(bytes[1] & 0x7F) as usize] {
+            return None;
+        }
+        let target = (if src == 0 { self.keys_chan } else { self.pads_chan }) & 0x0F;
+        let mut msg = [0u8; 3];
+        msg[0] = if msg_kind == 0x90 && (bytes[2] & 0x7F) == 0 {
+            0x80 | target
+        } else {
+            msg_kind | target
+        };
+        msg[1] = bytes[1];
+        if len == 3 {
+            msg[2] = bytes[2];
+        }
+        *out = msg;
+        Some(len as u8)
+    }
+}
+
 /// One stereo block of the tapped master output.
 #[derive(Clone, Copy)]
 pub struct AudioBlock {
@@ -487,6 +588,8 @@ struct Shared {
     tx_dev: ArrayQueue<MidiPacket>,
     /// Lock-free transform table read by the realtime callback.
     transform: ArcSwap<TransformTable>,
+    /// Lock-free MPK mini play transform table read by the realtime callback.
+    mpk: ArcSwap<MpkTransformTable>,
     /// Lock-free generic device route table (capture -> deck channel/range).
     routes: ArcSwap<RtRouteTable>,
     rx: ArrayQueue<TapEvent>,
@@ -601,6 +704,7 @@ impl JackBridge {
             tx_dev_sysex: ArrayQueue::new(32),
             tx_dev: ArrayQueue::new(1024),
             transform: ArcSwap::from_pointee(TransformTable::default()),
+            mpk: ArcSwap::from_pointee(MpkTransformTable::default()),
             routes: ArcSwap::from_pointee(RtRouteTable::default()),
             rx: ArrayQueue::new(1024),
             audio_q: ArrayQueue::new(64),
@@ -718,6 +822,16 @@ impl JackBridge {
     /// Publish a new realtime transform table (wait-free for the callback).
     pub fn set_transform(&self, table: TransformTable) {
         self.shared.transform.store(Arc::new(table));
+    }
+
+    /// Publish a new MPK mini play realtime transform table (wait-free).
+    pub fn set_mpk_transform(&self, table: MpkTransformTable) {
+        self.shared.mpk.store(Arc::new(table));
+    }
+
+    /// MPK generation owning a capture index (`MpkKind::None` when not MPK).
+    pub fn mpk_kind(&self, capture: u8) -> MpkKind {
+        self.shared.mpk.load().kind_of_capture(capture)
     }
 
     /// Publish the generic per-device route rules for the realtime callback.
@@ -1059,11 +1173,13 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
     // --- incoming: tapped hardware MIDI (per device) ------------------------
     // Launchpad pad notes in Notes mode are mapped for the armed deck and
     // written straight into `midi_out` at the tap event's frame offset (same
-    // cycle, zero added period); every tap is also mirrored to the async
-    // queue for the Launchpad surface state machine (capture/LEDs) and the
-    // browser's input visualisation.  The async side never re-emits a
-    // Launchpad note (`apply_route` skips Launchpad devices).
+    // cycle, zero added period); owned MPK mini play captures are split
+    // (keys/controls vs pads) and rewritten onto their target decks the same
+    // way.  Every tap is also mirrored to the async queue for the Launchpad /
+    // MPK state machines (capture/knob actions) and the browser's input
+    // visualisation.  The async side never re-emits a Launchpad or MPK event.
     let table = shared.transform.load();
+    let mpk = shared.mpk.load();
     let routes = shared.routes.load();
     let mut rt_out: [([u8; 3], u8, u32); 32] = [([0; 3], 0, 0); 32];
     let mut rt_count = 0usize;
@@ -1095,7 +1211,15 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
                 if jack_midi_event_get(&mut ev, buf, i) == 0 && ev.size > 0 && ev.size <= MIDI_PACKET {
                     let slice = std::slice::from_raw_parts(ev.buffer, ev.size);
                     if let Some(pkt) = MidiPacket::new(slice) {
-                        if let Some(note) = table.rt_note(tap, pkt.as_slice()) {
+                        if mpk.kind_of_capture(capture) != MpkKind::None {
+                            let mut out = [0u8; 3];
+                            if let Some(len) = mpk.transform(capture, pkt.as_slice(), &mut out) {
+                                if rt_count < rt_out.len() {
+                                    rt_out[rt_count] = (out, len, ev.time);
+                                    rt_count += 1;
+                                }
+                            }
+                        } else if let Some(note) = table.rt_note(tap, pkt.as_slice()) {
                             if rt_count < rt_out.len() {
                                 rt_out[rt_count] = (note, 3, ev.time);
                                 rt_count += 1;
@@ -1248,6 +1372,93 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod mpk_transform_tests {
+    use super::*;
+
+    fn table() -> MpkTransformTable {
+        let mut t = MpkTransformTable {
+            keys_chan: 2,
+            pads_chan: 9,
+            ..MpkTransformTable::default()
+        };
+        t.kind[3] = MpkKind::Gen1;
+        t.capture[3] = 13;
+        t.consume_cc[48] = true;
+        t
+    }
+
+    #[test]
+    fn mpk_rewrites_keys_and_pads_onto_their_target_channels() {
+        let t = table();
+        let mut out = [0u8; 3];
+        // Keys/controls (channel 1 / wire 0) -> keys_chan.
+        assert_eq!(t.transform(13, &[0x90, 60, 100], &mut out), Some(3));
+        assert_eq!(out, [0x92, 60, 100]);
+        // Pads (any non-zero channel) -> pads_chan.
+        assert_eq!(t.transform(13, &[0x99, 36, 90], &mut out), Some(3));
+        assert_eq!(out, [0x99, 36, 90]);
+        assert_eq!(t.transform(13, &[0x83, 40, 0], &mut out), Some(3));
+        assert_eq!(out, [0x89, 40, 0]);
+        // Pitch bend / aftertouch follow the same split.
+        assert_eq!(t.transform(13, &[0xE0, 0, 64], &mut out), Some(3));
+        assert_eq!(out, [0xE2, 0, 64]);
+        assert_eq!(t.transform(13, &[0xD9, 70], &mut out), Some(2));
+        assert_eq!(out[..2], [0xD9, 70]);
+    }
+
+    #[test]
+    fn mpk_normalizes_note_on_velocity_zero_and_two_byte_messages() {
+        let t = table();
+        let mut out = [0u8; 3];
+        assert_eq!(t.transform(13, &[0x90, 60, 0], &mut out), Some(3));
+        assert_eq!(out, [0x82, 60, 0]);
+        // Program change (2-byte) is rewritten and returns length 2.
+        assert_eq!(t.transform(13, &[0xC0, 5], &mut out), Some(2));
+        assert_eq!(out[..2], [0xC2, 5]);
+        // Too-short messages are dropped.
+        assert_eq!(t.transform(13, &[0x90, 60], &mut out), None);
+        assert_eq!(t.transform(13, &[0xC0], &mut out), None);
+    }
+
+    #[test]
+    fn mpk_consumes_mapped_ccs_and_passes_unmapped_ones_through() {
+        let t = table();
+        let mut out = [0u8; 3];
+        // Mapped knob CC on the keys channel is consumed by the MPK task.
+        assert_eq!(t.transform(13, &[0xB0, 48, 77], &mut out), None);
+        // Unmapped CC on the keys channel passes through to keys_chan.
+        assert_eq!(t.transform(13, &[0xB0, 7, 100], &mut out), Some(3));
+        assert_eq!(out, [0xB2, 7, 100]);
+        // The same CC on a pad channel is not consumed and goes to pads_chan.
+        assert_eq!(t.transform(13, &[0xB9, 48, 77], &mut out), Some(3));
+        assert_eq!(out, [0xB9, 48, 77]);
+    }
+
+    #[test]
+    fn mpk_drops_non_channel_messages_and_ignores_unowned_captures() {
+        let t = table();
+        let mut out = [0u8; 3];
+        // SysEx, clock and realtime are dropped while the MPK is owned.
+        assert_eq!(t.transform(13, &[0xF0, 0x7E, 0xF7], &mut out), None);
+        assert_eq!(t.transform(13, &[0xF8], &mut out), None);
+        assert_eq!(t.transform(13, &[0xF2, 0, 0], &mut out), None);
+        // Status below 0x80 and empty packets are dropped.
+        assert_eq!(t.transform(13, &[0x40, 60, 100], &mut out), None);
+        assert_eq!(t.transform(13, &[], &mut out), None);
+        // Unowned capture / unassigned slot / capture 0.
+        assert_eq!(t.transform(12, &[0x90, 60, 100], &mut out), None);
+        assert_eq!(t.transform(0, &[0x90, 60, 100], &mut out), None);
+        // A capture slot with no MPK kind never transforms.
+        let mut empty = MpkTransformTable::default();
+        empty.capture[0] = 5;
+        assert_eq!(empty.kind_of_capture(5), MpkKind::None);
+        assert_eq!(empty.transform(5, &[0x90, 60, 100], &mut out), None);
+        assert_eq!(t.kind_of_capture(13), MpkKind::Gen1);
+        assert_eq!(t.kind_of_capture(0), MpkKind::None);
+    }
+}
 
 #[cfg(test)]
 mod route_tests {

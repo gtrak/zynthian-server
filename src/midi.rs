@@ -171,6 +171,28 @@ pub fn ensure_router_slot(bridge: &Arc<JackBridge>, zmip: u32) {
     }
 }
 
+/// MPK mini play generation from a device name (see docs/mpk-mini-play.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpkKind {
+    Gen1,
+    Mk3,
+}
+
+/// MPK mini play family from a device name: `MPK mini play` -> gen1, and
+/// `MPK mini play mk3` -> mk3.  Plain `MPK mini mk3` (no "play") and every
+/// other controller are not MPK mini play devices.
+pub fn mpk_kind(name: &str) -> Option<MpkKind> {
+    let lower = name.to_lowercase();
+    if !lower.contains("mpk mini play") {
+        return None;
+    }
+    if lower.contains("mk3") {
+        Some(MpkKind::Mk3)
+    } else {
+        Some(MpkKind::Gen1)
+    }
+}
+
 /// Launchpad family from a device name: `Launchpad X` -> LPX, any other
 /// Launchpad -> original MK1 (see docs/launchpad.md).
 pub fn launchpad_kind(name: &str) -> DeviceKind {
@@ -420,6 +442,20 @@ mod tests {
         assert_eq!(launchpad_kind("Launchpad X LPX DAW"), DeviceKind::LaunchpadX);
         assert_eq!(launchpad_kind("Launchpad"), DeviceKind::LaunchpadMk1);
         assert_eq!(launchpad_kind("LPK25 MIDI 1"), DeviceKind::None);
+    }
+
+    #[test]
+    fn mpk_kind_detection() {
+        assert_eq!(mpk_kind("MPK mini play MIDI 1"), Some(MpkKind::Gen1));
+        assert_eq!(mpk_kind("MPK mini play"), Some(MpkKind::Gen1));
+        assert_eq!(mpk_kind("mpk MINI play"), Some(MpkKind::Gen1));
+        assert_eq!(mpk_kind("MPK mini play mk3"), Some(MpkKind::Mk3));
+        assert_eq!(mpk_kind("AKAI MPK Mini Play MK3 MIDI 1"), Some(MpkKind::Mk3));
+        // Plain MPK mini mk3 has no "play"; other devices never match.
+        assert_eq!(mpk_kind("MPK mini mk3"), None);
+        assert_eq!(mpk_kind("LPK25 MIDI 1"), None);
+        assert_eq!(mpk_kind("Launchpad X LPX DAW"), None);
+        assert_eq!(mpk_kind("generic MIDI"), None);
     }
 
     #[test]

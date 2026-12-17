@@ -17,7 +17,7 @@ Everything below follows from those two lines.
 
 | Unit | What it is | Hardware / software |
 |---|---|---|
-| **Input** | thing that produces notes | LPK25, Launchpad X, original Launchpad, on-screen keyboard/touch |
+| **Input** | thing that produces notes | LPK25, Launchpad X, original Launchpad, Akai MPK mini play (keys + pads + Q-Link knobs), on-screen keyboard/touch |
 | **Deck** | a lane for one performer's hand | = one Zynthian chain |
 | **Instrument** | engine + preset loaded on a Deck | Zynthian engine + preset |
 | **Surface** | how a Deck is played | piano keys, 8×8 pads, drum pads |
@@ -296,6 +296,33 @@ returns it to Live mode on service exit; Zynthian's built-in Launchpad X
 driver is unloaded and the raw Launchpad input is unrouted from the chains so
 pads cannot double-trigger (see `docs/DEPLOYMENT.md`).
 
+## MPK mini play profile (More → Devices)
+
+The Akai MPK mini play (gen1 and mk3) is also **hardware-first**: `src/mpk.rs`
+owns the device with no browser open and the JACK realtime callback splits it
+onto decks.  Turn **Internal Sounds OFF** on the keyboard for Zynthian use.
+
+* **Keys / joystick / sustain / arpeggiator** (hardware channel 1) play the
+  **keys target** — follow the focused deck by default, or pick a fixed deck.
+* **Pads** (any other hardware channel; Bank A/B notes are forwarded unchanged)
+  play the **pads target** — follow keys by default, or select a percussion
+  deck for drum pads.
+* **Q-Link knobs** (default CC 48–55 on gen1, 70–77 on mk3): A1 selects
+  presets/sounds on the focused deck (the Zynthian instrument selector), A2
+  steps the focused deck, A3/A4/B1/B2 adjust focused synth params 1–4, B3/B4
+  adjust focused deck level/balance.  Each knob can be remapped to `none`
+  (pass through), another rack param or another action.
+* The hardware **Selector Knob** selects the MPK's own internal 128 sounds and
+  is not sent over USB MIDI; use Knob A1 or the panel's preset buttons instead.
+
+**In the web UI**: More → Devices → MPK mini play (and the desktop device
+dialog) shows connection/ownership status, the focused deck and preset with
+prev/next buttons mirroring knobs A1/A2, keys/pads target selectors, the 8
+knob-action selectors with live CC values, and the verified hardware
+reference.  The panel is a remote of `GET /api/mpk/state` /
+`POST /api/mpk/action`; settings persist in `webui-mpk.json`.  Full reference:
+`docs/mpk-mini-play.md`.
+
 
 ---
 
@@ -372,8 +399,9 @@ take is active.
 - **Screen (VNC)** — full-bleed RFB view with a floating `← back` chip; closing
   destroys the VNC client; top nav/header are hidden while open.
 - **Devices & routing** — physical inputs with follow state, follow-focus
-  toggle, Launchpad read-only note; tap a device to configure its port
-  assignment/note-range rules; back returns to the list.
+  toggle, Launchpad read-only note and the MPK mini play profile panel (keys/
+  pads targets, knob actions, preset/focus controls); tap any other device to
+  configure its port assignment/note-range rules; back returns to the list.
 - **About/status** — connection status, deck/processor summary, engine
   bridge/sequencer latency hint.
 - **Back behaviour:** browser/Android back closes an open sheet or exits VNC,

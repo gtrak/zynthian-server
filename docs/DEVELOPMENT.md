@@ -24,7 +24,7 @@ web/                         strict TypeScript Effect UI SPA sources (MIT)
 public/style.css             styles (responsive desktop + compact shell)
 ops/                         provisioning/deploy/check scripts (MIT)
 addons/zynthian-bridge/      GPL-3.0-or-later companion daemon + shim + ctrldev (own LICENSE)
-docs/                        architecture, API, deployment, UX, platform/Launchpad references
+docs/                        architecture, API, deployment, UX, platform/Launchpad/MPK references
 examples/                    curl tour, standalone note player, env template, cheatsheet
 ```
 

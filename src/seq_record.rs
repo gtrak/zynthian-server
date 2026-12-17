@@ -5,9 +5,10 @@
 //!   (both queued `/ws/midi` notes and RT-routed hardware/Launchpad notes)
 //!   into a lock-free queue while recording is armed.
 //! * Raw hardware taps whose capture has no active RT `RouteRule` and is not a
-//!   Launchpad are parsed directly here (the native router owns those notes).
-//!   Captures with an RT rule or Launchpad transform are skipped so their
-//!   transformed output is only recorded once (from the RT record queue).
+//!   Launchpad or owned MPK mini play are parsed directly here (the native
+//!   router owns those notes).  Captures with an RT rule, a Launchpad
+//!   transform or an MPK transform are skipped so their transformed output is
+//!   only recorded once (from the RT record queue).
 //!
 //! A 5 ms background task drains the queue/taps, tracks held notes per
 //! `(chan, note)` and turns note-offs into quantized step/duration notes.  On
@@ -800,10 +801,10 @@ fn capture_has_rt_rule(rules: &[crate::RouteRule], capture: u8) -> bool {
         .any(|rule| rule.dev == capture && (0..=15).contains(&rule.chan))
 }
 
-/// Raw tap events are only parsed for non-Launchpad captures without an RT
-/// route rule.
-fn raw_tap_eligible(kind: DeviceKind, has_rt_rule: bool) -> bool {
-    kind == DeviceKind::None && !has_rt_rule
+/// Raw tap events are only parsed for non-Launchpad, non-MPK captures without
+/// an RT route rule.
+fn raw_tap_eligible(kind: DeviceKind, has_rt_rule: bool, is_mpk: bool) -> bool {
+    kind == DeviceKind::None && !has_rt_rule && !is_mpk
 }
 
 fn drain_record_queue(handle: &RecordHandle, bridge: &Arc<JackBridge>) {
@@ -829,6 +830,7 @@ fn process_tap(state: &crate::AppState, ev: TapEvent, now: Instant) {
         return;
     }
     let kind = state.bridge.device_kind(ev.dev);
+    let is_mpk = state.bridge.mpk_kind(ev.dev) != crate::jack::MpkKind::None;
     let has_rule = {
         let rules = state
             .routes
@@ -836,7 +838,7 @@ fn process_tap(state: &crate::AppState, ev: TapEvent, now: Instant) {
             .unwrap_or_else(|e| e.into_inner());
         capture_has_rt_rule(&rules, ev.dev)
     };
-    if !raw_tap_eligible(kind, has_rule) {
+    if !raw_tap_eligible(kind, has_rule, is_mpk) {
         return;
     }
     if let Some(event) = parse_midi_event(ev.pkt.as_slice()) {
@@ -1320,11 +1322,13 @@ mod tests {
     }
 
     #[test]
-    fn raw_tap_filter_skips_routed_and_launchpad_captures() {
-        assert!(raw_tap_eligible(DeviceKind::None, false));
-        assert!(!raw_tap_eligible(DeviceKind::None, true));
-        assert!(!raw_tap_eligible(DeviceKind::LaunchpadX, false));
-        assert!(!raw_tap_eligible(DeviceKind::LaunchpadMk1, false));
+    fn raw_tap_filter_skips_routed_launchpad_and_mpk_captures() {
+        assert!(raw_tap_eligible(DeviceKind::None, false, false));
+        assert!(!raw_tap_eligible(DeviceKind::None, true, false));
+        assert!(!raw_tap_eligible(DeviceKind::LaunchpadX, false, false));
+        assert!(!raw_tap_eligible(DeviceKind::LaunchpadMk1, false, false));
+        assert!(!raw_tap_eligible(DeviceKind::None, false, true));
+        assert!(!raw_tap_eligible(DeviceKind::None, true, true));
 
         let rules = vec![
             crate::RouteRule {

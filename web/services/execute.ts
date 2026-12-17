@@ -285,6 +285,17 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
         )
       })
 
+    case "MpkAction":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.mpkAction(cmd.action).pipe(
+          Effect.match({
+            onSuccess: (mpk) => AppMessage.MpkActionCompleted({ mpk }),
+            onFailure: (e) => AppMessage.MpkActionFailed({ message: e.message }),
+          }),
+        )
+      })
+
     case "FetchHealth":
       return Effect.gen(function*() {
         const { api } = yield* coreServices

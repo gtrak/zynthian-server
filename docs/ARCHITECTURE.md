@@ -15,11 +15,11 @@ instrument. It deliberately keeps three concerns separate:
 
 | Component | Language | Licence | Runs where | Role |
 |---|---|---|---|---|
-| `zynthian-webui` (`src/`) | Rust | MIT | Box systemd service | HTTP/HTTPS, WebSockets, JACK MIDI/audio bridge, Launchpad surface, REST API |
+| `zynthian-webui` (`src/`) | Rust | MIT | Box systemd service | HTTP/HTTPS, WebSockets, JACK MIDI/audio bridge, Launchpad + MPK mini play surfaces, REST API |
 | Front end (`web/` → `public/`) | TypeScript (strict) + Effect 4.2.1 | MIT | Browser | Effect UI instrument UI, mirror/remote controls, monitor, VNC, sequencer editor |
 | `zynthian-bridge` (`addons/zynthian-bridge/src`) | Rust | GPL-3.0-or-later | Box systemd service | Owns the single `zynseq` JACK client and appends RPC API over `libzynseq.so` |
 | `zynseq_remote.py` | Python | GPL-3.0-or-later | Box (loaded by Zynthian UI) | ctypes-compatible RPC proxy replacing the local `libseq` loader in `zynseq.py` |
-| `zynthian_ctrldev_webui.py` | Python | GPL-3.0-or-later | Inside Zynthian UI process | SysEx RPC endpoint for chains, presets, FX, mixer, snapshots, ZS3, Launchpad ownership |
+| `zynthian_ctrldev_webui.py` | Python | GPL-3.0-or-later | Inside Zynthian UI process | SysEx RPC endpoint for chains, presets, FX, mixer, snapshots, ZS3, Launchpad/MPK ownership |
 | `ops/` | Bash/Python | MIT | Workstation + box | Idempotent provisioning, build, deploy, health checks |
 
 The GPL boundary is a real process boundary: no GPL code is linked into the MIT server
@@ -67,13 +67,15 @@ or served to the browser.
 
 * **`jack.rs`** — raw `libjack` bindings: MIDI input tap ports, `webui:midi_out` and
   per-device outputs, audio capture of the master bus, and a lock-free/fixed-table
-  realtime callback. MIDI transforms (Launchpad pad-note routing to the armed deck and
-  up to 8 multi-zone/layered route rules per capture) happen here at event time; a
-  lock-free record queue copies MIDI written to `midi_out` while recording is armed.
+  realtime callback. MIDI transforms (Launchpad pad-note routing to the armed deck,
+  MPK mini play keys/pads split and knob-CC consumption, and up to 8 multi-zone/layered
+  route rules per capture) happen here at event time; a lock-free record queue copies
+  MIDI written to `midi_out` while recording is armed.
 * **`midi.rs`** — discovers JACK MIDI devices and their stable `jack_port_get_aliases`
-  labels, assigns fixed tap slots (`webui:in1..in8`) densely in numeric capture order,
-  re-resolves persisted per-device routes after replug/service restart, and releases held
-  notes through per-connection active-note tracking on `/ws/midi` close/error/panic.
+  labels, detects Launchpad and MPK mini play families, assigns fixed tap slots
+  (`webui:in1..in8`) densely in numeric capture order, re-resolves persisted per-device
+  routes after replug/service restart, and releases held notes through per-connection
+  active-note tracking on `/ws/midi` close/error/panic.
 * **`launchpad.rs`** — device detection (Launchpad X / MK1), settings persistence
   (`webui-launchpad.json`), LED SysEx output, surface state machine (stepper, notes,
   piano roll, hardware-first setlist mode entered by holding Session ≥500 ms, mixer mode
@@ -144,6 +146,7 @@ uses a maintenance window) and provide a `--revert` path.
 | `/zynthian/zynthian-my-data/zynseq/` | `zynseq` | patterns/phrases/sequences (engine-owned) |
 | `/zynthian/zynthian-my-data/webui-decks.json` | Rust + ctrldev | deck metadata and restore records |
 | `/zynthian/zynthian-my-data/webui-launchpad.json` | Rust | Launchpad surface settings |
+| `/zynthian/zynthian-my-data/webui-mpk.json` | Rust | MPK mini play profile settings |
 | `/zynthian/zynthian-my-data/webui-routes.json` | Rust | per-device MIDI routing rules |
 | `/zynthian/zynthian-my-data/webui-setlist.json` | Rust | setlist items and last-active id (`+ .bak`) |
 | `/zynthian/zynthian-my-data/webui-seq.json` | Rust | scene names/active scene, timing settings and arrangement (`+ .bak`) |
@@ -244,12 +247,13 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
 
 ## Backup, restore and version (`src/backup_api.rs`)
 
-* **Allowlist only.** Exactly six data files can be exported or replaced
+* **Allowlist only.** Exactly seven data files can be exported or replaced
   (`webui-decks.json`, `webui-routes.json`, `webui-seq.json`,
-  `webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`) under
-  the data directory (`/zynthian/zynthian-my-data`, `WEBUI_DATA_DIR` for
-  tests).  Certificates, secrets, `.bak` copies and any other path can never be
-  read or written; unknown keys in an uploaded envelope are rejected.
+  `webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`,
+  `webui-mpk.json`) under the data directory (`/zynthian/zynthian-my-data`,
+  `WEBUI_DATA_DIR` for tests).  Certificates, secrets, `.bak` copies and any
+  other path can never be read or written; unknown keys in an uploaded envelope
+  are rejected.
 * **Export.** `GET /api/backup` reads the allowlisted files that exist (missing
   ones skipped, unreadable/invalid JSON fails with a clear 500) and returns the
   `zynthian-webui-backup` envelope as `zynthian-webui-backup.json` with
@@ -260,9 +264,9 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
   existing target aside, stages every new body in a temp file and renames them
   into place; a failed rename rolls the already-replaced files back.  A restore
   of `webui-routes.json` reloads the live route table (RT table republished,
-  ctrldev unroute re-applied off the request path); decks and Launchpad
+  ctrldev unroute re-applied off the request path); decks, Launchpad and MPK
   settings are reported in `restart_required` because the Zynthian UI driver
-  and the running Launchpad task own them.
+  and the running Launchpad / MPK tasks own them.
 * **UI.** The health overlay (desktop) and More → About (compact) share
   `backupPanelBody`: download link, file picker, restore button, confirm prompt
   and status line (`#backup-download`, `#backup-file`, `#backup-restore`,
@@ -274,3 +278,28 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
   state transition testable; a bad file becomes a readable error, never a crash.
 * **Version.** `GET /api/version` returns `{"ok":true,"version":
   env!("CARGO_PKG_VERSION")}` — protected when auth is enabled.
+
+## MPK mini play hardware profile (`src/mpk.rs`)
+
+* **Detection & ownership.** `midi::mpk_kind` recognizes gen1 (`MPK mini play`,
+  knobs CC 48–55) and mk3 (`MPK mini play mk3`, knobs CC 70–77).  The ctrldev
+  driver's idempotent `mpk_own` command unloads any built-in MPK driver and
+  unroutes the raw device from ZynMidiRouter; `mpk_release` returns it on a
+  clean service shutdown.
+* **JACK RT transform.** `jack::MpkTransformTable` (a separate `ArcSwap` from
+  the Launchpad table) rewrites channel-voice messages from owned captures:
+  hardware channel 1 (wire 0) keys/controls to `keys_chan`, every other channel
+  (pads) to `pads_chan`, Note-On velocity 0 to Note-Off, 2-byte messages
+  preserved; mapped knob CCs and non-channel messages are dropped because
+  `mpk.rs` handles those CCs asynchronously.  Unmapped CCs, pitch bend,
+  aftertouch and sustain pass through on their target channel.
+* **Targets & actions.** `keysDeck`/`padsDeck` settings are deck ids (`null` =
+  follow focused deck / follow keys); the task polls `state.json` (using
+  `active_chain_id` added by the ctrldev driver) and republishes the transform
+  when targets change.  The 8 Q-Link knobs map to relative `presets`/`focusDeck`
+  (first CC baseline, ±4 CC per step) or absolute `rack1`..`rack8`/`level`/
+  `balance` actions executed through ctrldev `preset_step`/`focus`/`set_param`/
+  `mixer`; `none` passes through.  Settings are atomic in `webui-mpk.json` with
+  a `.bak` fallback.  `GET /api/mpk/state` and `POST /api/mpk/action` mirror and
+  remote the task; the SPA polls the state every 500 ms and renders the shared
+  profile panel on compact and desktop.

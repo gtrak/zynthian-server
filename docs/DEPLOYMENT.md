@@ -36,6 +36,7 @@ Never commit real values.
 | `WEBUI_DATA_DIR` | `/zynthian/zynthian-my-data` | server backup API | Allowlisted config directory exported/restored (tests override) |
 | `WEBUI_ROUTES_FILE` | `/zynthian/zynthian-my-data/webui-routes.json` | server/tests | Route-rule JSON override |
 | `WEBUI_FAVORITES_FILE` | `/zynthian/zynthian-my-data/webui-favorites.json` | server/tests | Favorites/recents JSON override |
+| `WEBUI_MPK_SETTINGS` | `/zynthian/zynthian-my-data/webui-mpk.json` | server/tests | MPK mini play profile settings JSON override |
 | `WEBUI_PORT` | `8088` | `deploy-webui.sh` | HTTP listen port written into the unit as `WEBUI_ADDR` |
 | `WEBUI_ADDR` | `0.0.0.0:8088` | server | HTTP bind address (set by the unit) |
 | `WEBUI_TLS_ADDR` | `0.0.0.0:8443` | server | HTTPS bind address |
@@ -116,15 +117,16 @@ exactly as before.
   once the session is gone.
 * **Backup / restore.** `GET /api/backup` downloads the allowlisted config files
   (`webui-decks.json`, `webui-routes.json`, `webui-seq.json`,
-  `webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`) as one
+  `webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`,
+  `webui-mpk.json`) as one
   JSON envelope; `POST /api/restore` (from the health overlay's "Backup &
   restore" section, which requires an explicit confirm) validates the whole
   envelope, copies the existing files aside, stages and atomically renames the
   new bodies, and rolls back on failure. Pre-restore copies are kept under
   `/root/backups/restore-<unix>/` (or as `<name>.pre-restore-<unix>` next to the
   file when `/root/backups` is not writable) — that is the undo path for a bad
-  restore. Decks need a Zynthian UI restart and Launchpad settings a
-  `zynthian-webui` restart; the reply's `restart_required` lists them.
+  restore. Decks and Launchpad/MPK settings require a restart as noted by the
+  restore reply (`restart_required`).
 * **Version.** `GET /api/version` reports the crate version compiled into the
   running binary (`{"ok":true,"version":"..."}`), so a deploy can be verified
   against the expected build without reading the binary.

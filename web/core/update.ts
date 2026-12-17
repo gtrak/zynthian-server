@@ -6,6 +6,7 @@ import type {
   AppModel,
   InitialProps,
   LpState,
+  MpkKnobAction,
   SeqArrangementState,
   PadMode,
   Route,
@@ -15,7 +16,13 @@ import type {
   SnapshotOpenState,
   ZynthianState,
 } from "../domain/model.js"
-import { EMPTY_BACKUP, EMPTY_MODEL } from "../domain/model.js"
+import {
+  EMPTY_BACKUP,
+  EMPTY_MODEL,
+  MPK_DEFAULT_KNOB_ACTIONS,
+  MPK_KNOB_ACTIONS,
+  MPK_KNOB_COUNT,
+} from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import type { CoreCmd } from "../domain/commands.js"
 import { makeLpSet, makePref } from "../domain/commands.js"
@@ -30,6 +37,7 @@ import {
   synthOf,
   fxOf,
   isLaunchpadName,
+  isMpkName,
   withControllerValue,
   withDeckMixer,
 } from "./decks.js"
@@ -410,6 +418,7 @@ const ensureResources = (model: AppModel): UpdateResult => {
     compact &&
     route._tag === "MoreDevice" &&
     !isLaunchpadName(route.name) &&
+    !isMpkName(route.name) &&
     next.routes._tag === "Idle"
   ) {
     next = { ...next, routes: { _tag: "Loading" } }
@@ -466,7 +475,7 @@ const applyRouteChange = (
       next = { ...next, setlist: { _tag: "Loading" } }
       cmds.push({ _tag: "FetchSetlist" })
     }
-    if (route._tag === "MoreDevice" && !isLaunchpadName(route.name)) {
+    if (route._tag === "MoreDevice" && !isLaunchpadName(route.name) && !isMpkName(route.name)) {
       const same = prevRoute !== null && prevRoute._tag === "MoreDevice" && prevRoute.name === route.name
       if (!same || options.resetResources === true) {
         next = { ...next, routes: { _tag: "Loading" }, routeDrafts: [], routeDraftError: null }
@@ -685,6 +694,56 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
 
     case "LpActionFailed": {
       return noCmd(model)
+    }
+
+    case "MpkPolled": {
+      return noCmd({ ...model, mpk: msg.mpk })
+    }
+
+    case "MpkRefreshFailed": {
+      return noCmd(model)
+    }
+
+    case "MpkActionCompleted": {
+      const next: AppModel = { ...model, mpk: msg.mpk, mpkError: null }
+      return [next, [{ _tag: "RefreshAll", reason: "mpk" }]]
+    }
+
+    case "MpkActionFailed": {
+      return noCmd({ ...model, mpkError: msg.message })
+    }
+
+    case "ClickedMpkPresetStep": {
+      const step = clamp(Math.round(msg.step), -16, 16)
+      if (step === 0) return noCmd(model)
+      return [model, [{ _tag: "MpkAction", action: { _tag: "Preset", step } }]]
+    }
+
+    case "ClickedMpkFocusStep": {
+      const step = clamp(Math.round(msg.step), -16, 16)
+      if (step === 0) return noCmd(model)
+      return [model, [{ _tag: "MpkAction", action: { _tag: "Focus", step } }]]
+    }
+
+    case "SelectedMpkKeysDeck": {
+      return [model, [{ _tag: "MpkAction", action: { _tag: "Set", keysDeck: msg.deckId } }]]
+    }
+
+    case "SelectedMpkPadsDeck": {
+      return [model, [{ _tag: "MpkAction", action: { _tag: "Set", padsDeck: msg.deckId } }]]
+    }
+
+    case "SelectedMpkKnobAction": {
+      if (!Number.isInteger(msg.index) || msg.index < 0 || msg.index >= MPK_KNOB_COUNT) {
+        return noCmd(model)
+      }
+      if (!(MPK_KNOB_ACTIONS as ReadonlyArray<string>).includes(msg.action)) return noCmd(model)
+      const current = model.mpk.knobActions
+      const knobActions: MpkKnobAction[] = Array.from({ length: MPK_KNOB_COUNT }, (_, i) => {
+        if (i === msg.index) return msg.action
+        return current[i] ?? MPK_DEFAULT_KNOB_ACTIONS[i] ?? "none"
+      })
+      return [model, [{ _tag: "MpkAction", action: { _tag: "Set", knobActions } }]]
     }
 
     case "SeqStatePolled": {
@@ -3345,7 +3404,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
 
     // ---- device routing ----------------------------------------------------
     case "ClickedDeviceChip": {
-      if (isLaunchpadName(msg.name)) {
+      if (isLaunchpadName(msg.name) || isMpkName(msg.name)) {
         return noCmd({ ...model, browserOverlay: { _tag: "DeviceInfo", name: msg.name } })
       }
       const next: AppModel = {

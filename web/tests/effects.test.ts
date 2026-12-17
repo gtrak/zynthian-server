@@ -9,7 +9,7 @@ import {
   type ZynthianState,
 } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
-import type { CoreCmd, LpActionPayload, SeqRequest } from "../domain/commands.js"
+import type { CoreCmd, LpActionPayload, MpkActionPayload, SeqRequest } from "../domain/commands.js"
 import { Api, ApiError, type FavoriteInput, type SetRouteBody } from "../services/api.js"
 import { Platform, PlatformError } from "../services/platform.js"
 import { Midi, type MidiEvent } from "../services/midi.js"
@@ -33,6 +33,7 @@ import {
   baseModel,
   bootstrappedMsg,
   healthReportFixture,
+  mpkStateFixture,
   seqArrangementViewFixture,
   seqRecordStatusFixture,
   seqScenesFixture,
@@ -49,6 +50,8 @@ interface FakeApiState {
   readonly catalog: (kind: "engines" | "banks" | "presets") => ReturnType<Api["Service"]["catalog"]>
   readonly lpState: () => ReturnType<Api["Service"]["lpState"]>
   readonly lpAction: (action: LpActionPayload) => ReturnType<Api["Service"]["lpAction"]>
+  readonly mpkState: () => ReturnType<Api["Service"]["mpkState"]>
+  readonly mpkAction: (action: MpkActionPayload) => ReturnType<Api["Service"]["mpkAction"]>
   readonly seqState: () => ReturnType<Api["Service"]["seqState"]>
   readonly seqPlayhead: () => ReturnType<Api["Service"]["seqPlayhead"]>
   readonly seqPost: (path: string, body: unknown) => ReturnType<Api["Service"]["seqPost"]>
@@ -112,6 +115,8 @@ const makeApi = (overrides: Partial<FakeApiState> = {}): Api["Service"] => {
       }),
     lpState: Effect.succeed(model.lp),
     lpAction: () => Effect.succeed(model.lp),
+    mpkState: Effect.succeed(model.mpk),
+    mpkAction: () => Effect.succeed(model.mpk),
     seqState: Effect.succeed(seq),
     seqPlayhead: Effect.succeed({
       ok: true,
@@ -1179,6 +1184,49 @@ describe("core command interpreter", () => {
     const refreshed = await runCore(executeCoreCmd({ _tag: "RefreshAll", reason: "restore" }), {
       api: makeApi({ state: Effect.succeed(state) }),
     })
+    expect(refreshed._tag).toBe("BackendRefreshed")
+  })
+
+  test("MPK actions call the API and map completed/failed replies", async () => {
+    const mpk = mpkStateFixture({ lastAction: "preset +1 -> Bells" })
+    const actions: MpkActionPayload[] = []
+    const api = makeApi({
+      mpkAction: (action) => {
+        actions.push(action)
+        return Effect.succeed(mpk)
+      },
+    })
+    const completed = await runCore(
+      executeCoreCmd({ _tag: "MpkAction", action: { _tag: "Preset", step: 1 } }),
+      { api },
+    )
+    expect(completed).toEqual(AppMessage.MpkActionCompleted({ mpk }))
+    expect(actions).toEqual([{ _tag: "Preset", step: 1 }])
+
+    const setAction: MpkActionPayload = {
+      _tag: "Set",
+      keysDeck: null,
+      padsDeck: 4,
+      knobActions: ["none", "presets", "focusDeck", "rack1", "rack2", "rack3", "level", "balance"],
+    }
+    const setDone = await runCore(
+      executeCoreCmd({ _tag: "MpkAction", action: setAction }),
+      { api },
+    )
+    expect(setDone).toEqual(AppMessage.MpkActionCompleted({ mpk }))
+    expect(actions[1]).toEqual(setAction)
+
+    const failed = await runCore(
+      executeCoreCmd({ _tag: "MpkAction", action: { _tag: "Focus", step: 1 } }),
+      {
+        api: makeApi({
+          mpkAction: () => Effect.fail(new ApiError({ message: "no decks", status: 400 })),
+        }),
+      },
+    )
+    expect(failed).toEqual(AppMessage.MpkActionFailed({ message: "no decks" }))
+
+    const refreshed = await runCore(executeCoreCmd({ _tag: "RefreshAll", reason: "mpk" }), { api })
     expect(refreshed._tag).toBe("BackendRefreshed")
   })
 

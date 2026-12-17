@@ -22,8 +22,9 @@
 //! otherwise `<name>.pre-restore-<unix>` next to the file), every new body is
 //! staged in a temp file and renamed into place, and a failed write rolls the
 //! already-replaced files back from those copies.  Restored route rules are
-//! reloaded into the live route table; decks need a Zynthian UI restart and
-//! Launchpad settings a webui restart (the running Launchpad owns them).
+//! reloaded into the live route table; decks need a Zynthian UI restart, and
+//! Launchpad / MPK settings a webui restart (the running Launchpad / MPK tasks
+//! own them).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,18 +50,20 @@ pub const DATA_DIR: &str = "/zynthian/zynthian-my-data";
 /// Where pre-restore copies go when the directory can be created.
 const BACKUP_ROOT: &str = "/root/backups";
 /// Files a backup may carry, in export order.  Anything else is rejected.
-pub const ALLOWED_FILES: [&str; 6] = [
+pub const ALLOWED_FILES: [&str; 7] = [
     "webui-decks.json",
     "webui-routes.json",
     "webui-seq.json",
     "webui-setlist.json",
     "webui-launchpad.json",
     "webui-favorites.json",
+    "webui-mpk.json",
 ];
 /// Files whose contents the server re-reads per request (or reloads on
 /// restore), so a restore takes effect without restarting anything.  The
 /// remaining allowlisted files need a restart: decks are restored by the
-/// Zynthian UI, Launchpad settings are owned by the running Launchpad task.
+/// Zynthian UI, Launchpad and MPK settings are owned by the running
+/// Launchpad / MPK tasks.
 pub const LIVE_FILES: [&str; 4] = [
     "webui-routes.json",
     "webui-seq.json",
@@ -565,6 +568,9 @@ mod tests {
             "webui-setlist.json": {"items": [], "activeId": null},
             "webui-launchpad.json": {"root": 0, "scale": "minor pentatonic"},
             "webui-favorites.json": {"favorites": [], "recents": []},
+            "webui-mpk.json": {"keysDeck": null, "padsDeck": null, "knobActions": [
+                "presets", "focusDeck", "rack1", "rack2", "rack3", "rack4", "level", "balance"
+            ]},
         })
     }
 
@@ -687,6 +693,10 @@ mod tests {
                 json!({"format": BACKUP_FORMAT, "version": 1, "files": {"webui-favorites.json": []}}),
                 "JSON object",
             ),
+            (
+                json!({"format": BACKUP_FORMAT, "version": 1, "files": {"webui-mpk.json": []}}),
+                "JSON object",
+            ),
         ];
         for (backup, expected) in cases {
             let body = json!({"confirm": true, "backup": backup}).to_string();
@@ -739,9 +749,13 @@ mod tests {
                 "webui-setlist.json",
                 "webui-launchpad.json",
                 "webui-favorites.json",
+                "webui-mpk.json",
             ]
         );
-        assert_eq!(outcome.restart_required, vec!["webui-decks.json", "webui-launchpad.json"]);
+        assert_eq!(
+            outcome.restart_required,
+            vec!["webui-decks.json", "webui-launchpad.json", "webui-mpk.json"]
+        );
 
         // The restored files hold the backup contents.
         let routes: Value = serde_json::from_str(
@@ -877,7 +891,7 @@ mod tests {
         let outcome = restore_into(&data, &restore_body(valid_files()), &backups).expect("restore");
         assert_eq!(
             outcome.restart_required,
-            vec!["webui-decks.json", "webui-launchpad.json"]
+            vec!["webui-decks.json", "webui-launchpad.json", "webui-mpk.json"]
         );
         // A restore of only live files needs no restart at all.
         let outcome = restore_into(

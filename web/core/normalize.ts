@@ -6,6 +6,9 @@ import { Schema } from "effect"
 import {
   DEFAULT_SEQ_TIMING,
   EMPTY_LP,
+  MPK_DEFAULT_KNOB_ACTIONS,
+  MPK_KNOB_ACTIONS,
+  MPK_KNOB_COUNT,
   type ApiState,
   type BankInfo,
   type BridgeDevice,
@@ -18,6 +21,11 @@ import {
   type HealthLevel,
   type HealthReport,
   type LpState,
+  type MpkDeckSummary,
+  type MpkDeviceState,
+  type MpkKind,
+  type MpkKnobAction,
+  type MpkState,
   type MixerData,
   type PadMode,
   type PresetInfo,
@@ -199,6 +207,50 @@ export const RawLpState = Schema.Struct({
   setlistItems: Opt(Schema.Array(RawLpSetlistItem)),
 })
 export type RawLpState = typeof RawLpState.Type
+
+export const RawMpkDevice = Schema.Struct({
+  name: Opt(Null(Schema.String)),
+  capture: Opt(Null(Schema.Number)),
+  zmip: Opt(Null(Schema.Number)),
+  kind: Opt(Null(Schema.String)),
+  ccs: Opt(Null(Schema.Array(Schema.Number))),
+})
+export type RawMpkDevice = typeof RawMpkDevice.Type
+
+export const RawMpkDeck = Schema.Struct({
+  id: Opt(Null(Schema.Number)),
+  title: Opt(Null(Schema.String)),
+  chan: Opt(Null(Schema.Number)),
+  engine: Opt(Null(Schema.String)),
+  bank: Opt(Null(Schema.String)),
+  preset: Opt(Null(Schema.String)),
+  focused: Opt(Null(Schema.Boolean)),
+})
+export type RawMpkDeck = typeof RawMpkDeck.Type
+
+export const RawMpkState = Schema.Struct({
+  ok: Opt(Null(Schema.Boolean)),
+  devices: Opt(Null(Schema.Array(RawMpkDevice))),
+  owned: Opt(Null(Schema.Boolean)),
+  keysDeck: Opt(Null(Schema.Number)),
+  padsDeck: Opt(Null(Schema.Number)),
+  keysChan: Opt(Null(Schema.Number)),
+  padsChan: Opt(Null(Schema.Number)),
+  keysTitle: Opt(Null(Schema.String)),
+  padsTitle: Opt(Null(Schema.String)),
+  focusedDeck: Opt(Null(Schema.Number)),
+  focusedTitle: Opt(Null(Schema.String)),
+  focusedChan: Opt(Null(Schema.Number)),
+  focusedEngine: Opt(Null(Schema.String)),
+  focusedBank: Opt(Null(Schema.String)),
+  focusedPreset: Opt(Null(Schema.String)),
+  knobActions: Opt(Null(Schema.Array(Schema.String))),
+  knobCcs: Opt(Null(Schema.Array(Schema.Number))),
+  knobValues: Opt(Null(Schema.Array(Null(Schema.Number)))),
+  lastAction: Opt(Null(Schema.String)),
+  decks: Opt(Null(Schema.Array(RawMpkDeck))),
+})
+export type RawMpkState = typeof RawMpkState.Type
 
 export const RawSeqNote = Schema.Struct({
   step: Opt(Schema.Number),
@@ -604,6 +656,117 @@ const EMPTY_LP_FALLBACK = EMPTY_LP
 
 export const lpStateOrDefault = (raw: RawLpState | null | undefined): LpState =>
   raw === null || raw === undefined ? EMPTY_LP_FALLBACK : normalizeLpState(raw)
+
+const MAX_MPK_TEXT_CHARS = 128
+
+const mpkKindOf = (raw: string | null | undefined): MpkKind => (raw === "mk3" ? "mk3" : "gen1")
+
+const mpkDefaultCcs = (kind: MpkKind): ReadonlyArray<number> =>
+  kind === "mk3" ? [70, 71, 72, 73, 74, 75, 76, 77] : [48, 49, 50, 51, 52, 53, 54, 55]
+
+const mpkText = (raw: string | null | undefined, fallback = ""): string => {
+  const trimmed = typeof raw === "string" ? raw.trim() : ""
+  return trimToChars(trimmed === "" ? fallback : trimmed, MAX_MPK_TEXT_CHARS)
+}
+
+const mpkNullableText = (raw: string | null | undefined): string | null => {
+  if (typeof raw !== "string") return null
+  const trimmed = raw.trim()
+  return trimmed === "" ? null : trimToChars(trimmed, MAX_MPK_TEXT_CHARS)
+}
+
+const mpkNullableInt = (
+  raw: number | null | undefined,
+  min: number,
+  max: number,
+): number | null =>
+  typeof raw === "number" && Number.isFinite(raw) ? clamp(Math.round(raw), min, max) : null
+
+const mpkInt = (
+  raw: number | null | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number =>
+  typeof raw === "number" && Number.isFinite(raw) ? clamp(Math.round(raw), min, max) : fallback
+
+const mpkKnobActionAt = (
+  raw: ReadonlyArray<string> | null | undefined,
+  index: number,
+): MpkKnobAction => {
+  const candidate = raw?.[index]
+  return typeof candidate === "string" && (MPK_KNOB_ACTIONS as ReadonlyArray<string>).includes(candidate)
+    ? (candidate as MpkKnobAction)
+    : (MPK_DEFAULT_KNOB_ACTIONS[index] ?? "none")
+}
+
+const mpkCcsAt = (raw: ReadonlyArray<number> | null | undefined, kind: MpkKind): number[] => {
+  const ccs: number[] = []
+  for (const value of raw ?? []) {
+    if (ccs.length >= MPK_KNOB_COUNT) break
+    if (typeof value === "number" && Number.isFinite(value)) {
+      ccs.push(clamp(Math.round(value), 0, 127))
+    }
+  }
+  return ccs.length === MPK_KNOB_COUNT ? ccs : [...mpkDefaultCcs(kind)]
+}
+
+export const normalizeMpkState = (raw: RawMpkState): MpkState => {
+  const devices: MpkDeviceState[] = (raw.devices ?? []).map((d, i) => {
+    const kind = mpkKindOf(d.kind)
+    return {
+      name: mpkText(d.name, "MPK mini play"),
+      capture: mpkInt(d.capture, i, 0, 255),
+      zmip: mpkNullableInt(d.zmip, 0, 255),
+      kind,
+      ccs: mpkCcsAt(d.ccs, kind),
+    }
+  })
+  const knobActions: MpkKnobAction[] = Array.from({ length: MPK_KNOB_COUNT }, (_, i) =>
+    mpkKnobActionAt(raw.knobActions, i),
+  )
+  const fallbackCcs = devices[0]?.ccs ?? mpkDefaultCcs("gen1")
+  const knobCcs = Array.from({ length: MPK_KNOB_COUNT }, (_, i) =>
+    mpkInt(raw.knobCcs?.[i], fallbackCcs[i] ?? 48 + i, 0, 127),
+  )
+  const knobValues = Array.from({ length: MPK_KNOB_COUNT }, (_, i) =>
+    mpkNullableInt(raw.knobValues?.[i], 0, 127),
+  )
+  const decks: MpkDeckSummary[] = (raw.decks ?? []).map((d, i) => {
+    const id = typeof d.id === "number" && Number.isFinite(d.id) ? Math.max(0, Math.round(d.id)) : i
+    return {
+      id,
+      title: mpkText(d.title, `Deck ${id}`),
+      chan: mpkNullableInt(d.chan, 0, 15),
+      engine: mpkText(d.engine),
+      bank: mpkNullableText(d.bank),
+      preset: mpkNullableText(d.preset),
+      focused: d.focused === true,
+    }
+  })
+  return {
+    ok: raw.ok !== false,
+    devices,
+    owned: raw.owned === true,
+    keysDeck: mpkNullableInt(raw.keysDeck, 0, Number.MAX_SAFE_INTEGER),
+    padsDeck: mpkNullableInt(raw.padsDeck, 0, Number.MAX_SAFE_INTEGER),
+    keysChan: mpkInt(raw.keysChan, 0, 0, 15),
+    padsChan: mpkInt(raw.padsChan, 0, 0, 15),
+    keysTitle: mpkNullableText(raw.keysTitle),
+    padsTitle: mpkNullableText(raw.padsTitle),
+    focusedDeck: mpkNullableInt(raw.focusedDeck, 0, Number.MAX_SAFE_INTEGER),
+    focusedTitle: mpkNullableText(raw.focusedTitle),
+    focusedChan: mpkNullableInt(raw.focusedChan, 0, 15),
+    focusedEngine: mpkNullableText(raw.focusedEngine),
+    focusedBank: mpkNullableText(raw.focusedBank),
+    focusedPreset: mpkNullableText(raw.focusedPreset),
+    knobActions,
+    knobCcs,
+    knobValues,
+    lastAction: mpkNullableText(raw.lastAction),
+    decks,
+  }
+}
 
 export const normalizeSeqNote = (raw: RawSeqNote): SeqNote => ({
   step: Math.max(0, Math.round(raw.step ?? 0)),

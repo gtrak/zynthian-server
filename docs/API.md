@@ -3,12 +3,12 @@
 This document covers the engine-backed sequencer API served by the Rust
 `zynthian-webui` process over the `zynthian-bridge` RPC socket
 (`/run/zynthian-bridge/seq.sock`, libzynseq).  Other endpoints (`/api/state`,
-`/api/cmd`, `/api/routes`, `/api/favorites*`, `/api/lp/*`, `/api/health`,
-`/api/panic`, `/api/snapshots*`, `/api/zs3/*`, `/api/setlist*`) keep their
-module docs (`main.rs`, `favorites_api.rs`, `health_api.rs`, `snapshot_api.rs`,
-`setlist_api.rs`); the multi-zone routing and favorites endpoints are
-documented below.  Access control, backup/restore and the version endpoint are
-documented first.
+`/api/cmd`, `/api/routes`, `/api/favorites*`, `/api/lp/*`, `/api/mpk/*`,
+`/api/health`, `/api/panic`, `/api/snapshots*`, `/api/zs3/*`, `/api/setlist*`)
+keep their module docs (`main.rs`, `favorites_api.rs`, `health_api.rs`,
+`snapshot_api.rs`, `setlist_api.rs`); the multi-zone routing, favorites and
+MPK profile endpoints are documented below.  Access control, backup/restore
+and the version endpoint are documented first.
 
 ## Optional access control (`WEBUI_TOKEN`)
 
@@ -56,7 +56,8 @@ Allowlisted data files under the data directory
 (`/zynthian/zynthian-my-data`, override `WEBUI_DATA_DIR` for tests):
 
 `webui-decks.json`, `webui-routes.json`, `webui-seq.json`,
-`webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`.
+`webui-setlist.json`, `webui-launchpad.json`, `webui-favorites.json`,
+`webui-mpk.json`.
 
 Never exported or written: certificates, secrets, environment files, `.bak`
 copies, vendor data, snapshots, or any path outside that list.
@@ -79,7 +80,7 @@ Cache-Control: no-store
 Each `files` value is the file's own JSON: `webui-routes.json` is the flat
 `RouteRule` array, `webui-decks.json` is the `{"decks":[...]}` document the
 ctrldev driver reads, and `webui-seq.json` / `webui-setlist.json` /
-`webui-launchpad.json` / `webui-favorites.json` are objects.
+`webui-launchpad.json` / `webui-favorites.json` / `webui-mpk.json` are objects.
 
 ### `POST /api/restore`
 
@@ -110,8 +111,9 @@ Success: `{"ok":true,"restored":[...names...],"restart_required":[...names...]}`
 * `webui-seq.json`, `webui-setlist.json` and `webui-favorites.json` are read
   from disk per request, so they take effect at once.
 * `webui-decks.json` needs a Zynthian UI restart (the driver recreates decks)
-  and `webui-launchpad.json` needs a `zynthian-webui` restart (the running
-  Launchpad task owns its settings) — both are listed in `restart_required`.
+  and `webui-launchpad.json` / `webui-mpk.json` need a `zynthian-webui`
+  restart (the running Launchpad / MPK tasks own their in-memory settings) —
+  all of them are listed in `restart_required`.
 
 When `WEBUI_DATA_DIR` is overridden in tests, `WEBUI_ROUTES_FILE` must point at
 the same routes file for the live reload to see the restored rules.
@@ -193,6 +195,113 @@ Validation: `engine`, `bank` and `preset` are required non-empty strings
 non-object bodies, unknown fields, wrong types and full-favorites add attempts
 answer JSON 400 `{"ok":false,"error":"..."}`; file write failures answer the
 same shape with 500.
+
+## MPK mini play profile API (`/api/mpk/*`)
+
+Hardware-first Akai MPK mini play profile (see `docs/mpk-mini-play.md`): the
+Rust service owns the device headlessly (ctrldev `mpk_own` unloads any built-in
+MPK driver and unroutes the raw port; the JACK realtime callback applies
+`jack::MpkTransformTable`).  Keys and controls (hardware channel 1) are
+rewritten to the keys target deck's channel, pads (any other hardware channel)
+to the pads target deck's channel, and mapped Q-Link knob CCs are consumed by
+the MPK task; `none` knobs and every other channel message pass through to
+the keys target.
+
+Settings persist in `/zynthian/zynthian-my-data/webui-mpk.json` (env override
+`WEBUI_MPK_SETTINGS` for tests):
+
+```json
+{
+  "keysDeck": null,
+  "padsDeck": null,
+  "knobActions": ["presets","focusDeck","rack1","rack2","rack3","rack4","level","balance"]
+}
+```
+
+* `keysDeck` / `padsDeck`: `null` (follow the focused deck / follow the keys
+  target) or a deck/chain id.
+* `knobActions`: exactly 8 strings from `none`, `presets`, `focusDeck`,
+  `rack1`…`rack8`, `level`, `balance`.  Missing/invalid/wrong-length arrays
+  sanitize to the default array; saved deck ids that no longer exist resolve
+  like `null`.
+* Writes are atomic (`.tmp` + rename) and keep the previous valid document as
+  `webui-mpk.json.bak`; a corrupt main file falls back to that backup, then to
+  defaults.
+
+### `GET /api/mpk/state`
+
+Always `{"ok":true, ...}`:
+
+```json
+{
+  "ok": true,
+  "devices": [{"name":"MPK mini play","capture":3,"zmip":2,"kind":"gen1","ccs":[48,49,50,51,52,53,54,55]}],
+  "owned": true,
+  "keysDeck": null,
+  "padsDeck": null,
+  "keysChan": 0,
+  "padsChan": 0,
+  "keysTitle": "ZynAddSubFX",
+  "padsTitle": "ZynAddSubFX",
+  "focusedDeck": 1,
+  "focusedTitle": "ZynAddSubFX",
+  "focusedChan": 0,
+  "focusedEngine": "ZynAddSubFX",
+  "focusedBank": null,
+  "focusedPreset": "Brass",
+  "knobActions": ["presets","focusDeck","rack1","rack2","rack3","rack4","level","balance"],
+  "knobCcs": [48,49,50,51,52,53,54,55],
+  "knobValues": [null,null,null,null,null,null,null,null],
+  "lastAction": null,
+  "decks": [{"id":1,"title":"ZynAddSubFX","chan":0,"engine":"ZynAddSubFX","bank":null,"preset":"Brass","focused":true}]
+}
+```
+
+* `devices` lists the detected MPK mini play units (`capture` = JACK capture
+  index, `zmip` = matched Zynthian MIDI input or `null`, `kind` = `gen1` |
+  `mk3`, `ccs` = its 8 knob CCs: gen1 `48..55`, mk3 `70..77`); `owned` is true
+  while at least one is present.  Focused fields, titles, bank and engine are
+  `null` when no deck exists.
+* `keysDeck` / `padsDeck` echo the saved setting only while that deck exists
+  (otherwise `null`).  `keysChan` / `padsChan` are the resolved target
+  channels (`0` with no deck); `keysTitle` / `padsTitle` the resolved titles.
+* `knobValues` is the last raw CC value (0..127) seen per knob since start
+  (`null` before the first CC); `lastAction` is a short human string for the
+  last executed knob/API action (e.g. `preset +1 -> Bells`, `focus -> JC303`,
+  `filter cutoff 64`, `level 0.80`, `command failed`) or `null`.
+
+### `POST /api/mpk/action`
+
+The body must be a JSON object; unknown actions, unknown fields and wrong
+types answer JSON 400 `{"ok":false,"error":"..."}`.  Success returns the
+full `GET /api/mpk/state` snapshot.
+
+| body | effect |
+|---|---|
+| `{"action":"set","keysDeck"?:null\|uint,"padsDeck"?:null\|uint,"knobActions"?:[8 allowed strings]}` | update any provided subset (at least one field required), reset relative accumulators for changed knob actions, save settings, republish the RT transform |
+| `{"action":"preset","step":nonzero integer -16..=16}` | step the focused deck's preset (`preset_step`); error when no focused deck |
+| `{"action":"focus","step":nonzero integer -16..=16}` | step the focused deck with wrap-around (`focus`); error when there are no decks |
+| `{"action":"cc","cc":0..=127,"value":0..=127}` | inject one raw knob CC through the same path as hardware: resolved against the first MPK device's CCs (or gen1 `48..55` / mk3 `70..77` when no device), applied to knob values/accumulators/pending effects, then queued effects are executed synchronously before the view is returned |
+
+Hardware knob CCs are recognized on channel 1 (wire 0) for the CCs of the
+tapped MPK device.  Knob actions: relative `presets` (focused deck
+preset/sound selector) and `focusDeck` (focused deck stepper, wraps) take the
+first CC as a baseline and emit one ±1 step per 4 CC units (hardware pending
+steps clamp at ±8 per action, one command per 100 ms tick; through the `cc`
+endpoint a relative knob therefore needs a baseline call followed by a delta
+of at least 4 to emit a step); `rack1`…`rack8`
+map the raw CC onto the focused synth's controllers 1..8
+(`min + round(cc/127*(max-min))`, toggles: ≥64 = max); `level` maps CC to
+0..1; `balance` maps CC to −1..+1; `none` performs no server action (the CC
+passes through to the keys target).  Unmapped CCs in `cc` answer
+`400 {"ok":false,"error":"CC is not mapped to an MPK knob"}`.  Command
+failures (ctrldev reply null/timed out) answer a JSON 400 error for API
+actions; hardware knob effects ignore them and set `lastAction` to
+`"command failed"`.
+
+Permissions: `/api/mpk/*` sits behind the same optional access-control layer
+as every other `/api/*` route — with `WEBUI_TOKEN` set, requests need a valid
+session cookie or bearer token, otherwise `401 {"ok":false,"error":"unauthorized"}`.
 
 ## Layout and phrase semantics
 

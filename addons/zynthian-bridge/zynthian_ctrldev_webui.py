@@ -37,6 +37,11 @@
 #   {"cmd":"lp_own"}                                  take Launchpads away from Zynthian
 #                                                      (unload built-in Launchpad driver +
 #                                                      unroute from chains; idempotent)
+#   {"cmd":"mpk_own"}                                 take MPK mini play away from Zynthian
+#                                                      (unload built-in MPK driver +
+#                                                      unroute from chains; idempotent)
+#   {"cmd":"mpk_release"}                             return MPK mini play to Zynthian's
+#                                                      router on service shutdown
 #   {"cmd":"save_snapshot","path":"/tmp/x.zss"}       full snapshot incl. zynseq (issue 03 sync test)
 #
 # Snapshots + ZS3 (issue 06) - answered through a per-request response file
@@ -162,6 +167,10 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
         # raw pads cannot double-trigger.  Idempotent; also re-run on demand
         # by the Rust server (it survives UI restarts).
         self.lp_own()
+        # MPK mini play devices are owned by the Rust MPK profile (issue 017):
+        # same deal - disable any built-in MPK driver, unroute the raw port so
+        # the JACK realtime transform is the only path.
+        self.mpk_own()
         self.respond()
 
     def end(self):
@@ -208,15 +217,16 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
                 # to truncate the saved decks to whatever single chain was up.
                 if not msg.get("restore") and msg.get("cmd") in (
                         "add_chain", "remove_chain", "set_engine",
-                        "set_preset", "mixer", "rename"):
+                        "set_preset", "preset_step", "mixer", "rename"):
                     self.save_decks()
             except Exception as e:
                 self.log("save_decks: %s" % e)
         # every command answers with fresh state, tagged with the request id
-        # (lp_own is a silent idempotent maintenance command: do not rewrite
-        # the state file for it; snapshot/ZS3 commands answer through their
-        # per-request response file - see handle_snapshot_cmd()).
-        if msg.get("cmd") == "lp_own":
+        # (lp_own/mpk_own/mpk_release are silent idempotent maintenance
+        # commands: do not rewrite the state file for them; snapshot/ZS3
+        # commands answer through their per-request response file - see
+        # handle_snapshot_cmd()).
+        if msg.get("cmd") in ("lp_own", "mpk_own", "mpk_release"):
             return
         if msg.get("cmd") in SNAPSHOT_COMMANDS:
             return
@@ -327,6 +337,12 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
             return self.cmd_mixer(msg, cm)
         if cmd == "lp_own":
             self.lp_own()
+            return
+        if cmd == "mpk_own":
+            self.mpk_own()
+            return
+        if cmd == "mpk_release":
+            self.mpk_release()
             return
         if cmd == "save_snapshot":
             return self.cmd_save_snapshot(msg)
@@ -476,6 +492,13 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
             except Exception as e:
                 self.log("chain %s: %s" % (chain_id, e))
 
+        try:
+            active_chain = cm.get_active_chain()
+            active_chain_id = active_chain.chain_id if active_chain is not None else None
+        except Exception as e:
+            self.log("active_chain_id: %s" % e)
+            active_chain_id = None
+
         return {
             "ts": time.time(),
             "cmd": cmd,
@@ -484,6 +507,7 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
             "devices": devices,
             "chains": chains,
             "active_chain": cm.get_active_chain_index(),
+            "active_chain_id": active_chain_id,
         }
 
     def proc_info(self, proc, kind, slot):
@@ -1202,6 +1226,73 @@ class zynthian_ctrldev_webui(zynthian_ctrldev_base):
             except Exception as e:
                 self.log("lp_own unroute zmip %s: %s" % (iz, e))
         self.own_webui_input()
+
+    def mpk_own(self):
+        """Take every MPK mini play away from Zynthian (idempotent).
+
+        Any built-in MPK driver that autoloads would map the device its own
+        way, so unload it with disable=True through the ctrldev manager API
+        and unroute the raw device from the chain router
+        (`zmip_set_route_chains(iz, 0)`) so its events cannot double-trigger;
+        the Rust bridge owns the MPK and its JACK realtime transform emits the
+        split keys/pads/CC messages.  Called from init() and periodically by
+        the Rust server so a UI restart or hotplug cannot leave it attached.
+        """
+        mgr = self.state_manager.ctrldev_manager
+        try:
+            ndevs = self.state_manager.get_num_midi_devs_in()
+        except Exception:
+            ndevs = 0
+        for iz in range(ndevs):
+            try:
+                devid = zynautoconnect.get_midi_in_devid(iz) or ""
+            except Exception:
+                devid = ""
+            if "mpk mini play" not in devid.lower():
+                continue
+            drv = mgr.drivers.get(iz)
+            if drv is not None and "mpk" in type(drv).__name__.lower():
+                try:
+                    mgr.unload_driver(iz, True)
+                    self.log("mpk_own: disabled built-in %s on zmip %s (%s)" %
+                             (type(drv).__name__, iz, devid))
+                except Exception as e:
+                    self.log("mpk_own unload zmip %s: %s" % (iz, e))
+            try:
+                lib_zyncore.zmip_set_route_chains(iz, 0)
+            except Exception as e:
+                self.log("mpk_own unroute zmip %s: %s" % (iz, e))
+        self.own_webui_input()
+
+    def mpk_release(self):
+        """Return every MPK mini play device to Zynthian's router (shutdown).
+
+        The Rust service sends this once on a clean stop so the raw MPK port
+        plays through Zynthian's own router again; best effort and logged.
+        """
+        try:
+            ndevs = self.state_manager.get_num_midi_devs_in()
+        except Exception:
+            ndevs = 0
+        released = 0
+        for iz in range(ndevs):
+            try:
+                devid = zynautoconnect.get_midi_in_devid(iz) or ""
+            except Exception:
+                devid = ""
+            if "mpk mini play" not in devid.lower():
+                continue
+            try:
+                lib_zyncore.zmip_set_route_chains(iz, 1)
+                released += 1
+            except Exception as e:
+                self.log("mpk_release route zmip %s: %s" % (iz, e))
+        if released:
+            try:
+                zynautoconnect.request_midi_connect(True)
+            except Exception as e:
+                self.log("mpk_release reconnect: %s" % e)
+        self.log("mpk_release: returned %d MPK device(s) to Zynthian" % released)
 
     def cmd_mixer(self, msg, cm):
         chain = cm.get_chain(msg["chain_id"])

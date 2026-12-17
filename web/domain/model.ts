@@ -375,6 +375,110 @@ export const EMPTY_LP: LpState = {
 }
 
 // ---------------------------------------------------------------------------
+// MPK mini play profile state (`GET /api/mpk/state`)
+
+export const MPK_KNOB_COUNT = 8
+
+export const MPK_KNOB_ACTIONS = [
+  "none",
+  "presets",
+  "focusDeck",
+  "rack1",
+  "rack2",
+  "rack3",
+  "rack4",
+  "rack5",
+  "rack6",
+  "rack7",
+  "rack8",
+  "level",
+  "balance",
+] as const
+export const MpkKnobAction = Schema.Literals(MPK_KNOB_ACTIONS)
+export type MpkKnobAction = typeof MpkKnobAction.Type
+
+export const MPK_DEFAULT_KNOB_ACTIONS: ReadonlyArray<MpkKnobAction> = [
+  "presets",
+  "focusDeck",
+  "rack1",
+  "rack2",
+  "rack3",
+  "rack4",
+  "level",
+  "balance",
+]
+
+export const MpkKind = Schema.Literals(["gen1", "mk3"])
+export type MpkKind = typeof MpkKind.Type
+
+export const MpkDeviceState = Schema.Struct({
+  name: Schema.String,
+  capture: Schema.Int,
+  zmip: Schema.NullOr(Schema.Int),
+  kind: MpkKind,
+  ccs: Schema.Array(Schema.Int),
+})
+export type MpkDeviceState = typeof MpkDeviceState.Type
+
+export const MpkDeckSummary = Schema.Struct({
+  id: Schema.Int,
+  title: Schema.String,
+  chan: Schema.NullOr(Schema.Int),
+  engine: Schema.String,
+  bank: Schema.NullOr(Schema.String),
+  preset: Schema.NullOr(Schema.String),
+  focused: Schema.Boolean,
+})
+export type MpkDeckSummary = typeof MpkDeckSummary.Type
+
+export const MpkState = Schema.Struct({
+  ok: Schema.Boolean,
+  devices: Schema.Array(MpkDeviceState),
+  owned: Schema.Boolean,
+  keysDeck: Schema.NullOr(Schema.Int),
+  padsDeck: Schema.NullOr(Schema.Int),
+  keysChan: Schema.Int,
+  padsChan: Schema.Int,
+  keysTitle: Schema.NullOr(Schema.String),
+  padsTitle: Schema.NullOr(Schema.String),
+  focusedDeck: Schema.NullOr(Schema.Int),
+  focusedTitle: Schema.NullOr(Schema.String),
+  focusedChan: Schema.NullOr(Schema.Int),
+  focusedEngine: Schema.NullOr(Schema.String),
+  focusedBank: Schema.NullOr(Schema.String),
+  focusedPreset: Schema.NullOr(Schema.String),
+  knobActions: Schema.Array(MpkKnobAction),
+  knobCcs: Schema.Array(Schema.Int),
+  knobValues: Schema.Array(Schema.NullOr(Schema.Int)),
+  lastAction: Schema.NullOr(Schema.String),
+  decks: Schema.Array(MpkDeckSummary),
+})
+export type MpkState = typeof MpkState.Type
+
+export const EMPTY_MPK: MpkState = {
+  ok: false,
+  devices: [],
+  owned: false,
+  keysDeck: null,
+  padsDeck: null,
+  keysChan: 0,
+  padsChan: 0,
+  keysTitle: null,
+  padsTitle: null,
+  focusedDeck: null,
+  focusedTitle: null,
+  focusedChan: null,
+  focusedEngine: null,
+  focusedBank: null,
+  focusedPreset: null,
+  knobActions: [...MPK_DEFAULT_KNOB_ACTIONS],
+  knobCcs: [48, 49, 50, 51, 52, 53, 54, 55],
+  knobValues: [null, null, null, null, null, null, null, null],
+  lastAction: null,
+  decks: [],
+}
+
+// ---------------------------------------------------------------------------
 // Sequencer (engine-backed)
 
 export const SeqNote = Schema.Struct({
@@ -999,6 +1103,8 @@ export const AppModel = Schema.Struct({
   routeDraftError: Schema.NullOr(Schema.String),
   favorites: FavoritesState,
   lp: LpState,
+  mpk: MpkState,
+  mpkError: Schema.NullOr(Schema.String),
   seq: SeqModel,
   seqScene: Schema.Int,
   seqSceneDialog: SeqSceneDialog,
@@ -1110,6 +1216,8 @@ export const EMPTY_MODEL = (props: InitialProps): AppModel => ({
   routeDraftError: null,
   favorites: { loaded: false, favorites: [], recents: [], error: null, pending: false },
   lp: EMPTY_LP,
+  mpk: EMPTY_MPK,
+  mpkError: null,
   seq: EMPTY_SEQ,
   seqScene: 0,
   seqSceneDialog: { _tag: "None" },

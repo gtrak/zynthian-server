@@ -78,6 +78,9 @@ const IGNORED_DEVICE = /zynseq|zynsmf|CV\/Gate|webui|Router Feedback|Step Sequen
 export const isLaunchpadName = (name: string | null | undefined): boolean =>
   /launchpad/i.test(name ?? "")
 
+export const isMpkName = (name: string | null | undefined): boolean =>
+  /mpk\s*mini\s*play/i.test(name ?? "")
+
 export const shortDevName = (raw: string | null | undefined): string => {
   const s = String(raw ?? "midi")
   const out = s
