@@ -33,8 +33,11 @@ export interface KeyDownPayload {
 export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage | undefined => {
   if (p.editable) return undefined
   const k = p.key.toLowerCase()
-  if (k === "escape" && model.sheet._tag !== "Closed") {
-    return AppMessage.ShortcutCloseSheet()
+  if (k === "escape") {
+    if (model.sheet._tag !== "Closed") return AppMessage.ShortcutCloseSheet()
+    if (model.healthOpen) return AppMessage.ClickedCloseHealth()
+    if (model.setlistOpen) return AppMessage.ClickedCloseSetlist()
+    return undefined
   }
   if (p.code === "Space") {
     return AppMessage.ShortcutPanic()

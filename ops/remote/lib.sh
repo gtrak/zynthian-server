@@ -143,3 +143,95 @@ backup_once() {
 	cp -a "$f" "${f}.orig"
 	say "backed up ${f} -> ${f}.orig"
 }
+
+# unit_state SERVICE
+#   Print the systemd ActiveState of SERVICE (empty if unknown).
+unit_state() {
+	systemctl show -p ActiveState --value "$1" 2>/dev/null || true
+}
+
+# wait_unit_inactive SERVICE ITERATIONS (0.25 s each)
+#   True once SERVICE is inactive/failed.
+wait_unit_inactive() {
+	local unit="$1" iters="$2" i=0 st
+	while [ "$i" -lt "$iters" ]; do
+		st=$(unit_state "$unit")
+		case "$st" in
+			inactive|failed) return 0 ;;
+		esac
+		sleep 0.25
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# wait_unit_active SERVICE ITERATIONS (0.25 s each)
+#   True once SERVICE is active.
+wait_unit_active() {
+	local unit="$1" iters="$2" i=0
+	while [ "$i" -lt "$iters" ]; do
+		systemctl is-active --quiet "$unit" && return 0
+		sleep 0.25
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# stop_unit_bounded SERVICE ITERATIONS [NO_KILL]
+#   `systemctl stop --no-block`, wait, then SIGKILL the unit unless NO_KILL=1.
+#   Always bounded; true once the unit is inactive/failed.
+stop_unit_bounded() {
+	local unit="$1" iters="${2:-20}" no_kill="${3:-0}" st
+	st=$(unit_state "$unit")
+	case "$st" in
+		inactive|failed|"") return 0 ;;
+	esac
+	say "stopping ${unit}"
+	timeout 5 systemctl stop --no-block "$unit" >/dev/null 2>&1 || true
+	if wait_unit_inactive "$unit" "$iters"; then
+		say "  ${unit} stopped"
+		return 0
+	fi
+	if [ "$no_kill" = 1 ]; then
+		say "  ${unit} did not stop gracefully (--no-kill)"
+		return 1
+	fi
+	say "  ${unit} still ${st}; SIGKILL"
+	systemctl kill -s SIGKILL "$unit" >/dev/null 2>&1 || true
+	if wait_unit_inactive "$unit" 24; then
+		say "  ${unit} killed"
+		return 0
+	fi
+	say "  ${unit} is still active after SIGKILL"
+	return 1
+}
+
+# clean_stale_x_locks
+#   Remove /tmp/.X*-lock and /tmp/.X11-unix/X* whose owner is not a live Xorg.
+clean_stale_x_locks() {
+	local lock sock n pid comm
+	for lock in /tmp/.X*-lock; do
+		[ -e "$lock" ] || continue
+		n=${lock#/tmp/.X}
+		n=${n%-lock}
+		pid=$(tr -dc '0-9' <"$lock" 2>/dev/null || true)
+		comm=""
+		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+			comm=$(cat "/proc/$pid/comm" 2>/dev/null || true)
+		fi
+		if [ "$comm" = "Xorg" ]; then
+			say "keeping live X display :${n} (pid ${pid})"
+		else
+			rm -f "$lock" "/tmp/.X11-unix/X${n}" 2>/dev/null || true
+			say "removed stale X lock/socket :${n}"
+		fi
+	done
+	for sock in /tmp/.X11-unix/X*; do
+		[ -S "$sock" ] || continue
+		n=${sock##*/X}
+		if [ ! -e "/tmp/.X${n}-lock" ]; then
+			rm -f "$sock" 2>/dev/null || true
+			say "removed orphan X socket :${n}"
+		fi
+	done
+}

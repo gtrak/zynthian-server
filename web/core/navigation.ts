@@ -3,7 +3,7 @@
 // navigation prints the hash with `routeHash`, so invalid route/tab pairs cannot
 // exist in the Model.
 
-import type { MTab, Route, SoundTab, Viewport } from "../domain/model.js"
+import type { MorePage, MTab, Route, SoundTab, Viewport } from "../domain/model.js"
 
 export const isCompactViewport = (viewport: Viewport): boolean =>
   viewport.width <= 899 || (viewport.width <= 1099 && viewport.height <= 520)
@@ -31,6 +31,7 @@ export const routeOfHash = (rawHash: string): Route => {
   if (head === "mix") return { _tag: "Mix" }
   if (head === "more") {
     const page = parts[1]
+    if (page === "setlist") return { _tag: "MoreSetlist" }
     if (page === "snapshots") return { _tag: "MoreSnapshots" }
     if (page === "screen") return { _tag: "MoreScreen" }
     if (page === "devices") return { _tag: "MoreDevices" }
@@ -59,6 +60,8 @@ export const routeHash = (route: Route): string => {
       return "#/mix"
     case "MoreRoot":
       return "#/more"
+    case "MoreSetlist":
+      return "#/more/setlist"
     case "MoreSnapshots":
       return "#/more/snapshots"
     case "MoreScreen":
@@ -85,6 +88,7 @@ export const routeTab = (route: Route): MTab => {
     case "Mix":
       return "mix"
     case "MoreRoot":
+    case "MoreSetlist":
     case "MoreSnapshots":
     case "MoreScreen":
     case "MoreDevices":
@@ -129,8 +133,10 @@ export const navTabRoute = (tab: MTab, soundTab: SoundTab): Route => {
   }
 }
 
-export const morePageRoute = (page: "snapshots" | "screen" | "devices" | "about"): Route => {
+export const morePageRoute = (page: MorePage): Route => {
   switch (page) {
+    case "setlist":
+      return { _tag: "MoreSetlist" }
     case "snapshots":
       return { _tag: "MoreSnapshots" }
     case "screen":
@@ -146,6 +152,7 @@ export const morePageRoute = (page: "snapshots" | "screen" | "devices" | "about"
 export const parentRoute = (route: Route): Route => {
   switch (route._tag) {
     case "MoreDevice":
+    case "MoreSetlist":
     case "MoreSnapshots":
     case "MoreScreen":
     case "MoreDevices":
@@ -158,6 +165,8 @@ export const parentRoute = (route: Route): Route => {
 
 export const moreTitle = (route: Route): string => {
   switch (route._tag) {
+    case "MoreSetlist":
+      return "Setlist"
     case "MoreSnapshots":
       return "Snapshots & ZS3"
     case "MoreScreen":

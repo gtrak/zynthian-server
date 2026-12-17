@@ -11,6 +11,7 @@ import {
   BankInfo,
   DeviceRouteMode,
   EngineInfo,
+  HealthReport,
   LpState,
   MonitorMode,
   MonitorState,
@@ -19,7 +20,13 @@ import {
   RouteRule,
   ScaleName,
   SeqPlayhead,
+  SeqSceneSummary,
+  SeqScenesView,
   SeqState,
+  SeqTiming,
+  SeqTimingField,
+  SetlistItem,
+  SetlistView,
   SnapshotView,
   SoundTab,
   Surface,
@@ -35,6 +42,12 @@ export type DeckOperation = typeof DeckOperation.Type
 export const FxOperation = Schema.Literals(["add", "remove"])
 export type FxOperation = typeof FxOperation.Type
 
+export const SeqSceneOperation = Schema.Literals(["scenes", "add", "duplicate", "remove", "rename"])
+export type SeqSceneOperation = typeof SeqSceneOperation.Type
+
+export const SeqHistoryKind = Schema.Literals(["undo", "redo"])
+export type SeqHistoryKind = typeof SeqHistoryKind.Type
+
 export const AppMessage = UiSchema.TaggedEnum({
   // ---- boot / server state / external events -----------------------------
   Bootstrapped: {
@@ -44,6 +57,12 @@ export const AppMessage = UiSchema.TaggedEnum({
     lpError: Null(Schema.String),
     seq: Null(SeqState),
     seqError: Null(Schema.String),
+    seqScenes: Null(SeqScenesView),
+    seqScenesError: Null(Schema.String),
+    seqTiming: Null(SeqTiming),
+    seqTimingError: Null(Schema.String),
+    health: Null(HealthReport),
+    healthError: Null(Schema.String),
     audioOutputs: AudioOutputsState,
   },
   StatePolled: { state: ApiState },
@@ -53,7 +72,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   LpActionCompleted: { state: LpState },
   LpActionFailed: { message: Schema.String },
   SeqStatePolled: { state: SeqState },
-  SeqPlayheadPolled: { playhead: SeqPlayhead },
+  SeqPlayheadPolled: { phrase: Schema.Int, playhead: SeqPlayhead },
   SeqPollFailed: { message: Schema.String },
   MidiConnectionChanged: { connected: Schema.Boolean },
   MidiTapReceived: { dev: Schema.Int, bytes: Schema.Array(Schema.Int) },
@@ -69,7 +88,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   // ---- navigation / compact shell ----------------------------------------
   ClickedNavTab: { tab: Schema.Literals(["play", "sound", "seq", "mix", "more"]) },
   ClickedSoundSubTab: { tab: SoundTab },
-  ClickedMoreItem: { page: Schema.Literals(["snapshots", "screen", "devices", "about"]) },
+  ClickedMoreItem: { page: Schema.Literals(["setlist", "snapshots", "screen", "devices", "about"]) },
   ClickedMoreDevice: { name: Schema.String },
   ClickedMoreBack: {},
   ClickedVncClose: {},
@@ -88,10 +107,18 @@ export const AppMessage = UiSchema.TaggedEnum({
   ClickedCloseMixer: {},
   ClickedSeqCollapseButton: {},
   ClickedSnapshotsButton: {},
+  ClickedSetlistButton: {},
   ClickedFollowButton: {},
   ClickedPanicButton: {},
   ClickedFullscreenButton: {},
   ClickedCloseBrowserOverlay: {},
+
+  // ---- health / diagnostics ----------------------------------------------
+  ClickedHealthButton: {},
+  ClickedCloseHealth: {},
+  ClickedRetryHealth: {},
+  HealthFetched: { report: HealthReport },
+  HealthFetchFailed: { message: Schema.String },
 
   // ---- surface / pads / keyboard pointers --------------------------------
   ClickedSurface: { surface: Surface },
@@ -176,6 +203,42 @@ export const AppMessage = UiSchema.TaggedEnum({
   UpdatedSeqRowNote: { deckId: Schema.Int, value: Schema.String },
   SeqEditCompleted: { state: SeqState },
   SeqEditFailed: { message: Schema.String },
+
+  // ---- sequencer v2: scenes, history, timing -----------------------------
+  ClickedSeqScene: { index: Schema.Int },
+  ClickedSeqSceneRefresh: {},
+  ClickedSeqSceneAdd: {},
+  ClickedSeqSceneDuplicate: {},
+  ClickedSeqSceneRename: {},
+  UpdatedSeqSceneRename: { value: Schema.String },
+  ClickedSeqSceneRenameSave: {},
+  ClickedSeqSceneRenameCancel: {},
+  ClickedSeqSceneRemove: {},
+  ClickedSeqSceneRemoveConfirm: {},
+  ClickedSeqSceneRemoveCancel: {},
+  ClickedSeqScenePlay: {},
+  ClickedSeqUndo: {},
+  ClickedSeqRedo: {},
+  ClickedSeqTimingButton: {},
+  UpdatedSeqTimingDraft: { field: SeqTimingField, value: Schema.String },
+  UpdatedSeqTiming: { field: SeqTimingField, value: Schema.String },
+  SeqScenesFetched: { scenes: Schema.Array(SeqSceneSummary) },
+  SeqScenesFailed: { message: Schema.String },
+  SeqSceneLoaded: { state: SeqState },
+  SeqSceneLoadFailed: { index: Schema.Int, message: Schema.String },
+  SeqSceneAdded: { scenes: Schema.Array(SeqSceneSummary), index: Schema.Int },
+  SeqSceneDuplicated: { scenes: Schema.Array(SeqSceneSummary), index: Schema.Int },
+  SeqSceneRemoved: { scenes: Schema.Array(SeqSceneSummary), index: Schema.Int },
+  SeqSceneRenamed: { scenes: Schema.Array(SeqSceneSummary), index: Schema.Int, name: Schema.String },
+  SeqScenePlayed: { state: SeqState },
+  SeqSceneStopped: { state: SeqState },
+  SeqScenePlayFailed: { message: Schema.String },
+  SeqSceneActionFailed: { operation: SeqSceneOperation, message: Schema.String },
+  SeqHistoryCompleted: { kind: SeqHistoryKind, changed: Schema.Boolean, state: SeqState },
+  SeqHistoryFailed: { message: Schema.String },
+  SeqTimingLoaded: { timing: SeqTiming },
+  SeqTimingFailed: { message: Schema.String },
+  SeqTimingSetFailed: { message: Schema.String },
 
   // ---- sound: presets / engine / fx / desktop overlays -------------------
   ClickedSoundPresetPrev: {},
@@ -299,6 +362,32 @@ export const AppMessage = UiSchema.TaggedEnum({
     forward: Schema.Boolean,
   },
   SnapshotActionFailed: { message: Schema.String },
+
+  // ---- setlist -----------------------------------------------------------
+  ClickedCloseSetlist: {},
+  ClickedRefreshSetlist: {},
+  UpdatedSetlistSnapshotChoice: { value: Schema.String },
+  UpdatedSetlistZs3Choice: { value: Schema.String },
+  ClickedSetlistAddSnapshot: {},
+  ClickedSetlistAddZs3: {},
+  ClickedSetlistRemove: { id: Schema.String },
+  ClickedSetlistMove: { id: Schema.String, delta: Schema.Int },
+  ClickedSetlistLoad: { id: Schema.String },
+  ClickedSetlistStep: { forward: Schema.Boolean },
+  SetlistFetched: { view: SetlistView },
+  SetlistFetchFailed: { message: Schema.String },
+  SetlistAdded: { view: SetlistView, item: SetlistItem },
+  SetlistRemoved: { view: SetlistView, item: Null(SetlistItem) },
+  SetlistMoved: { view: SetlistView, item: Null(SetlistItem) },
+  SetlistLoaded: { view: SetlistView, item: Null(SetlistItem), changed: Schema.Boolean },
+  SetlistStepped: {
+    view: SetlistView,
+    item: Null(SetlistItem),
+    changed: Schema.Boolean,
+    forward: Schema.Boolean,
+  },
+  SetlistActionFailed: { message: Schema.String },
+
   BackendRefreshed: {
     reason: Schema.Literals(["lp", "restore"]),
     state: Null(ApiState),

@@ -4,6 +4,7 @@
 
 import { Schema } from "effect"
 import {
+  DEFAULT_SEQ_TIMING,
   EMPTY_LP,
   type ApiState,
   type BankInfo,
@@ -12,6 +13,9 @@ import {
   type Controller,
   type Deck,
   type EngineInfo,
+  type HealthCheck,
+  type HealthLevel,
+  type HealthReport,
   type LpState,
   type MixerData,
   type PadMode,
@@ -22,7 +26,13 @@ import {
   type SeqNote,
   type SeqPlayhead,
   type SeqPlayheadDeck,
+  type SeqSceneSummary,
   type SeqState,
+  type SeqTiming,
+  type SetlistAvailable,
+  type SetlistItem,
+  type SetlistKind,
+  type SetlistView,
   type SnapshotView,
   type Zs3,
   type ZynthianState,
@@ -50,7 +60,9 @@ export const RawController = Schema.Struct({
   value: Opt(Schema.Number),
   min: Opt(Schema.Number),
   max: Opt(Schema.Number),
-  default: Opt(Null(Schema.Number)),
+  // Zynthian engines may report a toggle's default as a label string (e.g.
+  // Calf Monosynth's "off"); normalizeController keeps only numeric defaults.
+  default: Opt(Null(Schema.Union([Schema.Number, Schema.String]))),
   toggle: Opt(Schema.Boolean),
   labels: Opt(Null(Schema.Array(Schema.String))),
   group: Opt(Null(Schema.String)),
@@ -142,6 +154,10 @@ export const RawLpLeds = Schema.Struct({
   top: Opt(Schema.Array(Schema.Number)),
   right: Opt(Schema.Array(Schema.Number)),
 })
+export const RawLpSetlistItem = Schema.Struct({
+  id: Opt(Null(Schema.String)),
+  title: Opt(Null(Schema.String)),
+})
 export const RawLpState = Schema.Struct({
   ok: Opt(Schema.Boolean),
   padMode: Opt(Schema.String),
@@ -160,6 +176,9 @@ export const RawLpState = Schema.Struct({
   decks: Opt(Schema.Array(RawLpDeck)),
   leds: Opt(RawLpLeds),
   programmer: Opt(Schema.Boolean),
+  setlistPage: Opt(Schema.Number),
+  setlistActiveId: Opt(Null(Schema.String)),
+  setlistItems: Opt(Schema.Array(RawLpSetlistItem)),
 })
 export type RawLpState = typeof RawLpState.Type
 
@@ -217,6 +236,55 @@ export const RawSeqPlayhead = Schema.Struct({
 })
 export type RawSeqPlayhead = typeof RawSeqPlayhead.Type
 
+export const RawSeqSceneSummary = Schema.Struct({
+  index: Opt(Schema.Number),
+  name: Opt(Null(Schema.String)),
+  playing: Opt(Schema.Boolean),
+})
+export type RawSeqSceneSummary = typeof RawSeqSceneSummary.Type
+
+export const RawSeqScenesReply = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  error: Opt(Null(Schema.String)),
+  scenes: Opt(Schema.Array(RawSeqSceneSummary)),
+  active: Opt(Schema.Number),
+})
+export type RawSeqScenesReply = typeof RawSeqScenesReply.Type
+
+export const RawSeqSceneMutationReply = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  error: Opt(Null(Schema.String)),
+  scenes: Opt(Schema.Array(RawSeqSceneSummary)),
+  scene: Opt(Null(Schema.Number)),
+})
+export type RawSeqSceneMutationReply = typeof RawSeqSceneMutationReply.Type
+
+export const RawSeqSceneStopReply = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  error: Opt(Null(Schema.String)),
+  view: Opt(Null(RawSeqState)),
+})
+export type RawSeqSceneStopReply = typeof RawSeqSceneStopReply.Type
+
+export const RawSeqHistoryReply = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  error: Opt(Null(Schema.String)),
+  changed: Opt(Schema.Boolean),
+  view: Opt(Null(RawSeqState)),
+})
+export type RawSeqHistoryReply = typeof RawSeqHistoryReply.Type
+
+export const RawSeqTiming = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  error: Opt(Null(Schema.String)),
+  metronomeMode: Opt(Schema.Number),
+  metronomeVolume: Opt(Schema.Number),
+  swingAmount: Opt(Schema.Number),
+  swingDiv: Opt(Schema.Number),
+  quantize: Opt(Schema.Number),
+})
+export type RawSeqTiming = typeof RawSeqTiming.Type
+
 export const RawZs3 = Schema.Struct({
   id: Opt(Schema.String),
   title: Opt(Null(Schema.String)),
@@ -239,6 +307,33 @@ export const RawSnapReply = Schema.Struct({
 })
 export type RawSnapReply = typeof RawSnapReply.Type
 
+export const RawSetlistItem = Schema.Struct({
+  id: Opt(Schema.String),
+  kind: Opt(Schema.String),
+  snapshot: Opt(Schema.String),
+  title: Opt(Schema.String),
+  zs3Id: Opt(Null(Schema.String)),
+})
+export type RawSetlistItem = typeof RawSetlistItem.Type
+
+export const RawSetlistAvailable = Schema.Struct({
+  snapshots: Opt(Schema.Array(Schema.String)),
+  current: Opt(Null(Schema.String)),
+  zs3: Opt(Schema.Array(RawZs3)),
+})
+export type RawSetlistAvailable = typeof RawSetlistAvailable.Type
+
+export const RawSetlistReply = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  error: Opt(Null(Schema.String)),
+  items: Opt(Schema.Array(RawSetlistItem)),
+  activeId: Opt(Null(Schema.String)),
+  available: Opt(Null(RawSetlistAvailable)),
+  item: Opt(Null(RawSetlistItem)),
+  changed: Opt(Schema.Boolean),
+})
+export type RawSetlistReply = typeof RawSetlistReply.Type
+
 export const RawRouteRule = Schema.Struct({
   dev: Schema.Number,
   lo: Opt(Schema.Number),
@@ -258,10 +353,26 @@ export type RawCmdReply = typeof RawCmdReply.Type
 
 export const RawErrorReply = Schema.Struct({ ok: Opt(Schema.Boolean), error: Opt(Null(Schema.String)) })
 
+export const RawHealthCheck = Schema.Struct({
+  id: Opt(Schema.String),
+  label: Opt(Null(Schema.String)),
+  level: Opt(Schema.String),
+  detail: Opt(Null(Schema.String)),
+})
+export type RawHealthCheck = typeof RawHealthCheck.Type
+
+export const RawHealth = Schema.Struct({
+  ok: Opt(Schema.Boolean),
+  summary: Opt(Null(Schema.String)),
+  ts: Opt(Schema.Number),
+  checks: Opt(Schema.Array(RawHealthCheck)),
+})
+export type RawHealth = typeof RawHealth.Type
+
 // ---------------------------------------------------------------------------
 // Normalizers
 
-const PAD_MODES: ReadonlyArray<PadMode> = ["stepper", "notes", "roll"]
+const PAD_MODES: ReadonlyArray<PadMode> = ["stepper", "notes", "roll", "setlist"]
 const MIX_FNS: ReadonlyArray<MixFn> = ["none", "volume", "pan", "sendA", "sendB", "stop", "mute", "solo", "arm"]
 
 export const normalizePadMode = (raw: string | null | undefined): PadMode =>
@@ -410,6 +521,11 @@ export const normalizeLpState = (raw: RawLpState): LpState => ({
     right: raw.leds?.right ?? [],
   },
   programmer: raw.programmer === true,
+  setlistPage: clamp(Math.round(raw.setlistPage ?? 0), 0, 1),
+  setlistActiveId: raw.setlistActiveId ?? null,
+  setlistItems: (raw.setlistItems ?? [])
+    .filter((item) => typeof item.id === "string" && item.id !== "")
+    .map((item) => ({ id: item.id ?? "", title: item.title ?? "" })),
 })
 
 const EMPTY_LP_FALLBACK = EMPTY_LP
@@ -469,6 +585,132 @@ export const normalizeSeqPlayhead = (raw: RawSeqPlayhead): SeqPlayhead => ({
   ),
 })
 
+const seqSceneName = (raw: string | null | undefined, index: number): string => {
+  const trimmed = (raw ?? "").trim()
+  if (trimmed === "") return `Scene ${index + 1}`
+  return Array.from(trimmed).slice(0, 64).join("")
+}
+
+export const normalizeSeqSceneSummary = (
+  raw: RawSeqSceneSummary,
+  fallbackIndex = 0,
+): SeqSceneSummary => {
+  const index =
+    typeof raw.index === "number" && Number.isFinite(raw.index)
+      ? Math.max(0, Math.round(raw.index))
+      : fallbackIndex
+  return { index, name: seqSceneName(raw.name, index), playing: raw.playing === true }
+}
+
+export const normalizeSeqScenes = (
+  raw: ReadonlyArray<RawSeqSceneSummary>,
+): SeqSceneSummary[] => {
+  const byIndex = new Map<number, SeqSceneSummary>()
+  raw.forEach((entry, i) => {
+    const scene = normalizeSeqSceneSummary(entry, i)
+    if (!byIndex.has(scene.index)) byIndex.set(scene.index, scene)
+  })
+  return [...byIndex.values()].sort((a, b) => a.index - b.index)
+}
+
+export interface NormalizedSeqScenesReply {
+  readonly ok: boolean
+  readonly error: string | null
+  readonly scenes: SeqSceneSummary[]
+  readonly active: number
+}
+
+export const normalizeSeqScenesReply = (raw: RawSeqScenesReply): NormalizedSeqScenesReply => ({
+  ok: raw.ok !== false,
+  error: raw.error ?? null,
+  scenes: normalizeSeqScenes(raw.scenes ?? []),
+  active:
+    typeof raw.active === "number" && Number.isFinite(raw.active)
+      ? Math.max(0, Math.round(raw.active))
+      : 0,
+})
+
+export interface NormalizedSeqSceneMutationReply {
+  readonly ok: boolean
+  readonly error: string | null
+  readonly scenes: SeqSceneSummary[]
+  readonly scene: number | null
+}
+
+export const normalizeSeqSceneMutationReply = (
+  raw: RawSeqSceneMutationReply,
+): NormalizedSeqSceneMutationReply => ({
+  ok: raw.ok !== false,
+  error: raw.error ?? null,
+  scenes: normalizeSeqScenes(raw.scenes ?? []),
+  scene:
+    typeof raw.scene === "number" && Number.isFinite(raw.scene)
+      ? Math.max(0, Math.round(raw.scene))
+      : null,
+})
+
+export interface NormalizedSeqSceneStopReply {
+  readonly ok: boolean
+  readonly error: string | null
+  readonly view: SeqState | null
+}
+
+export const normalizeSeqSceneStopReply = (raw: RawSeqSceneStopReply): NormalizedSeqSceneStopReply => ({
+  ok: raw.ok !== false,
+  error: raw.error ?? null,
+  view: raw.view === null || raw.view === undefined ? null : normalizeSeqState(raw.view),
+})
+
+export interface NormalizedSeqHistoryReply {
+  readonly ok: boolean
+  readonly error: string | null
+  readonly changed: boolean
+  readonly view: SeqState | null
+}
+
+export const normalizeSeqHistoryReply = (raw: RawSeqHistoryReply): NormalizedSeqHistoryReply => ({
+  ok: raw.ok !== false,
+  error: raw.error ?? null,
+  changed: raw.changed === true,
+  view: raw.view === null || raw.view === undefined ? null : normalizeSeqState(raw.view),
+})
+
+const timingInt = (value: number | undefined, fallback: number, min: number, max: number): number =>
+  typeof value === "number" && Number.isFinite(value) ? clamp(Math.round(value), min, max) : fallback
+
+const timingNumber = (
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number =>
+  typeof value === "number" && Number.isFinite(value) ? clamp(value, min, max) : fallback
+
+export const normalizeSeqTiming = (raw: RawSeqTiming): SeqTiming => ({
+  metronomeMode: timingInt(raw.metronomeMode, DEFAULT_SEQ_TIMING.metronomeMode, 0, 5),
+  metronomeVolume: timingNumber(
+    raw.metronomeVolume,
+    DEFAULT_SEQ_TIMING.metronomeVolume,
+    0,
+    1,
+  ),
+  swingAmount: timingNumber(raw.swingAmount, DEFAULT_SEQ_TIMING.swingAmount, 0, 1),
+  swingDiv: timingInt(raw.swingDiv, DEFAULT_SEQ_TIMING.swingDiv, 1, 1024),
+  quantize: timingInt(raw.quantize, DEFAULT_SEQ_TIMING.quantize, 0, 16),
+})
+
+export interface NormalizedSeqTimingReply {
+  readonly ok: boolean
+  readonly error: string | null
+  readonly timing: SeqTiming
+}
+
+export const normalizeSeqTimingReply = (raw: RawSeqTiming): NormalizedSeqTimingReply => ({
+  ok: raw.ok !== false,
+  error: raw.error ?? null,
+  timing: normalizeSeqTiming(raw),
+})
+
 export interface NormalizedSnapReply {
   readonly ok: boolean
   readonly error: string | null
@@ -519,5 +761,110 @@ export const normalizeRouteRule = (raw: RawRouteRule): RouteRule => ({
 })
 
 export const normalizeRoutes = (raw: RawRoutes): RouteRule[] => (raw.routes ?? []).map(normalizeRouteRule)
+
+// ---------------------------------------------------------------------------
+// Setlist
+
+/** `dir/name.zss` -> `name`: the label a snapshot item falls back to. */
+const snapshotLabel = (snapshot: string): string => {
+  const base = (snapshot.split("/").pop() ?? snapshot).trim()
+  const stem = base.toLowerCase().endsWith(".zss") ? base.slice(0, -4).trim() : base
+  return stem === "" ? base : stem
+}
+
+export const normalizeSetlistItem = (raw: RawSetlistItem): SetlistItem | null => {
+  const id = (raw.id ?? "").trim()
+  const snapshot = (raw.snapshot ?? "").trim()
+  if (id === "" || snapshot === "") return null
+  const kind: SetlistKind = raw.kind === "zs3" ? "zs3" : "snapshot"
+  const zs3Id = kind === "zs3" ? (raw.zs3Id ?? "").trim() : ""
+  // A ZS3 item without its ZS3 id cannot be loaded; drop it like the server does.
+  if (kind === "zs3" && zs3Id === "") return null
+  const rawTitle = (raw.title ?? "").trim()
+  const title =
+    rawTitle !== ""
+      ? rawTitle
+      : kind === "zs3"
+        ? zs3Id
+        : snapshotLabel(snapshot)
+  return {
+    id,
+    kind,
+    snapshot,
+    title,
+    zs3Id: kind === "zs3" ? zs3Id : null,
+  }
+}
+
+export const normalizeSetlistAvailable = (
+  raw: RawSetlistAvailable | null | undefined,
+): SetlistAvailable => ({
+  snapshots: [...(raw?.snapshots ?? [])],
+  current: raw?.current ?? null,
+  zs3: (raw?.zs3 ?? []).map((z, i) => ({
+    id: z.id ?? `zs3:${i}`,
+    title: z.title ?? "",
+    index: Number.isFinite(z.index) ? Math.round(z.index ?? i) : i,
+  })),
+})
+
+export interface NormalizedSetlistReply {
+  readonly ok: boolean
+  readonly error: string | null
+  readonly view: SetlistView
+  readonly item: SetlistItem | null
+  readonly changed: boolean | null
+}
+
+export const normalizeSetlistReply = (raw: RawSetlistReply): NormalizedSetlistReply => {
+  const items: SetlistItem[] = []
+  for (const rawItem of raw.items ?? []) {
+    const item = normalizeSetlistItem(rawItem)
+    if (item !== null && !items.some((existing) => existing.id === item.id)) items.push(item)
+  }
+  const activeId =
+    typeof raw.activeId === "string" && items.some((item) => item.id === raw.activeId)
+      ? raw.activeId
+      : null
+  return {
+    ok: raw.ok !== false,
+    error: raw.error ?? null,
+    view: { items, activeId, available: normalizeSetlistAvailable(raw.available) },
+    item: raw.item === null || raw.item === undefined ? null : normalizeSetlistItem(raw.item),
+    changed: raw.changed ?? null,
+  }
+}
+
+/** Unknown or missing check levels are surfaced as `warn`, never silently `ok`. */
+export const normalizeHealthLevel = (raw: string | null | undefined): HealthLevel =>
+  raw === "ok" || raw === "warn" || raw === "fail" ? raw : "warn"
+
+export const normalizeHealth = (raw: RawHealth): HealthReport => {
+  const checks: HealthCheck[] = (raw.checks ?? []).map((c, i) => {
+    const rawId = (c.id ?? "").trim()
+    const id = rawId !== "" ? rawId : `check-${i}`
+    const rawLabel = (c.label ?? "").trim()
+    return {
+      id,
+      label: rawLabel !== "" ? rawLabel : id,
+      level: normalizeHealthLevel(c.level),
+      detail: c.detail ?? "",
+    }
+  })
+  const failed = checks.filter((c) => c.level === "fail").length
+  const warned = checks.filter((c) => c.level === "warn").length
+  const ok = raw.ok === false ? false : failed === 0
+  const rawSummary = (raw.summary ?? "").trim()
+  const summary =
+    rawSummary !== ""
+      ? rawSummary
+      : failed > 0
+        ? `${failed} check${failed === 1 ? "" : "s"} failed`
+        : warned > 0
+          ? `ok with ${warned} warning${warned === 1 ? "" : "s"}`
+          : "all systems ok"
+  const ts = typeof raw.ts === "number" && Number.isFinite(raw.ts) ? Math.round(raw.ts) : 0
+  return { ok, summary, ts, checks }
+}
 
 export const EMPTY_LP_STATE = EMPTY_LP

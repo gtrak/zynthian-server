@@ -25,7 +25,7 @@ export type ScaleName = typeof ScaleName.Type
 
 export const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] as const
 
-export const PadMode = Schema.Literals(["stepper", "notes", "roll"])
+export const PadMode = Schema.Literals(["stepper", "notes", "roll", "setlist"])
 export type PadMode = typeof PadMode.Type
 export const PadModeValues = PadMode.literals
 export const MixFn = Schema.Literals(["none", "volume", "pan", "sendA", "sendB", "stop", "mute", "solo", "arm"])
@@ -47,7 +47,7 @@ export const MonitorMode = Schema.Literals(["auto", "low", "balanced", "safe"])
 export type MonitorMode = typeof MonitorMode.Type
 export const SheetKind = Schema.Literals(["decks", "monitor", "lphelp"])
 export type SheetKind = typeof SheetKind.Type
-export const MorePage = Schema.Literals(["snapshots", "screen", "devices", "about"])
+export const MorePage = Schema.Literals(["setlist", "snapshots", "screen", "devices", "about"])
 export type MorePage = typeof MorePage.Type
 export const SnapshotBusy = Schema.Literals(["idle", "saving", "loading", "zs3_saving", "zs3_loading", "stepping"])
 export type SnapshotBusy = typeof SnapshotBusy.Type
@@ -70,6 +70,36 @@ export const StatusState = Schema.Struct({ text: Schema.String, tone: StatusTone
 export type StatusState = typeof StatusState.Type
 export const Viewport = Schema.Struct({ width: Schema.Number, height: Schema.Number })
 export type Viewport = typeof Viewport.Type
+
+// ---------------------------------------------------------------------------
+// Health / diagnostics
+
+export const HealthLevel = Schema.Literals(["ok", "warn", "fail"])
+export type HealthLevel = typeof HealthLevel.Type
+
+export const HealthCheck = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  level: HealthLevel,
+  detail: Schema.String,
+})
+export type HealthCheck = typeof HealthCheck.Type
+
+export const HealthReport = Schema.Struct({
+  ok: Schema.Boolean,
+  summary: Schema.String,
+  ts: Schema.Int,
+  checks: Schema.Array(HealthCheck),
+})
+export type HealthReport = typeof HealthReport.Type
+
+export const HealthState = UiSchema.TaggedEnum({
+  Idle: {},
+  Loading: {},
+  Ready: { report: HealthReport },
+  Failed: { message: Schema.String },
+})
+export type HealthState = typeof HealthState.Type
 
 // ---------------------------------------------------------------------------
 // Zynthian / server data (canonical shape; raw API payloads are normalized)
@@ -216,6 +246,12 @@ export const LpDeckState = Schema.Struct({
 })
 export type LpDeckState = typeof LpDeckState.Type
 
+export const LpSetlistItem = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+})
+export type LpSetlistItem = typeof LpSetlistItem.Type
+
 export const LpState = Schema.Struct({
   ok: Schema.Boolean,
   padMode: PadMode,
@@ -234,6 +270,9 @@ export const LpState = Schema.Struct({
   decks: Schema.Array(LpDeckState),
   leds: LpLeds,
   programmer: Schema.Boolean,
+  setlistPage: Schema.Int,
+  setlistActiveId: Schema.NullOr(Schema.String),
+  setlistItems: Schema.Array(LpSetlistItem),
 })
 export type LpState = typeof LpState.Type
 
@@ -255,6 +294,9 @@ export const EMPTY_LP: LpState = {
   decks: [],
   leds: { grid: [], top: [], right: [] },
   programmer: false,
+  setlistPage: 0,
+  setlistActiveId: null,
+  setlistItems: [],
 }
 
 // ---------------------------------------------------------------------------
@@ -316,6 +358,69 @@ export const SeqPlayhead = Schema.Struct({
 })
 export type SeqPlayhead = typeof SeqPlayhead.Type
 
+export const SeqSceneSummary = Schema.Struct({
+  index: Schema.Int,
+  name: Schema.String,
+  playing: Schema.Boolean,
+})
+export type SeqSceneSummary = typeof SeqSceneSummary.Type
+
+export const SeqScenesView = Schema.Struct({
+  scenes: Schema.Array(SeqSceneSummary),
+  active: Schema.Int,
+})
+export type SeqScenesView = typeof SeqScenesView.Type
+
+export const SeqTiming = Schema.Struct({
+  metronomeMode: Schema.Int,
+  metronomeVolume: Schema.Number,
+  swingAmount: Schema.Number,
+  swingDiv: Schema.Int,
+  quantize: Schema.Int,
+})
+export type SeqTiming = typeof SeqTiming.Type
+
+export const DEFAULT_SEQ_TIMING: SeqTiming = {
+  metronomeMode: 0,
+  metronomeVolume: 1,
+  swingAmount: 0,
+  swingDiv: 4,
+  quantize: 0,
+}
+
+export const SeqTimingField = Schema.Literals([
+  "metronomeMode",
+  "metronomeVolume",
+  "swingAmount",
+  "swingDiv",
+  "quantize",
+])
+export type SeqTimingField = typeof SeqTimingField.Type
+
+export const SeqTimingDrafts = Schema.Struct({
+  metronomeMode: Schema.NullOr(Schema.String),
+  metronomeVolume: Schema.NullOr(Schema.String),
+  swingAmount: Schema.NullOr(Schema.String),
+  swingDiv: Schema.NullOr(Schema.String),
+  quantize: Schema.NullOr(Schema.String),
+})
+export type SeqTimingDrafts = typeof SeqTimingDrafts.Type
+
+export const EMPTY_SEQ_TIMING_DRAFTS: SeqTimingDrafts = {
+  metronomeMode: null,
+  metronomeVolume: null,
+  swingAmount: null,
+  swingDiv: null,
+  quantize: null,
+}
+
+export const SeqSceneDialog = UiSchema.TaggedEnum({
+  None: {},
+  Rename: { index: Schema.Int, value: Schema.String, error: Schema.NullOr(Schema.String) },
+  ConfirmRemove: { index: Schema.Int },
+})
+export type SeqSceneDialog = typeof SeqSceneDialog.Type
+
 export const SeqStepNotes = Schema.Struct({ step: Schema.Int, notes: Schema.Array(Schema.Int) })
 export type SeqStepNotes = typeof SeqStepNotes.Type
 export const SeqLane = Schema.Struct({
@@ -333,6 +438,7 @@ export type SeqNotePref = typeof SeqNotePref.Type
 
 export const SeqModel = Schema.Struct({
   loaded: Schema.Boolean,
+  phrase: Schema.Int,
   error: Schema.NullOr(Schema.String),
   tempo: Schema.Number,
   tempoDraft: Schema.NullOr(Schema.String),
@@ -345,11 +451,20 @@ export const SeqModel = Schema.Struct({
   playSteps: Schema.Array(SeqPlayStep),
   notePrefs: Schema.Array(SeqNotePref),
   pending: Schema.Int,
+  scenes: Schema.Array(SeqSceneSummary),
+  scenesLoaded: Schema.Boolean,
+  scenesBusy: Schema.Boolean,
+  sceneError: Schema.NullOr(Schema.String),
+  sceneNotice: Schema.NullOr(Schema.String),
+  timing: SeqTiming,
+  timingLoaded: Schema.Boolean,
+  timingDrafts: SeqTimingDrafts,
 })
 export type SeqModel = typeof SeqModel.Type
 
 export const EMPTY_SEQ: SeqModel = {
   loaded: false,
+  phrase: 0,
   error: null,
   tempo: 120,
   tempoDraft: null,
@@ -362,6 +477,14 @@ export const EMPTY_SEQ: SeqModel = {
   playSteps: [],
   notePrefs: [],
   pending: 0,
+  scenes: [],
+  scenesLoaded: false,
+  scenesBusy: false,
+  sceneError: null,
+  sceneNotice: null,
+  timing: DEFAULT_SEQ_TIMING,
+  timingLoaded: false,
+  timingDrafts: EMPTY_SEQ_TIMING_DRAFTS,
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +532,56 @@ export const SnapshotPanelState = UiSchema.TaggedEnum({
 export type SnapshotPanelState = typeof SnapshotPanelState.Type
 
 // ---------------------------------------------------------------------------
+// Setlist (persistent performance order of snapshots and ZS3 sections)
+
+export const SetlistKind = Schema.Literals(["snapshot", "zs3"])
+export type SetlistKind = typeof SetlistKind.Type
+
+export const SetlistItem = Schema.Struct({
+  id: Schema.String,
+  kind: SetlistKind,
+  snapshot: Schema.String,
+  title: Schema.String,
+  zs3Id: Schema.NullOr(Schema.String),
+})
+export type SetlistItem = typeof SetlistItem.Type
+
+/** What a setlist item can be picked from: the box's snapshot/ZS3 catalogue. */
+export const SetlistAvailable = Schema.Struct({
+  snapshots: Schema.Array(Schema.String),
+  current: Schema.NullOr(Schema.String),
+  zs3: Schema.Array(Zs3),
+})
+export type SetlistAvailable = typeof SetlistAvailable.Type
+
+export const EMPTY_SETLIST_AVAILABLE: SetlistAvailable = { snapshots: [], current: null, zs3: [] }
+
+export const SetlistView = Schema.Struct({
+  items: Schema.Array(SetlistItem),
+  activeId: Schema.NullOr(Schema.String),
+  available: SetlistAvailable,
+})
+export type SetlistView = typeof SetlistView.Type
+
+export const SetlistPanelState = UiSchema.TaggedEnum({
+  Closed: {},
+  Loading: {},
+  Failed: { message: Schema.String },
+  Ready: {
+    view: SetlistView,
+    busy: Schema.Boolean,
+    error: Schema.NullOr(Schema.String),
+    notice: Schema.NullOr(Schema.String),
+    /** Picked snapshot name; empty = default (the current snapshot). */
+    snapshotChoice: Schema.String,
+    /** Picked ZS3 id; empty = default (the first ZS3 of the current snapshot). */
+    zs3Choice: Schema.String,
+  },
+})
+export type SetlistPanelState = typeof SetlistPanelState.Type
+export type SetlistReadyState = Extract<SetlistPanelState, { readonly _tag: "Ready" }>
+
+// ---------------------------------------------------------------------------
 // Audio monitor / outputs
 
 export const PcmStats = Schema.Struct({
@@ -448,6 +621,7 @@ export const Route = UiSchema.TaggedEnum({
   Seq: {},
   Mix: {},
   MoreRoot: {},
+  MoreSetlist: {},
   MoreSnapshots: {},
   MoreScreen: {},
   MoreDevices: {},
@@ -633,10 +807,17 @@ export const AppModel = Schema.Struct({
   engineCatalog: EngineCatalogState,
   sound: SoundState,
   snapshot: SnapshotPanelState,
+  setlist: SetlistPanelState,
+  setlistOpen: Schema.Boolean,
+  health: HealthState,
+  healthOpen: Schema.Boolean,
   routes: RoutesState,
   routeDrafts: Schema.Array(RouteDraft),
   lp: LpState,
   seq: SeqModel,
+  seqScene: Schema.Int,
+  seqSceneDialog: SeqSceneDialog,
+  seqTimingOpen: Schema.Boolean,
   monitorState: MonitorState,
   monitorMode: MonitorMode,
   monitorSink: Schema.String,
@@ -723,10 +904,17 @@ export const EMPTY_MODEL = (props: InitialProps): AppModel => ({
     fx: { add: { _tag: "Closed" }, busy: false, error: null, pendingRemove: null },
   },
   snapshot: { _tag: "Closed" },
+  setlist: { _tag: "Closed" },
+  setlistOpen: false,
+  health: { _tag: "Idle" },
+  healthOpen: false,
   routes: { _tag: "Idle" },
   routeDrafts: [],
   lp: EMPTY_LP,
   seq: EMPTY_SEQ,
+  seqScene: 0,
+  seqSceneDialog: { _tag: "None" },
+  seqTimingOpen: false,
   monitorState: { _tag: "Off" },
   monitorMode: props.monitorMode,
   monitorSink: props.monitorSink,

@@ -22,6 +22,7 @@ import {
   isPlayheadCell,
   padHint,
   padsHeaderText,
+  setlistSlotIndex,
 } from "../core/launchpad.js"
 
 type MountEvent =
@@ -155,6 +156,9 @@ const drawPads = (ctx: CanvasRenderingContext2D, w: number, h: number, scene: Su
       if (mode === "roll" || mode === "notes") {
         if (mode === "notes") fill = i % 8 === 0 ? "#1b2334" : "#141a25"
         else fill = isWhite(lp.rollBase + row) ? "#1a2130" : "#12171f"
+      } else if (mode === "setlist") {
+        const item = lp.setlistItems[setlistSlotIndex(lp, i)]
+        fill = item !== undefined ? "#121a28" : "#0d1119"
       } else {
         fill = ds[col] !== undefined ? "#121a28" : "#0d1119"
       }
@@ -177,7 +181,15 @@ const drawPads = (ctx: CanvasRenderingContext2D, w: number, h: number, scene: Su
       ctx.strokeStyle = "rgba(255,255,255,.18)"
       ctx.stroke()
     }
-    if (mode === "roll" && fn === "none" && col === 0) {
+    if (mode === "setlist") {
+      const item = lp.setlistItems[setlistSlotIndex(lp, i)]
+      if (item !== undefined) {
+        ctx.fillStyle = bright ? "#07171a" : "#8a94a6"
+        ctx.font = `${Math.max(7, Math.round(p * 0.2))}px system-ui`
+        const label = item.title.length > 6 ? `${item.title.slice(0, 5)}…` : item.title
+        ctx.fillText(label, x + 3, y + size - 4)
+      }
+    } else if (mode === "roll" && fn === "none" && col === 0) {
       const pitch = Math.min(127, lp.rollBase + row)
       ctx.fillStyle = pal ? "#07171a" : "#5b6577"
       ctx.font = `${Math.max(8, Math.round(p * 0.24))}px system-ui`
@@ -197,7 +209,7 @@ const drawPads = (ctx: CanvasRenderingContext2D, w: number, h: number, scene: Su
     }
   }
 
-  if (fn === "none" && mode !== "notes") {
+  if (fn === "none" && (mode === "stepper" || mode === "roll")) {
     ctx.fillStyle = "#4f5a6d"
     ctx.font = "9px system-ui"
     ctx.textAlign = "right"

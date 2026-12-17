@@ -13,11 +13,14 @@ use topcoat::{
     view::{View, view},
 };
 
+mod health_api;
 mod jack;
 mod launchpad;
 mod midi;
 mod seq_api;
 mod seq_rpc;
+mod seq_scenes;
+mod setlist_api;
 mod snapshot_api;
 mod tls;
 mod vnc;
@@ -53,6 +56,9 @@ pub struct AppState {
     pub audio_listeners: AtomicUsize,
     pub tap_tx: tokio::sync::broadcast::Sender<jack::TapEvent>,
     pub routes: std::sync::Mutex<Vec<RouteRule>>,
+    /// Serializes setlist file read-modify-write cycles; never held across a
+    /// ctrldev round trip (the restore can take up to 30 s).
+    pub setlist: tokio::sync::Mutex<()>,
 }
 
 const ROUTES_FILE: &str = "/zynthian/zynthian-my-data/webui-routes.json";
@@ -246,7 +252,12 @@ async fn main() {
         audio_listeners: AtomicUsize::new(0),
         tap_tx: tap_tx.clone(),
         routes: std::sync::Mutex::new(initial_routes),
+        setlist: tokio::sync::Mutex::new(()),
     });
+    // Late attach: the Launchpad task is spawned before `AppState` exists and
+    // keeps only a `Weak` reference (see `launchpad::LpHandle::attach`), so
+    // setlist loads reuse `setlist_api` without a circular ownership cycle.
+    state.lp.attach(&state);
 
     // Pump captured audio from the RT queue into the broadcast channel.
     tokio::spawn({
@@ -508,6 +519,7 @@ async fn home(cx: &Cx) -> Result<impl View> {
                     <header id="topbar">
                         <span class="brand">"zynthian"</span>
                         <span id="status" class="status">"connecting…"</span>
+                        <button id="health-btn" class="btn" type="button" title="system health">"health"</button>
                         <span id="inputs" class="inputs"></span>
                         <span class="spacer"></span>
                         <select id="outdev" class="btn" title="monitor output device" style="display:none"></select>
@@ -522,6 +534,7 @@ async fn home(cx: &Cx) -> Result<impl View> {
                         <button id="mixer-btn" class="btn" title="mixer">"mixer"</button>
                         <button id="seq-btn" class="btn" title="step sequencer">"steps"</button>
                         <button id="snap-btn" class="btn" title="snapshots and ZS3">"snapshots"</button>
+                        <button id="setlist-btn" class="btn" title="performance setlist">"setlist"</button>
                         <button id="screen-btn" class="btn" title="zynthian UI over VNC">"screen"</button>
                         <button id="fullscreen-btn" class="btn" title="Toggle fullscreen" aria-label="Toggle fullscreen">"⛶"</button>
                         <button id="panic" class="btn danger" title="all notes off">"panic"</button>
@@ -606,6 +619,8 @@ async fn home(cx: &Cx) -> Result<impl View> {
                     <div id="mixer-overlay" class="overlay hidden"></div>
                     <div id="browser-overlay" class="overlay hidden"></div>
                     <div id="snap-overlay" class="overlay hidden"></div>
+                    <div id="setlist-overlay" class="overlay hidden"></div>
+                    <div id="health-overlay" class="overlay hidden"></div>
                 </div>
                 <script type="module" src="/app.js"></script>
             </body>
@@ -655,12 +670,22 @@ async fn ws_audio(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
 // Server -> browser (binary):
 //   0x10 <dev:u8> <midi...>   tapped hardware input
 
+fn release_tracked_notes(bridge: &Arc<jack::JackBridge>, notes: &mut midi::ActiveNotes) {
+    if notes.is_empty() {
+        return;
+    }
+    for msg in notes.drain_release() {
+        bridge.send_synth(&msg);
+    }
+}
+
 #[route(GET "/ws/midi")]
 async fn ws_midi(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
     upgrade.on_upgrade(move |mut socket| async move {
         let bridge = state.bridge.clone();
         let mut taps = state.tap_tx.subscribe();
+        let mut notes = midi::ActiveNotes::new();
         loop {
             tokio::select! {
                 incoming = socket.recv() => {
@@ -668,15 +693,25 @@ async fn ws_midi(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
                         Some(Ok(Message::Binary(data))) => {
                             if data.is_empty() { continue; }
                             match data[0] {
-                                0x01 => { bridge.send_synth(&data[1..]); }
+                                0x01 => {
+                                    let payload = &data[1..];
+                                    notes.observe(payload);
+                                    bridge.send_synth(payload);
+                                }
                                 0x02 => { bridge.send_dev(&data[1..]); }
-                                0x03 => panic_all(&bridge),
+                                0x03 => {
+                                    release_tracked_notes(&bridge, &mut notes);
+                                    panic_all(&bridge);
+                                }
                                 0x04 => { bridge.send_dev_sysex(&data[1..]); }
                                 _ => {}
                             }
                         }
                         Some(Ok(Message::Text(t))) => {
-                            if t.contains("panic") { panic_all(&bridge); }
+                            if t.contains("panic") {
+                                release_tracked_notes(&bridge, &mut notes);
+                                panic_all(&bridge);
+                            }
                         }
                         Some(Ok(_)) => {}
                         _ => break,
@@ -689,7 +724,7 @@ async fn ws_midi(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
                         msg.push(ev.dev);
                         msg.extend_from_slice(ev.pkt.as_slice());
                         if socket.send(Message::binary(msg)).await.is_err() {
-                            return;
+                            break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -697,6 +732,9 @@ async fn ws_midi(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
                 },
             }
         }
+        // Every exit path (close, error, failed send) releases tracked notes
+        // before the blanket panic, so no browser note can stick.
+        release_tracked_notes(&bridge, &mut notes);
         panic_all(&bridge);
     })
 }
@@ -707,6 +745,29 @@ fn panic_all(bridge: &Arc<jack::JackBridge>) {
         bridge.send_synth(&[0xB0 | ch, 120, 0]); // all sound off
         bridge.send_dev(&[0xB0 | ch, 123, 0]);
     }
+}
+
+/// Send CC 123/120 on one deck channel (used when a route stops feeding it).
+fn panic_channel(bridge: &Arc<jack::JackBridge>, chan: u8) {
+    let chan = chan & 0x0F;
+    bridge.send_synth(&[0xB0 | chan, 123, 0]); // all notes off
+    bridge.send_synth(&[0xB0 | chan, 120, 0]); // all sound off
+}
+
+/// Existing rules on `dev` whose deck channel disappears or changes when the
+/// rule is replaced by `new_chan` (`None` = rule removed / pass-through).
+fn old_route_channels(rules: &[RouteRule], dev: u8, new_chan: Option<i32>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for rule in rules.iter().filter(|r| r.dev == dev) {
+        if !(0..=15).contains(&rule.chan) || new_chan == Some(rule.chan) {
+            continue;
+        }
+        let chan = rule.chan as u8;
+        if !out.contains(&chan) {
+            out.push(chan);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -727,7 +788,7 @@ async fn ws_vnc(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
 // snapshot to ZSTATE_FILE after every command; commands go out as SysEx on our
 // virtual MIDI device.
 
-const ZSTATE_FILE: &str = "/tmp/zynthian-webui/state.json";
+pub(crate) const ZSTATE_FILE: &str = "/tmp/zynthian-webui/state.json";
 const DECKS_FILE: &str = "/zynthian/zynthian-my-data/webui-decks.json";
 
 pub(crate) fn read_zynthian_state() -> serde_json::Value {
@@ -1001,29 +1062,44 @@ async fn api_routes_set(
     topcoat::router::content::Json(req): topcoat::router::content::Json<RouteReq>,
 ) -> Result<topcoat::router::content::Json<serde_json::Value>> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
-    let out = {
-        let mut rules = state.routes.lock().unwrap();
+    // Resolve the stable device label before taking the rules lock (JACK port
+    // queries block and must not run under our state mutex).
+    let device_label = if !req.clear && req.chan.is_some() {
+        let devices = midi::devices(&state.bridge);
+        devices
+            .iter()
+            .find(|d| d.index == u32::from(req.dev))
+            .map(|d| d.name.clone())
+    } else {
+        None
+    };
+    let (out, panic_chans) = {
+        let mut rules = state.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let new_chan = if req.clear { None } else { req.chan };
+        let panic_chans = if req.clear || req.chan.is_some() {
+            old_route_channels(&rules, req.dev, new_chan)
+        } else {
+            Vec::new()
+        };
         if req.clear {
             rules.retain(|r| r.dev != req.dev);
         } else if let Some(chan) = req.chan {
             rules.retain(|r| r.dev != req.dev);
-            let devices = midi::devices(&state.bridge);
-            let device = devices
-                .iter()
-                .find(|d| d.index == u32::from(req.dev))
-                .map(|d| d.name.clone());
             rules.push(RouteRule {
                 dev: req.dev,
                 lo: req.lo.unwrap_or(0),
                 hi: req.hi.unwrap_or(127),
                 chan,
-                device,
+                device: device_label,
             });
         }
         save_routes(&rules);
         state.bridge.set_rt_routes(rt_route_table(&rules));
-        rules.clone()
+        (rules.clone(), panic_chans)
     };
+    for chan in panic_chans {
+        panic_channel(&state.bridge, chan);
+    }
     reapply_device_routes(&state).await;
     Ok(topcoat::router::content::Json(serde_json::json!({ "routes": out })))
 }
@@ -1045,6 +1121,24 @@ async fn api_lp_action(
 ) -> Result<topcoat::router::content::Json<serde_json::Value>> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
     Ok(topcoat::router::content::Json(state.lp.action(action).await))
+}
+
+// ---------------------------------------------------------------------------
+// Health / panic API
+
+#[route(GET "/api/health")]
+async fn api_health(cx: &Cx) -> Result<topcoat::router::content::Json<serde_json::Value>> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(topcoat::router::content::Json(
+        health_api::report_json(&state).await,
+    ))
+}
+
+#[route(POST "/api/panic")]
+async fn api_panic(cx: &Cx) -> Result<topcoat::router::content::Json<serde_json::Value>> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    panic_all(&state.bridge);
+    Ok(topcoat::router::content::Json(serde_json::json!({ "ok": true })))
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,9 +1166,9 @@ async fn api_state(cx: &Cx) -> Result<topcoat::router::content::Json<serde_json:
 // ---------------------------------------------------------------------------
 // Sequencer API: engine-backed view + edits over the zynthian-bridge RPC.
 //
-// Deck -> engine mapping (scene 0 / phrase 0 / sequence = midi_chan / track 0 /
-// position 0), request bodies and response shapes are documented in
-// `seq_api.rs` and `seq_rpc.rs`.
+// Deck -> engine mapping (scene 0 / phrase = scene row / sequence = midi_chan /
+// track 0 / position 0); request bodies, scene metadata and response shapes are
+// documented in `seq_api.rs`, `seq_scenes.rs`, `seq_rpc.rs` and `docs/API.md`.
 
 type JsonReply = (StatusCode, Json<serde_json::Value>);
 
@@ -1136,6 +1230,54 @@ async fn api_zs3_prev(cx: &Cx) -> Result<JsonReply> {
     Ok(snapshot_api::reply(snapshot_api::zs3_step(&state, false).await))
 }
 
+// Setlist: ordered snapshots/ZS3 for performance recall, persisted in
+// `/zynthian/zynthian-my-data/webui-setlist.json`.  Request/response shapes,
+// persistence rules and error mapping are documented in `setlist_api.rs`.
+// POST bodies are read as text so malformed JSON answers a JSON 400 instead of
+// the extractor's plain-text rejection.
+
+#[route(GET "/api/setlist")]
+async fn api_setlist(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(setlist_api::reply(setlist_api::get(&state).await))
+}
+
+#[route(POST "/api/setlist/add")]
+async fn api_setlist_add(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(setlist_api::reply(setlist_api::add(&state, &body).await))
+}
+
+#[route(POST "/api/setlist/remove")]
+async fn api_setlist_remove(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(setlist_api::reply(setlist_api::remove(&state, &body).await))
+}
+
+#[route(POST "/api/setlist/move")]
+async fn api_setlist_move(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(setlist_api::reply(setlist_api::move_entry(&state, &body).await))
+}
+
+#[route(POST "/api/setlist/load")]
+async fn api_setlist_load(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(setlist_api::reply(setlist_api::load(&state, &body).await))
+}
+
+#[route(POST "/api/setlist/next")]
+async fn api_setlist_next(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(setlist_api::reply(setlist_api::step(&state, true).await))
+}
+
+#[route(POST "/api/setlist/prev")]
+async fn api_setlist_prev(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(setlist_api::reply(setlist_api::step(&state, false).await))
+}
+
 #[route(GET "/api/seq/state")]
 async fn api_seq_state(cx: &Cx) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
@@ -1145,7 +1287,13 @@ async fn api_seq_state(cx: &Cx) -> Result<JsonReply> {
 #[route(GET "/api/seq/playhead")]
 async fn api_seq_playhead(cx: &Cx) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
-    Ok(seq_api::reply(seq_api::playhead(&state.seq).await))
+    let query = topcoat::router::request::uri(cx).query();
+    let result = match seq_api::parse_phrase_query(query) {
+        Ok(None) => seq_api::playhead(&state.seq).await,
+        Ok(Some(phrase)) => seq_api::playhead_for_phrase(&state.seq, phrase).await,
+        Err(err) => Err(err),
+    };
+    Ok(seq_api::reply(result))
 }
 
 #[route(POST "/api/seq/tempo")]
@@ -1176,4 +1324,113 @@ async fn api_seq_clear(cx: &Cx, Json(req): Json<seq_api::ClearReq>) -> Result<Js
 async fn api_seq_length(cx: &Cx, Json(req): Json<seq_api::LengthReq>) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
     Ok(seq_api::reply(seq_api::length(&state.seq, &req).await))
+}
+
+// Scenes (phrase rows): CRUD, launch/stop, undo/redo and timing controls.
+// Request/response shapes and engine semantics are documented in
+// `seq_scenes.rs`, `seq_api.rs` and `docs/API.md`.
+
+#[route(GET "/api/seq/scenes")]
+async fn api_seq_scenes(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_scenes::scenes(&state.seq).await))
+}
+
+topcoat::router::path_param!(index);
+
+#[route(GET "/api/seq/scene/{index}")]
+async fn api_seq_scene(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    let result = match seq_scenes::parse_index_str(index(cx)) {
+        Ok(index) => seq_scenes::scene_state(&state.seq, index).await,
+        Err(err) => Err(err),
+    };
+    Ok(seq_api::reply(result))
+}
+
+#[route(POST "/api/seq/scene/add")]
+async fn api_seq_scene_add(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_scenes::add(&state.seq, &body).await))
+}
+
+#[route(POST "/api/seq/scene/duplicate")]
+async fn api_seq_scene_duplicate(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_scenes::duplicate(&state.seq, &body).await))
+}
+
+#[route(POST "/api/seq/scene/remove")]
+async fn api_seq_scene_remove(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_scenes::remove(&state.seq, &body).await))
+}
+
+#[route(POST "/api/seq/scene/rename")]
+async fn api_seq_scene_rename(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_scenes::rename(&state.seq, &body).await))
+}
+
+#[route(POST "/api/seq/scene/play")]
+async fn api_seq_scene_play(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_scenes::play(&state.seq, &body).await))
+}
+
+#[route(POST "/api/seq/scene/stop")]
+async fn api_seq_scene_stop(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_scenes::stop(&state.seq).await))
+}
+
+#[route(POST "/api/seq/undo")]
+async fn api_seq_undo(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_api::undo(&state.seq, &body).await))
+}
+
+#[route(POST "/api/seq/redo")]
+async fn api_seq_redo(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_api::redo(&state.seq, &body).await))
+}
+
+#[route(GET "/api/seq/timing")]
+async fn api_seq_timing(cx: &Cx) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_api::timing(&state.seq).await))
+}
+
+#[route(POST "/api/seq/timing")]
+async fn api_seq_set_timing(cx: &Cx, body: String) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_api::set_timing(&state.seq, &body).await))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(dev: u8, chan: i32) -> RouteRule {
+        RouteRule {
+            dev,
+            lo: 0,
+            hi: 127,
+            chan,
+            device: None,
+        }
+    }
+
+    #[test]
+    fn old_route_channels_cover_removed_and_changed_deck_rules() {
+        let rules = vec![rule(1, 2)];
+        assert_eq!(old_route_channels(&rules, 1, Some(2)), Vec::<u8>::new());
+        assert_eq!(old_route_channels(&rules, 1, Some(3)), vec![2]);
+        assert_eq!(old_route_channels(&rules, 1, None), vec![2]);
+        assert_eq!(old_route_channels(&rules, 2, None), Vec::<u8>::new());
+        // Pass-through rules (chan -1) never owned a deck channel.
+        let passthrough = vec![rule(1, -1)];
+        assert_eq!(old_route_channels(&passthrough, 1, Some(3)), Vec::<u8>::new());
+    }
 }

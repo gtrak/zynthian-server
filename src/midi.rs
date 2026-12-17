@@ -11,6 +11,7 @@
 //! (not `amidi -l` positional order: after a replug or with several USB
 //! devices, that order can differ from JACK's playback/capture numbering).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -30,6 +31,26 @@ pub struct MidiDevice {
     pub connected_to: Vec<String>,
 }
 
+/// True when `s` contains a standalone ALSA/JACK direction marker (`IN` or
+/// `OUT`, any case).
+fn has_direction_marker(s: &str) -> bool {
+    s.split_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("in") || tok.eq_ignore_ascii_case("out"))
+}
+
+/// Cut `s` at the first standalone direction marker (`IN`/`OUT`, any case),
+/// dropping any trailing device index (`... IN 1`, `... OUT 1`, `... Out`).
+fn strip_direction(s: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for tok in s.split_whitespace() {
+        if tok.eq_ignore_ascii_case("in") || tok.eq_ignore_ascii_case("out") {
+            break;
+        }
+        kept.push(tok);
+    }
+    kept.join(" ")
+}
+
 /// Turn JACK's two aliases for an ALSA rawmidi port into one short label.
 ///
 /// Typical values:
@@ -44,8 +65,7 @@ pub fn name_from_aliases(aliases: &[String], index: u32) -> String {
     if let Some(pretty) = aliases.iter().map(|s| s.trim()).find(|s| {
         !s.is_empty()
             && !s.contains('/')
-            && !s.contains(" IN ")
-            && !s.contains(" OUT ")
+            && !has_direction_marker(s)
             && !s.starts_with("USB:")
     }) {
         return pretty.to_string();
@@ -53,9 +73,8 @@ pub fn name_from_aliases(aliases: &[String], index: u32) -> String {
     if let Some(first) = aliases.first() {
         let s = first.trim();
         let s = s.strip_prefix("USB:").unwrap_or(s);
-        let s = s.split(" IN ").next().unwrap_or(s);
-        let s = s.split(" OUT ").next().unwrap_or(s);
-        let s = s.rsplit('/').next().unwrap_or(s).trim();
+        let s = strip_direction(s);
+        let s = s.rsplit('/').next().unwrap_or(s.as_str()).trim();
         if !s.is_empty() {
             return s.to_string();
         }
@@ -221,6 +240,98 @@ pub fn wire(bridge: &Arc<JackBridge>) -> Result<(), String> {
     Ok(())
 }
 
+/// Per-connection record of browser-played notes (`/ws/midi` `0x01` frames).
+///
+/// A browser socket can close while a key or touch is still down; the server
+/// then releases exactly the notes that connection left sounding (note-off per
+/// tracked note plus CC 123/120 on every used channel).
+#[derive(Debug, Default)]
+pub struct ActiveNotes {
+    channels: BTreeMap<u8, BTreeSet<u8>>,
+}
+
+impl ActiveNotes {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Track the channel messages in one `0x01` payload (note-on, note-on with
+    /// velocity 0, note-off; other channel messages are passed through).
+    pub fn observe(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            let status = bytes[i];
+            if status >= 0xF8 {
+                i += 1; // system realtime: single byte, interleavable
+                continue;
+            }
+            if status >= 0xF0 {
+                break; // sysex / system common: not note data
+            }
+            let kind = status & 0xF0;
+            let len = match kind {
+                0xC0 | 0xD0 => 2,
+                _ => 3,
+            };
+            if i + len > bytes.len() {
+                break;
+            }
+            let chan = status & 0x0F;
+            match kind {
+                0x90 => {
+                    let note = bytes[i + 1] & 0x7F;
+                    let velocity = bytes[i + 2] & 0x7F;
+                    if velocity == 0 {
+                        self.note_off(chan, note);
+                    } else {
+                        self.note_on(chan, note);
+                    }
+                }
+                0x80 => {
+                    let note = bytes[i + 1] & 0x7F;
+                    self.note_off(chan, note);
+                }
+                _ => {}
+            }
+            i += len;
+        }
+    }
+
+    fn note_on(&mut self, chan: u8, note: u8) {
+        self.channels.entry(chan & 0x0F).or_default().insert(note & 0x7F);
+    }
+
+    fn note_off(&mut self, chan: u8, note: u8) {
+        let chan = chan & 0x0F;
+        let note = note & 0x7F;
+        if let Some(notes) = self.channels.get_mut(&chan) {
+            notes.remove(&note);
+            if notes.is_empty() {
+                self.channels.remove(&chan);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.channels.is_empty()
+    }
+
+    /// Messages releasing every still-held note: note-off per tracked note,
+    /// then CC 123 (All Notes Off) and CC 120 (All Sound Off), in ascending
+    /// channel/note order.  Empties the tracker.
+    pub fn drain_release(&mut self) -> Vec<[u8; 3]> {
+        let mut out = Vec::new();
+        for (chan, notes) in std::mem::take(&mut self.channels) {
+            for note in notes {
+                out.push([0x80 | chan, note, 0]);
+            }
+            out.push([0xB0 | chan, 123, 0]);
+            out.push([0xB0 | chan, 120, 0]);
+        }
+        out
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -264,6 +375,47 @@ mod tests {
     }
 
     #[test]
+    fn active_notes_tracks_note_on_off_and_vel_zero() {
+        let mut notes = ActiveNotes::new();
+        notes.observe(&[0x90, 60, 100]); // ch0 note-on
+        notes.observe(&[0x91, 64, 90]); // ch1 note-on
+        notes.observe(&[0x90, 67, 100]);
+        notes.observe(&[0x90, 67, 0]); // note-on velocity 0 = note-off
+        notes.observe(&[0x81, 64, 0]); // note-off ch1
+        notes.observe(&[0xB0, 7, 100]); // CC: ignored
+        assert_eq!(
+            notes.drain_release(),
+            vec![
+                [0x80, 60, 0],
+                [0xB0, 123, 0],
+                [0xB0, 120, 0],
+            ]
+        );
+        assert!(notes.is_empty());
+        assert!(notes.drain_release().is_empty());
+    }
+
+    #[test]
+    fn active_notes_release_is_sorted_by_channel_and_note() {
+        let mut notes = ActiveNotes::new();
+        notes.observe(&[0x92, 70, 100]);
+        notes.observe(&[0x90, 48, 100]);
+        notes.observe(&[0x92, 60, 80]);
+        assert_eq!(
+            notes.drain_release(),
+            vec![
+                [0x80, 48, 0],
+                [0xB0, 123, 0],
+                [0xB0, 120, 0],
+                [0x82, 60, 0],
+                [0x82, 70, 0],
+                [0xB2, 123, 0],
+                [0xB2, 120, 0],
+            ]
+        );
+    }
+
+    #[test]
     fn launchpad_kind_detection() {
         assert_eq!(launchpad_kind("Launchpad X LPX DAW"), DeviceKind::LaunchpadX);
         assert_eq!(launchpad_kind("Launchpad"), DeviceKind::LaunchpadMk1);
@@ -289,6 +441,16 @@ mod tests {
         );
         assert_eq!(
             name_from_aliases(&["USB:1.1.4/Launchpad X LPX DAW Out".to_string()], 5),
+            "Launchpad X LPX DAW"
+        );
+        // Direction markers are case-insensitive and a trailing marker without
+        // a numeric index (`... Out`) is stripped too.
+        assert_eq!(
+            name_from_aliases(&["USB:1.1.4/LPK25 In 1".to_string()], 3),
+            "LPK25"
+        );
+        assert_eq!(
+            name_from_aliases(&["USB:1.1.4/Launchpad X LPX DAW OUT".to_string()], 5),
             "Launchpad X LPX DAW"
         );
         // No aliases at all -> deterministic fallback.

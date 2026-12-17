@@ -37,6 +37,20 @@ printf '  a2jmidid: %s\n' "$(systemctl is-active a2jmidid 2>/dev/null || echo n/
 echo "--- zynthian ui"
 ps -eo pid,etime,args | grep -E '[z]ynthian_ui|[z]ynthian\.sh' | sed 's/^/  /' | head -5
 printf '  zynthian.service: %s\n' "$(systemctl is-active zynthian.service 2>/dev/null || echo n/a)"
+autoc=/zynthian/zynthian-ui/zynautoconnect/zynthian_autoconnect.py
+if grep -q '^# >>> webui-xrun-guard: begin >>>$' "$autoc" 2>/dev/null &&
+  grep -q '^# <<< webui-xrun-guard <<<$' "$autoc" 2>/dev/null; then
+  printf '  xrun guard: installed\n'
+else
+  printf '  xrun guard: absent (run ops/upsert-zynthian-xrun-guard.sh)\n'
+fi
+zengine=/zynthian/zynthian-ui/zyngine/zynthian_engine_zynaddsubfx.py
+if grep -qE '^[[:space:]]*# >>> webui-zynaddsubfx-pty-drain: begin >>>$' "$zengine" 2>/dev/null &&
+  grep -qE '^[[:space:]]*# <<< webui-zynaddsubfx-pty-drain <<<$' "$zengine" 2>/dev/null; then
+  printf '  pty drain: installed\n'
+else
+  printf '  pty drain: absent (run ops/upsert-zynthian-xrun-guard.sh)\n'
+fi
 echo "--- zynthian-webui"
 printf '  service: %s\n' "$(systemctl is-active zynthian-webui.service 2>/dev/null || echo n/a)"
 printf '  ctrldev: %s\n' "$(ls /zynthian/zynthian-ui/zyngine/ctrldev_user/zynthian_ctrldev_webui.py 2>/dev/null >/dev/null && echo installed || echo missing)"

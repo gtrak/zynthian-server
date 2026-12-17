@@ -82,10 +82,12 @@ export const baseModel = (): AppModel => {
   }
 }
 
-export const seqStateFixture = (overrides: Partial<{ tempo: number; playing: boolean; step: number }> = {}) => ({
+export const seqStateFixture = (
+  overrides: Partial<{ tempo: number; playing: boolean; step: number; phrase: number }> = {},
+) => ({
   ok: true,
   scene: 0,
-  phrase: 0,
+  phrase: overrides.phrase ?? 0,
   tempo: overrides.tempo ?? 120,
   bpb: 4,
   beat: 0,
@@ -96,7 +98,7 @@ export const seqStateFixture = (overrides: Partial<{ tempo: number; playing: boo
     {
       chan: 0,
       scene: 0,
-      phrase: 0,
+      phrase: overrides.phrase ?? 0,
       sequence: 0,
       track: 0,
       pattern: 1,
@@ -114,7 +116,7 @@ export const seqStateFixture = (overrides: Partial<{ tempo: number; playing: boo
     {
       chan: 1,
       scene: 0,
-      phrase: 0,
+      phrase: overrides.phrase ?? 0,
       sequence: 1,
       track: 0,
       pattern: 2,
@@ -127,6 +129,39 @@ export const seqStateFixture = (overrides: Partial<{ tempo: number; playing: boo
       notes: [],
     },
   ],
+})
+
+export const healthReportFixture = (overrides: Partial<{
+  ok: boolean
+  summary: string
+  ts: number
+  checks: Array<{ id: string; label: string; level: "ok" | "warn" | "fail"; detail: string }>
+}> = {}) => ({
+  ok: overrides.ok ?? true,
+  summary: overrides.summary ?? "all systems ok",
+  ts: overrides.ts ?? 1700000000,
+  checks: overrides.checks ?? [
+    { id: "jack", label: "JACK", level: "ok" as const, detail: "1 device(s), 10 port(s), webui client present" },
+    { id: "bridge", label: "Bridge", level: "ok" as const, detail: "zynthian-bridge ping ok" },
+    { id: "ctrldev", label: "Controller", level: "ok" as const, detail: "age 1s, 1 device(s), zmip 3" },
+    { id: "decks", label: "Decks", level: "ok" as const, detail: "2 deck(s): ZynAddSubFX ch0, RipplerX ch1" },
+    { id: "routes", label: "Routes", level: "ok" as const, detail: "1 route(s) resolved" },
+    { id: "audio", label: "Audio", level: "ok" as const, detail: "0 listener(s)" },
+    { id: "power", label: "Power", level: "ok" as const, detail: "throttled=0x0" },
+  ],
+})
+
+export const seqScenesFixture = () => [
+  { index: 0, name: "Scene 1", playing: false },
+  { index: 1, name: "Verse", playing: false },
+]
+
+export const seqTimingFixture = () => ({
+  metronomeMode: 0,
+  metronomeVolume: 1,
+  swingAmount: 0,
+  swingDiv: 4,
+  quantize: 0,
 })
 
 export const bootstrappedMsg = (model: AppModel = baseModel()): AppMessage =>
@@ -143,5 +178,11 @@ export const bootstrappedMsg = (model: AppModel = baseModel()): AppMessage =>
     lpError: null,
     seq: seqStateFixture(),
     seqError: null,
+    seqScenes: { scenes: seqScenesFixture(), active: 0 },
+    seqScenesError: null,
+    seqTiming: seqTimingFixture(),
+    seqTimingError: null,
+    health: healthReportFixture(),
+    healthError: null,
     audioOutputs: { _tag: "Ready", devices: [{ deviceId: "speaker", label: "Built-in" }] },
   })

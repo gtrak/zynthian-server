@@ -198,7 +198,9 @@ export const lpHelpBody = (h: H, model: AppModel) => {
           .children(
             lp.padMode === "notes"
               ? `Scale: ${NOTE_NAMES[lp.root % 12] ?? "C"} ${lp.scale}`
-              : `Steps ${lp.padPage * 8 + 1}–${lp.padPage * 8 + 8}`,
+              : lp.padMode === "setlist"
+                ? `Setlist page ${lp.setlistPage + 1}/2 · ${lp.setlistItems.length} item${lp.setlistItems.length === 1 ? "" : "s"}`
+                : `Steps ${lp.padPage * 8 + 1}–${lp.padPage * 8 + 8}`,
           ),
         lp.mixFn !== "none" ? h.span.class("lp-pill").children(`Mixer: ${lp.mixFn}`) : null,
       ),
@@ -218,7 +220,7 @@ export const lpHelpBody = (h: H, model: AppModel) => {
     section("Top row", [
       [
         "Session",
-        "Stepper: rows are steps, columns are tracks/decks; tap a pad to toggle that step. ▲▼ = step page, ◄► = select armed deck.",
+        "Stepper: rows are steps, columns are tracks/decks; tap a pad to toggle that step. ▲▼ = step page, ◄► = select armed deck. Short press = stepper; hold ≥ 0.5 s and release = setlist mode.",
       ],
       [
         "Note",
@@ -229,6 +231,26 @@ export const lpHelpBody = (h: H, model: AppModel) => {
         "Piano roll: 8 pitches × 8 steps for the armed deck; tap a pad to toggle a note. ▲▼ = pitch window, ◄► = step page.",
       ],
       ["● Capture MIDI", "Start or stop the sequencer transport."],
+    ]),
+  )
+  box.push(
+    section("Setlist mode (hold Session ≥ 0.5 s and release)", [
+      [
+        "Entry / exit",
+        "Hold Session for 0.5 s and release to enter Setlist; a short Session press, Note or Custom returns to stepper/notes/piano roll.",
+      ],
+      [
+        "Grid",
+        "8×8 pads are setlist slots page*64 + pad (pages 0–1, up to 128 items). Tap a lit slot to recall that snapshot/ZS3 through the shared setlist load. Empty slots dark, available items teal, active item bright green, pressed slot white.",
+      ],
+      [
+        "Navigation",
+        "▲▼ = setlist page ±1 (clamped 0–1); ◄► = previous/next setlist item (no wrap; ends are ignored).",
+      ],
+      [
+        "Right column",
+        "Mixer functions are ignored in setlist mode; the grid stays the setlist.",
+      ],
     ]),
   )
   box.push(

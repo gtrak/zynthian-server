@@ -1,7 +1,7 @@
-// Pure compact More hub + pushed pages (Snapshots, Screen, Devices, About).
+// Pure compact More hub + pushed pages (Setlist, Snapshots, Screen, Devices, About).
 
 import type { Html } from "effect/ui/html"
-import type { AppModel } from "../domain/model.js"
+import type { AppModel, MorePage } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import {
   decksOf,
@@ -13,13 +13,15 @@ import {
 } from "../core/decks.js"
 import { moreTitle, routeOfHash } from "../core/navigation.js"
 import { monitorLatencyText } from "../core/monitor.js"
-import { deviceRoutingContent } from "./overlays.js"
+import { deviceRoutingContent, healthPanelBody } from "./overlays.js"
+import { setlistPanelBody } from "./setlist.js"
 import { snapshotPanelBody } from "./snapshots.js"
 
 type H = Html.H<AppMessage>
 
 const moreRoot = (h: H) => {
-  const items: ReadonlyArray<readonly [string, string, string, string]> = [
+  const items: ReadonlyArray<readonly [MorePage, string, string, string]> = [
+    ["setlist", "🎼", "Setlist", "Ordered snapshots & ZS3 for a performance"],
     ["snapshots", "🗂", "Snapshots & ZS3", "Save / recall full snapshots and sub-snapshots"],
     ["screen", "🖥", "Screen (VNC)", "Real Zynthian UI, full screen"],
     ["devices", "🎹", "Devices & routing", "Controllers, follow-focus, note splits"],
@@ -29,11 +31,7 @@ const moreRoot = (h: H) => {
     h.button
       .class("m-more-item")
       .attrs({ type: "button" })
-      .on("click", () =>
-        AppMessage.ClickedMoreItem({
-          page: page as "snapshots" | "screen" | "devices" | "about",
-        }),
-      )
+      .on("click", () => AppMessage.ClickedMoreItem({ page }))
       .children(
         h.span.class("m-more-ic").children(icon),
         h.span.class("m-more-txt").children(h.b().children(label), h.span().children(desc)),
@@ -97,7 +95,7 @@ const moreDevicePage = (h: H, model: AppModel, name: string) => {
           .div()
           .class("m-sub")
           .children(
-            "Pads play the armed deck; Session/Note/Custom switch stepper/notes/roll. Use the pads mirror or /api/lp/state to inspect it.",
+            "Pads play the armed deck; Session/Note/Custom switch stepper/notes/roll; hold Session ≥ 0.5 s for setlist. Use the pads mirror or /api/lp/state to inspect it.",
           ),
         h
           .div()
@@ -145,6 +143,10 @@ const moreAbout = (h: H, model: AppModel) => {
       `MIDI ${model.midiConnected ? "connected" : "reconnecting"}`,
       `Decks: ${decksOf(model).length}`,
     ]),
+    h.div.class("m-card m-health-card").children(
+      h.b().children("Health"),
+      ...(healthPanelBody(h, model, false) as never[]),
+    ),
     card(
       "Focused deck",
       d === null
@@ -168,6 +170,9 @@ export const moreNode = (h: H, model: AppModel) => {
   const route = routeOfHash(model.location.hash)
   let body: unknown[]
   switch (route._tag) {
+    case "MoreSetlist":
+      body = [setlistPanelBody(h, model)]
+      break
     case "MoreSnapshots":
       body = [snapshotPanelBody(h, model)]
       break

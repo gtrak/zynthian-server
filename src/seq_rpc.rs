@@ -11,10 +11,11 @@
 //!           | {"id": <same>, "ok": false, "err": "<message>"}
 //! ```
 //!
-//! One request per connection (as documented), serialized locally by a mutex
-//! and executed on the blocking thread pool so a slow call (`getState` takes
-//! ~130 ms on the Pi) never blocks a tokio worker.  Nothing here is GPL code:
-//! only the documented protocol.
+//! Requests are serialized locally by a mutex and executed on the blocking
+//! thread pool so a slow call (`getState` takes ~130 ms on the Pi) never
+//! blocks a tokio worker; [`SeqRpc::call_batch`] sends an ordered sequence on
+//! one connection (the bridge answers frames on a connection in order).
+//! Nothing here is GPL code: only the documented protocol.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -29,6 +30,8 @@ use tokio::sync::Mutex;
 pub const DEFAULT_SOCKET: &str = "/run/zynthian-bridge/seq.sock";
 /// `getState()` on the Pi takes ~130 ms; past this bound the bridge is wedged.
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
+/// Bound for the health probe's `ping` round trip.
+const PING_IO_TIMEOUT: Duration = Duration::from_millis(400);
 /// Short per-request connect retry: the daemon may be restarting.
 const CONNECT_ATTEMPTS: u32 = 3;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(60);
@@ -94,6 +97,19 @@ impl SeqRpc {
         &self.socket
     }
 
+    /// Health probe: `ping` over its own short-lived connection.
+    ///
+    /// The daemon answers `ping` without touching libzynseq, so this probe
+    /// deliberately bypasses the shared call lock and takes a bounded I/O
+    /// timeout: a wedged engine call must not make the health check hang.
+    pub async fn ping(&self) -> Result<(), SeqError> {
+        let socket = self.socket.clone();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        tokio::task::spawn_blocking(move || ping_blocking(&socket, id))
+            .await
+            .map_err(|e| SeqError::Rpc(format!("ping worker failed: {e}")))?
+    }
+
     /// One framed request/response round trip.
     pub async fn call(&self, func: &str, args: Value) -> Result<SeqReply, SeqError> {
         let _serial = self.lock.lock().await;
@@ -102,6 +118,31 @@ impl SeqRpc {
         let func = func.to_string();
         let args = if args.is_null() { json!([]) } else { args };
         tokio::task::spawn_blocking(move || call_blocking(&socket, id, &func, args))
+            .await
+            .map_err(|e| SeqError::Rpc(format!("rpc worker failed: {e}")))?
+    }
+
+    /// Ordered sequence of requests over one connection, serialized under a
+    /// single local lock.
+    ///
+    /// The bridge answers requests on one connection in order, so a
+    /// `selectPattern` and the global-pattern operation that follows it
+    /// cannot interleave with another webui handler; the engine mutex inside
+    /// the bridge still serializes individual calls against other clients.
+    /// All arguments must already be non-null arrays (use `json!([])` for no
+    /// arguments).
+    pub async fn call_batch(&self, calls: &[(&str, Value)]) -> Result<Vec<SeqReply>, SeqError> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _serial = self.lock.lock().await;
+        let base = self.next_id.fetch_add(calls.len() as u64, Ordering::Relaxed) + 1;
+        let socket = self.socket.clone();
+        let owned: Vec<(String, Value)> = calls
+            .iter()
+            .map(|(func, args)| ((*func).to_string(), args.clone()))
+            .collect();
+        tokio::task::spawn_blocking(move || batch_blocking(&socket, base, &owned))
             .await
             .map_err(|e| SeqError::Rpc(format!("rpc worker failed: {e}")))?
     }
@@ -337,27 +378,226 @@ impl SeqRpc {
             .await?;
         expect_bool(&reply.result, "addPattern")
     }
+
+    // -- phrases / pattern copy -------------------------------------------
+
+    /// `insertPhrase(scene, phrase)`: inserts at `phrase` when it is below the
+    /// current phrase count, otherwise appends at the end.  libzynseq creates
+    /// track 0 (channel = chan) and a blank pattern at position 0 for each of
+    /// channels 0..15.
+    pub async fn insert_phrase(&self, scene: u8, phrase: u8) -> Result<(), SeqError> {
+        self.call("insertPhrase", json!([scene, phrase]))
+            .await
+            .map(|_| ())
+    }
+
+    /// `duplicatePhrase(scene, phrase)`: libzynseq inserts the copy at
+    /// `phrase` (shifting the source and later phrases down by one) and copies
+    /// track 0's position-0 pattern for channels 0..15.
+    pub async fn duplicate_phrase(&self, scene: u8, phrase: u8) -> Result<(), SeqError> {
+        self.call("duplicatePhrase", json!([scene, phrase]))
+            .await
+            .map(|_| ())
+    }
+
+    /// `removePhrase(scene, phrase)`: libzynseq stops playback globally, then
+    /// removes the phrase and shifts later phrases up by one.
+    pub async fn remove_phrase(&self, scene: u8, phrase: u8) -> Result<(), SeqError> {
+        self.call("removePhrase", json!([scene, phrase]))
+            .await
+            .map(|_| ())
+    }
+
+    /// `copyPattern(source, destination)`: assigns the source pattern's events
+    /// and settings onto the already allocated destination pattern.
+    pub async fn copy_pattern(&self, source: u32, destination: u32) -> Result<(), SeqError> {
+        self.call("copyPattern", json!([source, destination]))
+            .await
+            .map(|_| ())
+    }
+
+    // -- undo / redo ------------------------------------------------------
+
+    /// `undoPattern()` acts on the selected pattern; `false` when there is no
+    /// earlier snapshot.
+    pub async fn undo_pattern(&self) -> Result<bool, SeqError> {
+        let reply = self.call("undoPattern", json!([])).await?;
+        expect_bool(&reply.result, "undoPattern")
+    }
+
+    pub async fn redo_pattern(&self) -> Result<bool, SeqError> {
+        let reply = self.call("redoPattern", json!([])).await?;
+        expect_bool(&reply.result, "redoPattern")
+    }
+
+    /// `savePatternSnapshot()` appends the selected pattern's current events
+    /// to its undo history; libzynseq does not snapshot edits automatically.
+    pub async fn save_pattern_snapshot(&self) -> Result<(), SeqError> {
+        self.call("savePatternSnapshot", json!([]))
+            .await
+            .map(|_| ())
+    }
+
+    /// `resetPatternSnapshots()` discards the selected pattern's undo history
+    /// and re-seeds it with the current events.
+    pub async fn reset_pattern_snapshots(&self) -> Result<(), SeqError> {
+        self.call("resetPatternSnapshots", json!([]))
+            .await
+            .map(|_| ())
+    }
+
+    // -- timing controls --------------------------------------------------
+
+    pub async fn get_metronome_mode(&self) -> Result<u8, SeqError> {
+        let reply = self.call("getMetronomeMode", json!([])).await?;
+        expect_u8(&reply.result, "getMetronomeMode")
+    }
+
+    pub async fn set_metronome_mode(&self, mode: u8) -> Result<(), SeqError> {
+        self.call("setMetronomeMode", json!([mode]))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn get_metronome_volume(&self) -> Result<f32, SeqError> {
+        let reply = self.call("getMetronomeVolume", json!([])).await?;
+        expect_f32(&reply.result, "getMetronomeVolume")
+    }
+
+    pub async fn set_metronome_volume(&self, level: f32) -> Result<(), SeqError> {
+        self.call("setMetronomeVolume", json!([level]))
+            .await
+            .map(|_| ())
+    }
+
+    /// Swing/quantize are per-pattern in libzynseq: these read and write the
+    /// currently selected pattern (`g_pPattern`).
+    pub async fn get_swing_amount(&self) -> Result<f32, SeqError> {
+        let reply = self.call("getSwingAmount", json!([])).await?;
+        expect_f32(&reply.result, "getSwingAmount")
+    }
+
+    pub async fn set_swing_amount(&self, amount: f32) -> Result<(), SeqError> {
+        self.call("setSwingAmount", json!([amount]))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn get_swing_div(&self) -> Result<u32, SeqError> {
+        let reply = self.call("getSwingDiv", json!([])).await?;
+        expect_u32(&reply.result, "getSwingDiv")
+    }
+
+    pub async fn set_swing_div(&self, div: u32) -> Result<(), SeqError> {
+        self.call("setSwingDiv", json!([div]))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn get_quantize_notes(&self) -> Result<u8, SeqError> {
+        let reply = self.call("getQuantizeNotes", json!([])).await?;
+        expect_u8(&reply.result, "getQuantizeNotes")
+    }
+
+    pub async fn set_quantize_notes(&self, quantize: u8) -> Result<(), SeqError> {
+        self.call("setQuantizeNotes", json!([quantize]))
+            .await
+            .map(|_| ())
+    }
+}
+
+fn ping_blocking(socket: &Path, id: u64) -> Result<(), SeqError> {
+    let payload = serde_json::to_vec(&json!({"id": id, "fn": "ping", "args": []}))
+        .map_err(|e| SeqError::Rpc(format!("encode request: {e}")))?;
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|e| SeqError::Unavailable(format!("{}: {e}", socket.display())))?;
+    stream
+        .set_write_timeout(Some(PING_IO_TIMEOUT))
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+    stream
+        .set_read_timeout(Some(PING_IO_TIMEOUT))
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    stream
+        .write_all(&frame)
+        .and_then(|_| stream.flush())
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+    let mut header = [0u8; 4];
+    stream
+        .read_exact(&mut header)
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(SeqError::Rpc(format!("bad response frame length {len}")));
+    }
+    let mut body = vec![0u8; len];
+    stream
+        .read_exact(&mut body)
+        .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|e| SeqError::Rpc(format!("malformed response: {e}")))?;
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        let message = value
+            .get("err")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        return Err(SeqError::Rpc(format!("ping: {message}")));
+    }
+    Ok(())
 }
 
 fn call_blocking(socket: &Path, id: u64, func: &str, args: Value) -> Result<SeqReply, SeqError> {
-    let payload = serde_json::to_vec(&json!({"id": id, "fn": func, "args": args}))
-        .map_err(|e| SeqError::Rpc(format!("encode request: {e}")))?;
-    if payload.len() > MAX_FRAME {
-        return Err(SeqError::Rpc(format!("request too large ({} bytes)", payload.len())));
-    }
-
     let mut stream = connect_with_retry(socket)?;
+    configure_stream(&stream)?;
+    exchange_blocking(&mut stream, id, func, &args)
+}
+
+fn batch_blocking(
+    socket: &Path,
+    base_id: u64,
+    calls: &[(String, Value)],
+) -> Result<Vec<SeqReply>, SeqError> {
+    let mut stream = connect_with_retry(socket)?;
+    configure_stream(&stream)?;
+    let mut replies = Vec::with_capacity(calls.len());
+    for (offset, (func, args)) in calls.iter().enumerate() {
+        replies.push(exchange_blocking(
+            &mut stream,
+            base_id + offset as u64,
+            func,
+            args,
+        )?);
+    }
+    Ok(replies)
+}
+
+fn configure_stream(stream: &UnixStream) -> Result<(), SeqError> {
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|e| SeqError::Unavailable(e.to_string()))?;
     stream
         .set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|e| SeqError::Unavailable(e.to_string()))?;
+    Ok(())
+}
 
-    let mut len_buf = (payload.len() as u32).to_be_bytes().to_vec();
-    len_buf.extend_from_slice(&payload);
+/// Write one request frame to an open connection and decode its response.
+fn exchange_blocking(
+    stream: &mut UnixStream,
+    id: u64,
+    func: &str,
+    args: &Value,
+) -> Result<SeqReply, SeqError> {
+    let payload = serde_json::to_vec(&json!({"id": id, "fn": func, "args": args}))
+        .map_err(|e| SeqError::Rpc(format!("encode request: {e}")))?;
+    if payload.len() > MAX_FRAME {
+        return Err(SeqError::Rpc(format!("request too large ({} bytes)", payload.len())));
+    }
+    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
     stream
-        .write_all(&len_buf)
+        .write_all(&frame)
         .and_then(|_| stream.flush())
         .map_err(|e| SeqError::Unavailable(e.to_string()))?;
 
@@ -439,29 +679,37 @@ fn base64_decode(encoded: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn expect_f64(value: &Value, what: &str) -> Result<f64, SeqError> {
+pub(crate) fn expect_f64(value: &Value, what: &str) -> Result<f64, SeqError> {
     value
         .as_f64()
         .ok_or_else(|| SeqError::Rpc(format!("{what}: expected a number, got {value}")))
 }
 
-fn expect_u64(value: &Value, what: &str) -> Result<u64, SeqError> {
+pub(crate) fn expect_f32(value: &Value, what: &str) -> Result<f32, SeqError> {
+    let n = expect_f64(value, what)?;
+    if !n.is_finite() {
+        return Err(SeqError::Rpc(format!("{what}: non-finite number {value}")));
+    }
+    Ok(n as f32)
+}
+
+pub(crate) fn expect_u64(value: &Value, what: &str) -> Result<u64, SeqError> {
     value
         .as_u64()
         .ok_or_else(|| SeqError::Rpc(format!("{what}: expected an unsigned integer, got {value}")))
 }
 
-fn expect_u32(value: &Value, what: &str) -> Result<u32, SeqError> {
+pub(crate) fn expect_u32(value: &Value, what: &str) -> Result<u32, SeqError> {
     let n = expect_u64(value, what)?;
     u32::try_from(n).map_err(|_| SeqError::Rpc(format!("{what}: {n} overflows u32")))
 }
 
-fn expect_u8(value: &Value, what: &str) -> Result<u8, SeqError> {
+pub(crate) fn expect_u8(value: &Value, what: &str) -> Result<u8, SeqError> {
     let n = expect_u64(value, what)?;
     u8::try_from(n).map_err(|_| SeqError::Rpc(format!("{what}: {n} overflows u8")))
 }
 
-fn expect_bool(value: &Value, what: &str) -> Result<bool, SeqError> {
+pub(crate) fn expect_bool(value: &Value, what: &str) -> Result<bool, SeqError> {
     value
         .as_bool()
         .ok_or_else(|| SeqError::Rpc(format!("{what}: expected a bool, got {value}")))
@@ -502,7 +750,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut header = [0u8; 4];
                 stream.read_exact(&mut header).unwrap();
@@ -538,6 +786,7 @@ mod tests {
                 SeqError::Rpc(msg) => assert!(msg.contains("boom"), "{msg}"),
                 other => panic!("expected Rpc, got {other:?}"),
             }
+            rpc.ping().await.unwrap();
         });
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);

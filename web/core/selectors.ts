@@ -1,6 +1,6 @@
 // Small pure selectors shared by the root component and views.
 
-import type { AppModel, Route } from "../domain/model.js"
+import type { AppModel, HealthState, Route } from "../domain/model.js"
 import { isCompactViewport, routeOfHash, routeTab } from "./navigation.js"
 
 export const routeOfModel = (model: Pick<AppModel, "location">): Route => routeOfHash(model.location.hash)
@@ -16,3 +16,36 @@ export const vncVisible = (
     : model.desktopVncOpen
 
 export const mtabOfModel = (model: Pick<AppModel, "location">) => routeTab(routeOfHash(model.location.hash))
+
+export interface HealthButtonState {
+  readonly text: string
+  readonly tone: "neutral" | "ok" | "warn" | "fail"
+  readonly title: string
+}
+
+export const healthButtonOf = (health: HealthState): HealthButtonState => {
+  switch (health._tag) {
+    case "Idle":
+      return { text: "health", tone: "neutral", title: "system health" }
+    case "Loading":
+      return { text: "health…", tone: "neutral", title: "checking system health…" }
+    case "Failed":
+      return { text: "health ?", tone: "fail", title: `health check failed: ${health.message}` }
+    case "Ready": {
+      const report = health.report
+      const fails = report.checks.filter((c) => c.level === "fail").length
+      const warns = report.checks.filter((c) => c.level === "warn").length
+      if (!report.ok || fails > 0) {
+        return {
+          text: `health fail${fails > 0 ? ` (${fails})` : ""}`,
+          tone: "fail",
+          title: report.summary,
+        }
+      }
+      if (warns > 0) {
+        return { text: `health warn (${warns})`, tone: "warn", title: report.summary }
+      }
+      return { text: "health ok", tone: "ok", title: report.summary }
+    }
+  }
+}

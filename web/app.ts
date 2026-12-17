@@ -28,7 +28,7 @@ import { soundNode } from "./view/sound.js"
 import { mobileMixBody } from "./view/mixer.js"
 import { moreNode } from "./view/more.js"
 import { sheetNode } from "./view/sheets.js"
-import { browserOverlayNode, snapshotOverlayNode } from "./view/overlays.js"
+import { browserOverlayNode, healthOverlayNode, setlistOverlayNode, snapshotOverlayNode } from "./view/overlays.js"
 import { mixerOverlayNode } from "./view/mixer.js"
 
 const pollStream = <R>(
@@ -57,25 +57,28 @@ const lpPoll = Effect.gen(function*() {
   )
 })
 
-const seqPoll = Effect.gen(function*() {
-  const api = yield* Api
-  return yield* api.seqState.pipe(
-    Effect.match({
-      onSuccess: (state) => AppMessage.SeqStatePolled({ state }),
-      onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message }),
-    }),
-  )
-})
+const seqPoll = (scene: number) =>
+  Effect.gen(function*() {
+    const api = yield* Api
+    const state = scene === 0 ? api.seqState : api.seqSceneState(scene)
+    return yield* state.pipe(
+      Effect.match({
+        onSuccess: (state) => AppMessage.SeqStatePolled({ state }),
+        onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message }),
+      }),
+    )
+  })
 
-const seqPlayheadPoll = Effect.gen(function*() {
-  const api = yield* Api
-  return yield* api.seqPlayhead.pipe(
-    Effect.match({
-      onSuccess: (playhead) => AppMessage.SeqPlayheadPolled({ playhead }),
-      onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message }),
-    }),
-  )
-})
+const seqPlayheadPoll = (phrase: number) =>
+  Effect.gen(function*() {
+    const api = yield* Api
+    return yield* api.seqPlayheadAt(phrase).pipe(
+      Effect.match({
+        onSuccess: (playhead) => AppMessage.SeqPlayheadPolled({ phrase, playhead }),
+        onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message }),
+      }),
+    )
+  })
 
 const midiStream = Stream.unwrap(
   Effect.gen(function*() {
@@ -155,8 +158,10 @@ export const AppNoDeps = Html.component({
     const subs = [
       Subscription.make("poll-state", pollStream(Duration.millis(1500), statePoll)),
       Subscription.make("poll-lp", pollStream(Duration.millis(500), lpPoll)),
-      Subscription.make("poll-seq", model.seq.pending === 0, () =>
-        pollStream(Duration.millis(2000), seqPoll),
+      Subscription.make(
+        "poll-seq",
+        [model.seq.pending === 0, model.seqScene] as const,
+        ([, scene]) => pollStream(Duration.millis(2000), seqPoll(scene)),
       ),
       Subscription.make("midi", midiStream),
       Subscription.make("monitor", monitorStream),
@@ -184,7 +189,9 @@ export const AppNoDeps = Html.component({
     ]
     if (model.seq.playing && model.seq.pending === 0) {
       subs.push(
-        Subscription.make("poll-seq-playhead", pollStream(Duration.millis(250), seqPlayheadPoll)),
+        Subscription.make("poll-seq-playhead", model.seqScene, (phrase) =>
+          pollStream(Duration.millis(250), seqPlayheadPoll(phrase)),
+        ),
       )
     }
     if (model.seqClearArmed) {
@@ -226,6 +233,8 @@ export const AppNoDeps = Html.component({
         mixerOverlayNode(h, model),
         browserOverlayNode(h, model),
         snapshotOverlayNode(h, model),
+        setlistOverlayNode(h, model),
+        healthOverlayNode(h, model),
       ),
 })
 

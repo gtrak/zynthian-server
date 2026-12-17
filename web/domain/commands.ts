@@ -36,25 +36,36 @@ export const LpActionPayload = UiSchema.TaggedEnum({
     octave: Schema.NullOr(Schema.Int),
     padPage: Schema.NullOr(Schema.Int),
     rollBase: Schema.NullOr(Schema.Int),
+    setlistPage: Schema.NullOr(Schema.Int),
   },
 })
 export type LpActionPayload = typeof LpActionPayload.Type
 
 export const SeqRequest = UiSchema.TaggedEnum({
   NoteAdd: {
+    phrase: Schema.Int,
     chan: Schema.Int,
     step: Schema.Int,
     note: Schema.Int,
     velocity: Schema.Int,
     duration: Schema.Number,
   },
-  NoteRemove: { chan: Schema.Int, step: Schema.Int, note: Schema.Int },
-  Clear: { chan: Schema.NullOr(Schema.Int) },
+  NoteRemove: { phrase: Schema.Int, chan: Schema.Int, step: Schema.Int, note: Schema.Int },
+  Clear: { phrase: Schema.Int, chan: Schema.NullOr(Schema.Int) },
   Tempo: { bpm: Schema.Number },
-  Length: { chan: Schema.Int, steps: Schema.Int },
+  Length: { phrase: Schema.Int, chan: Schema.Int, steps: Schema.Int },
   Transport: { action: Schema.Literals(["start", "stop"]) },
 })
 export type SeqRequest = typeof SeqRequest.Type
+
+export const SeqTimingPatch = Schema.Struct({
+  metronomeMode: Schema.NullOr(Schema.Int),
+  metronomeVolume: Schema.NullOr(Schema.Number),
+  swingAmount: Schema.NullOr(Schema.Number),
+  swingDiv: Schema.NullOr(Schema.Int),
+  quantize: Schema.NullOr(Schema.Int),
+})
+export type SeqTimingPatch = typeof SeqTimingPatch.Type
 
 export const MixerField = UiSchema.TaggedEnum({
   Level: { value: Schema.Number },
@@ -63,6 +74,13 @@ export const MixerField = UiSchema.TaggedEnum({
   Solo: { value: Schema.Boolean },
 })
 export type MixerField = typeof MixerField.Type
+
+/** What to append to the setlist: a snapshot name or the current ZS3. */
+export const SetlistAddTarget = UiSchema.TaggedEnum({
+  Snapshot: { snapshot: Schema.String },
+  Zs3: { zs3Id: Schema.String },
+})
+export type SetlistAddTarget = typeof SetlistAddTarget.Type
 
 export const ConfigureContext = Schema.Literals(["overlay", "page"])
 export type ConfigureContext = typeof ConfigureContext.Type
@@ -105,6 +123,7 @@ export const CoreCmd = UiSchema.TaggedEnum({
   RefreshAll: { reason: Schema.Literals(["lp", "restore"]) },
   LpAction: { action: LpActionPayload },
   FetchLp: {},
+  FetchHealth: {},
   FetchRoutes: {},
   ConfigureDevice: {
     deviceName: Schema.String,
@@ -141,12 +160,30 @@ export const CoreCmd = UiSchema.TaggedEnum({
   },
   RemoveFx: { deckId: Schema.Int, procId: Schema.Int, before: Schema.Int },
   SeqEdit: { request: SeqRequest },
+  FetchSeqScenes: {},
+  FetchSeqTiming: {},
+  SeqSceneLoad: { index: Schema.Int },
+  SeqSceneAdd: { name: Schema.NullOr(Schema.String) },
+  SeqSceneDuplicate: { index: Schema.Int, name: Schema.NullOr(Schema.String) },
+  SeqSceneRemove: { index: Schema.Int },
+  SeqSceneRename: { index: Schema.Int, name: Schema.String },
+  SeqScenePlay: { index: Schema.Int },
+  SeqSceneStop: {},
+  SeqUndo: { phrase: Schema.Int, chan: Schema.Int },
+  SeqRedo: { phrase: Schema.Int, chan: Schema.Int },
+  SeqTimingSet: { patch: SeqTimingPatch },
   FetchSnapshots: {},
   SaveSnapshot: { name: Schema.String, overwrite: Schema.Boolean },
   LoadSnapshot: { name: Schema.String },
   SaveZs3: { title: Schema.NullOr(Schema.String) },
   LoadZs3: { id: Schema.String },
   StepZs3: { forward: Schema.Boolean },
+  FetchSetlist: {},
+  SetlistAdd: { target: SetlistAddTarget },
+  SetlistRemove: { id: Schema.String },
+  SetlistMove: { id: Schema.String, delta: Schema.Int },
+  SetlistLoad: { id: Schema.String },
+  SetlistStep: { forward: Schema.Boolean },
   ToggleFullscreen: {},
   LoadAudioOutputs: {},
 })
@@ -174,7 +211,15 @@ const SILENT_TAGS = new Set<CoreCmd["_tag"]>([
 export const coreCmdMode = (cmd: CoreCmd): CoreCmdMode => {
   if (SILENT_TAGS.has(cmd._tag)) return "silent"
   if (cmd._tag === "SetParam" || cmd._tag === "MixerSet") return "switch"
-  if (cmd._tag === "SeqEdit") return "queue"
+  if (
+    cmd._tag === "SeqEdit" ||
+    cmd._tag === "SeqScenePlay" ||
+    cmd._tag === "SeqSceneStop" ||
+    cmd._tag === "SeqUndo" ||
+    cmd._tag === "SeqRedo"
+  ) {
+    return "queue"
+  }
   return "message"
 }
 
@@ -200,6 +245,7 @@ export const makeLpSet = (patch: {
   readonly octave?: number
   readonly padPage?: number
   readonly rollBase?: number
+  readonly setlistPage?: number
 }): LpActionPayload => ({
   _tag: "Set",
   padMode: patch.padMode ?? null,
@@ -211,6 +257,7 @@ export const makeLpSet = (patch: {
   octave: patch.octave ?? null,
   padPage: patch.padPage ?? null,
   rollBase: patch.rollBase ?? null,
+  setlistPage: patch.setlistPage ?? null,
 })
 
 export const makePref = (key: PrefKeyType, value: string): CoreCmd => ({

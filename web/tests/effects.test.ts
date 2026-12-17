@@ -28,8 +28,8 @@ import {
   executeCoreCmdSwitch,
   type CoreServices,
 } from "../services/execute.js"
-import { normalizeSnapReply, type NormalizedSnapReply } from "../core/normalize.js"
-import { baseModel, bootstrappedMsg, seqStateFixture } from "./fixtures.js"
+import { normalizeSetlistReply, normalizeSnapReply, type NormalizedSnapReply } from "../core/normalize.js"
+import { baseModel, bootstrappedMsg, healthReportFixture, seqScenesFixture, seqStateFixture, seqTimingFixture } from "./fixtures.js"
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -43,10 +43,26 @@ interface FakeApiState {
   readonly seqState: () => ReturnType<Api["Service"]["seqState"]>
   readonly seqPlayhead: () => ReturnType<Api["Service"]["seqPlayhead"]>
   readonly seqPost: (path: string, body: unknown) => ReturnType<Api["Service"]["seqPost"]>
+  readonly seqSceneState: (index: number) => ReturnType<Api["Service"]["seqSceneState"]>
+  readonly seqPlayheadAt: (phrase: number) => ReturnType<Api["Service"]["seqPlayheadAt"]>
+  readonly seqScenes: () => ReturnType<Api["Service"]["seqScenes"]>
+  readonly seqScenePost: (path: string, body: unknown) => ReturnType<Api["Service"]["seqScenePost"]>
+  readonly seqScenePlay: (index: number) => ReturnType<Api["Service"]["seqScenePlay"]>
+  readonly seqSceneStop: () => ReturnType<Api["Service"]["seqSceneStop"]>
+  readonly seqHistory: (
+    kind: "undo" | "redo",
+    body: { readonly phrase: number; readonly chan: number },
+  ) => ReturnType<Api["Service"]["seqHistory"]>
+  readonly seqTiming: () => ReturnType<Api["Service"]["seqTiming"]>
+  readonly seqSetTiming: (body: Readonly<Record<string, number>>) => ReturnType<Api["Service"]["seqSetTiming"]>
   readonly routes: () => ReturnType<Api["Service"]["routes"]>
   readonly setRoutes: (body: SetRouteBody) => ReturnType<Api["Service"]["setRoutes"]>
+  readonly health: () => ReturnType<Api["Service"]["health"]>
+  readonly panic: () => ReturnType<Api["Service"]["panic"]>
   readonly snapList: () => ReturnType<Api["Service"]["snapList"]>
   readonly snapPost: (path: string, body: unknown) => ReturnType<Api["Service"]["snapPost"]>
+  readonly setlist: () => ReturnType<Api["Service"]["setlist"]>
+  readonly setlistPost: (path: string, body: unknown) => ReturnType<Api["Service"]["setlistPost"]>
 }
 
 const makeApi = (overrides: Partial<FakeApiState> = {}): Api["Service"] => {
@@ -60,6 +76,12 @@ const makeApi = (overrides: Partial<FakeApiState> = {}): Api["Service"] => {
     zynthian: model.z,
   }
   const snap = normalizeSnapReply({ ok: true, snapshots: ["a.zss"], current: "a.zss", zs3: [], current_zs3: null })
+  const setlistView = {
+    items: [{ id: "sl-1", kind: "snapshot" as const, snapshot: "a.zss", title: "a", zs3Id: null }],
+    activeId: null,
+    available: { snapshots: ["a.zss"], current: "a.zss", zs3: [] },
+  }
+  const setlistReply = normalizeSetlistReply({ ok: true, items: [], activeId: null, changed: false })
   const impl = {
     state: Effect.succeed(state),
     cmd: () => Effect.succeed(model.z),
@@ -81,8 +103,33 @@ const makeApi = (overrides: Partial<FakeApiState> = {}): Api["Service"] => {
       decks: [],
     }),
     seqPost: () => Effect.succeed(seq),
+    seqSceneState: () => Effect.succeed(seq),
+    seqPlayheadAt: () =>
+      Effect.succeed({
+        ok: true,
+        beat: 0,
+        playing: false,
+        playingSequences: 0,
+        step: 0,
+        decks: [],
+      }),
+    seqScenes: Effect.succeed({ scenes: seqScenesFixture(), active: 0 }),
+    seqScenePost: () =>
+      Effect.succeed({
+        ok: true,
+        error: null,
+        scenes: seqScenesFixture(),
+        scene: 1,
+      }),
+    seqScenePlay: () => Effect.succeed(seq),
+    seqSceneStop: Effect.succeed(seq),
+    seqHistory: () => Effect.succeed({ changed: true, view: seq }),
+    seqTiming: Effect.succeed(seqTimingFixture()),
+    seqSetTiming: () => Effect.succeed(seqTimingFixture()),
     routes: Effect.succeed([]),
     setRoutes: () => Effect.succeed([]),
+    health: Effect.succeed(healthReportFixture()),
+    panic: Effect.void,
     snapList: Effect.succeed({
       snapshots: ["a.zss"],
       current: "a.zss",
@@ -90,6 +137,8 @@ const makeApi = (overrides: Partial<FakeApiState> = {}): Api["Service"] => {
       currentZs3: null,
     }),
     snapPost: () => Effect.succeed(snap),
+    setlist: Effect.succeed(setlistView),
+    setlistPost: () => Effect.succeed(setlistReply),
     ...overrides,
   }
   return Api.of(impl as never)
@@ -464,12 +513,12 @@ describe("core command interpreter", () => {
       },
     })
     const cases: ReadonlyArray<readonly [SeqRequest, string, unknown]> = [
-      [{ _tag: "NoteAdd", chan: 1, step: 2, note: 60, velocity: 90, duration: 1 }, "/seq/note", { chan: 1, step: 2, note: 60, velocity: 90, duration: 1 }],
-      [{ _tag: "NoteRemove", chan: 1, step: 2, note: 60 }, "/seq/note", { chan: 1, step: 2, note: 60, remove: true }],
-      [{ _tag: "Clear", chan: null }, "/seq/clear", {}],
-      [{ _tag: "Clear", chan: 2 }, "/seq/clear", { chan: 2 }],
+      [{ _tag: "NoteAdd", phrase: 0, chan: 1, step: 2, note: 60, velocity: 90, duration: 1 }, "/seq/note", { phrase: 0, chan: 1, step: 2, note: 60, velocity: 90, duration: 1 }],
+      [{ _tag: "NoteRemove", phrase: 0, chan: 1, step: 2, note: 60 }, "/seq/note", { phrase: 0, chan: 1, step: 2, note: 60, remove: true }],
+      [{ _tag: "Clear", phrase: 0, chan: null }, "/seq/clear", { phrase: 0 }],
+      [{ _tag: "Clear", phrase: 0, chan: 2 }, "/seq/clear", { phrase: 0, chan: 2 }],
       [{ _tag: "Tempo", bpm: 140 }, "/seq/tempo", { bpm: 140 }],
-      [{ _tag: "Length", chan: 0, steps: 32 }, "/seq/length", { chan: 0, steps: 32 }],
+      [{ _tag: "Length", phrase: 2, chan: 0, steps: 32 }, "/seq/length", { phrase: 2, chan: 0, steps: 32 }],
       [{ _tag: "Transport", action: "start" }, "/seq/transport", { action: "start" }],
     ]
     for (const [request] of cases) {
@@ -482,6 +531,137 @@ describe("core command interpreter", () => {
       { api: makeApi({ seqPost: () => Effect.fail(new ApiError({ message: "busy", status: null })) }) },
     )
     expect(failed).toEqual(AppMessage.SeqEditFailed({ message: "busy" }))
+  })
+
+  test("scene, history and timing commands map to endpoints and messages", async () => {
+    const seq = seqStateFixture({ phrase: 1 })
+    const scenes = seqScenesFixture()
+    const posts: Array<{ path: string; body: unknown }> = []
+    const stateCalls: number[] = []
+    const historyCalls: Array<{ kind: string; body: unknown }> = []
+    const playCalls: number[] = []
+    const timingBodies: Array<Readonly<Record<string, number>>> = []
+    const api = makeApi({
+      seqSceneState: (index) => {
+        stateCalls.push(index)
+        return Effect.succeed(seq)
+      },
+      seqScenes: Effect.succeed({ scenes, active: 1 }),
+      seqScenePost: (path, body) => {
+        posts.push({ path: String(path), body })
+        return Effect.succeed({ ok: true, error: null, scenes, scene: 1 })
+      },
+      seqScenePlay: (index) => {
+        playCalls.push(index)
+        return Effect.succeed(seq)
+      },
+      seqSceneStop: Effect.succeed(seqStateFixture()),
+      seqHistory: (kind, body) => {
+        historyCalls.push({ kind, body })
+        return Effect.succeed({ changed: true, view: seq })
+      },
+      seqTiming: Effect.succeed(seqTimingFixture()),
+      seqSetTiming: (body) => {
+        timingBodies.push(body)
+        return Effect.succeed({ ...seqTimingFixture(), swingAmount: 0.25 })
+      },
+    })
+    expect(await runCore(executeCoreCmd({ _tag: "FetchSeqScenes" }), { api })).toEqual(
+      AppMessage.SeqScenesFetched({ scenes }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "FetchSeqTiming" }), { api })).toEqual(
+      AppMessage.SeqTimingLoaded({ timing: seqTimingFixture() }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqSceneLoad", index: 3 }), { api })).toEqual(
+      AppMessage.SeqSceneLoaded({ state: seq }),
+    )
+    expect(stateCalls).toEqual([3])
+    expect(await runCore(executeCoreCmd({ _tag: "SeqSceneAdd", name: null }), { api })).toEqual(
+      AppMessage.SeqSceneAdded({ scenes, index: 1 }),
+    )
+    expect(
+      await runCore(executeCoreCmd({ _tag: "SeqSceneDuplicate", index: 1, name: null }), { api }),
+    ).toEqual(AppMessage.SeqSceneDuplicated({ scenes, index: 1 }))
+    expect(await runCore(executeCoreCmd({ _tag: "SeqSceneRemove", index: 1 }), { api })).toEqual(
+      AppMessage.SeqSceneRemoved({ scenes, index: 1 }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqSceneRename", index: 1, name: "Verse" }), { api })).toEqual(
+      AppMessage.SeqSceneRenamed({ scenes, index: 1, name: "Verse" }),
+    )
+    expect(posts).toEqual([
+      { path: "/seq/scene/add", body: {} },
+      { path: "/seq/scene/duplicate", body: { index: 1 } },
+      { path: "/seq/scene/remove", body: { index: 1 } },
+      { path: "/seq/scene/rename", body: { index: 1, name: "Verse" } },
+    ])
+    expect(await runCore(executeCoreCmd({ _tag: "SeqScenePlay", index: 1 }), { api })).toEqual(
+      AppMessage.SeqScenePlayed({ state: seq }),
+    )
+    expect(playCalls).toEqual([1])
+    expect(await runCore(executeCoreCmd({ _tag: "SeqSceneStop" }), { api })).toEqual(
+      AppMessage.SeqSceneStopped({ state: seqStateFixture() }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqUndo", phrase: 1, chan: 2 }), { api })).toEqual(
+      AppMessage.SeqHistoryCompleted({ kind: "undo", changed: true, state: seq }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqRedo", phrase: 1, chan: 2 }), { api })).toEqual(
+      AppMessage.SeqHistoryCompleted({ kind: "redo", changed: true, state: seq }),
+    )
+    expect(historyCalls).toEqual([
+      { kind: "undo", body: { phrase: 1, chan: 2 } },
+      { kind: "redo", body: { phrase: 1, chan: 2 } },
+    ])
+    expect(
+      await runCore(
+        executeCoreCmd({
+          _tag: "SeqTimingSet",
+          patch: {
+            metronomeMode: null,
+            metronomeVolume: null,
+            swingAmount: 0.25,
+            swingDiv: null,
+            quantize: null,
+          },
+        }),
+        { api },
+      ),
+    ).toEqual(AppMessage.SeqTimingLoaded({ timing: { ...seqTimingFixture(), swingAmount: 0.25 } }))
+    expect(timingBodies).toEqual([{ swingAmount: 0.25 }])
+
+    const failing = makeApi({
+      seqScenes: Effect.fail(new ApiError({ message: "scenes down", status: 503 })),
+      seqSceneState: () => Effect.fail(new ApiError({ message: "missing", status: 400 })),
+      seqScenePost: () => Effect.fail(new ApiError({ message: "limit reached", status: 400 })),
+      seqHistory: () => Effect.fail(new ApiError({ message: "bad chan", status: 400 })),
+      seqSetTiming: () => Effect.fail(new ApiError({ message: "bad timing", status: 400 })),
+    })
+    expect(await runCore(executeCoreCmd({ _tag: "FetchSeqScenes" }), { api: failing })).toEqual(
+      AppMessage.SeqScenesFailed({ message: "scenes down" }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqSceneLoad", index: 4 }), { api: failing })).toEqual(
+      AppMessage.SeqSceneLoadFailed({ index: 4, message: "missing" }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqSceneAdd", name: null }), { api: failing })).toEqual(
+      AppMessage.SeqSceneActionFailed({ operation: "add", message: "limit reached" }),
+    )
+    expect(await runCore(executeCoreCmd({ _tag: "SeqUndo", phrase: 1, chan: 9 }), { api: failing })).toEqual(
+      AppMessage.SeqHistoryFailed({ message: "bad chan" }),
+    )
+    expect(
+      await runCore(
+        executeCoreCmd({
+          _tag: "SeqTimingSet",
+          patch: {
+            metronomeMode: 9,
+            metronomeVolume: null,
+            swingAmount: null,
+            swingDiv: null,
+            quantize: null,
+          },
+        }),
+        { api: failing },
+      ),
+    ).toEqual(AppMessage.SeqTimingSetFailed({ message: "bad timing" }))
   })
 
   test("snapshot operations map replies, fallback view and errors", async () => {
@@ -522,6 +702,112 @@ describe("core command interpreter", () => {
       api: makeApi({ snapList: Effect.fail(new ApiError({ message: "offline", status: 503 })) }),
     })
     expect(failed).toEqual(AppMessage.SnapshotsFetchFailed({ message: "offline" }))
+  })
+
+  test("setlist operations map bodies, replies and errors", async () => {
+    const view = {
+      items: [
+        { id: "sl-1", kind: "snapshot" as const, snapshot: "a.zss", title: "a", zs3Id: null },
+        { id: "sl-2", kind: "zs3" as const, snapshot: "a.zss", title: "Verse", zs3Id: "zs3-1" },
+      ],
+      activeId: "sl-2" as string | null,
+      available: {
+        snapshots: ["a.zss", "b.zss"],
+        current: "a.zss",
+        zs3: [{ id: "zs3-1", title: "Verse", index: 0 }],
+      },
+    }
+    const posts: Array<[string, unknown]> = []
+    const api = makeApi({
+      setlist: Effect.succeed(view),
+      setlistPost: (path, body) => {
+        posts.push([String(path), body])
+        return Effect.succeed(
+          normalizeSetlistReply({
+            ok: true,
+            items: view.items,
+            activeId: view.activeId,
+            available: view.available,
+            item: view.items[1],
+            changed: true,
+          }),
+        )
+      },
+    })
+
+    const fetched = await runCore(executeCoreCmd({ _tag: "FetchSetlist" }), { api })
+    expect(fetched).toEqual(AppMessage.SetlistFetched({ view }))
+
+    const added = await runCore(
+      executeCoreCmd({ _tag: "SetlistAdd", target: { _tag: "Snapshot", snapshot: "b.zss" } }),
+      { api },
+    )
+    expect(added).toEqual(AppMessage.SetlistAdded({ view, item: view.items[1] }))
+    const addedZs3 = await runCore(
+      executeCoreCmd({ _tag: "SetlistAdd", target: { _tag: "Zs3", zs3Id: "zs3-1" } }),
+      { api },
+    )
+    expect(addedZs3._tag).toBe("SetlistAdded")
+    const moved = await runCore(executeCoreCmd({ _tag: "SetlistMove", id: "sl-2", delta: -1 }), { api })
+    expect(moved).toEqual(AppMessage.SetlistMoved({ view, item: view.items[1] }))
+    const removed = await runCore(executeCoreCmd({ _tag: "SetlistRemove", id: "sl-2" }), { api })
+    expect(removed).toEqual(AppMessage.SetlistRemoved({ view, item: view.items[1] }))
+    const loaded = await runCore(executeCoreCmd({ _tag: "SetlistLoad", id: "sl-2" }), { api })
+    expect(loaded).toEqual(AppMessage.SetlistLoaded({ view, item: view.items[1], changed: true }))
+    const stepped = await runCore(executeCoreCmd({ _tag: "SetlistStep", forward: false }), { api })
+    expect(stepped).toEqual(
+      AppMessage.SetlistStepped({ view, item: view.items[1], changed: true, forward: false }),
+    )
+    expect(posts).toEqual([
+      ["/setlist/add", { kind: "snapshot", snapshot: "b.zss" }],
+      ["/setlist/add", { kind: "zs3", zs3Id: "zs3-1" }],
+      ["/setlist/move", { id: "sl-2", delta: -1 }],
+      ["/setlist/remove", { id: "sl-2" }],
+      ["/setlist/load", { id: "sl-2" }],
+      ["/setlist/prev", {}],
+    ])
+
+    // At the ends the server answers changed:false without loading anything.
+    const endApi = makeApi({
+      setlistPost: () =>
+        Effect.succeed(
+          normalizeSetlistReply({
+            ok: true,
+            items: view.items,
+            activeId: "sl-2",
+            available: view.available,
+            item: view.items[1],
+            changed: false,
+          }),
+        ),
+    })
+    const atEnd = await runCore(executeCoreCmd({ _tag: "SetlistStep", forward: true }), { api: endApi })
+    expect(atEnd).toEqual(
+      AppMessage.SetlistStepped({ view, item: view.items[1], changed: false, forward: true }),
+    )
+
+    // An add reply without the new item is a typed failure, not a silent success.
+    const noItemApi = makeApi({
+      setlistPost: () => Effect.succeed(normalizeSetlistReply({ ok: true, items: [], activeId: null })),
+    })
+    const noItem = await runCore(
+      executeCoreCmd({ _tag: "SetlistAdd", target: { _tag: "Snapshot", snapshot: "a.zss" } }),
+      { api: noItemApi },
+    )
+    expect(noItem._tag).toBe("SetlistActionFailed")
+
+    const failed = await runCore(executeCoreCmd({ _tag: "FetchSetlist" }), {
+      api: makeApi({ setlist: Effect.fail(new ApiError({ message: "setlist down", status: 503 })) }),
+    })
+    expect(failed).toEqual(AppMessage.SetlistFetchFailed({ message: "setlist down" }))
+    const actionFailed = await runCore(executeCoreCmd({ _tag: "SetlistLoad", id: "sl-9" }), {
+      api: makeApi({
+        setlistPost: () => Effect.fail(new ApiError({ message: "unknown setlist item 'sl-9'", status: 404 })),
+      }),
+    })
+    expect(actionFailed).toEqual(
+      AppMessage.SetlistActionFailed({ message: "unknown setlist item 'sl-9'" }),
+    )
   })
 
   test("fullscreen/audio outputs/fetch routes", async () => {
@@ -621,6 +907,51 @@ describe("core command interpreter", () => {
     ])
     await runCore(executeCoreCmdSwitch({ _tag: "SeqEdit", request: { _tag: "Tempo", bpm: 100 } }), { api })
     expect(bodies.length).toBe(5)
+  })
+
+  test("health fetch, bootstrap health error and panic reuse the HTTP API", async () => {
+    const report = healthReportFixture()
+    const fetched = await runCore(executeCoreCmd({ _tag: "FetchHealth" }), {
+      api: makeApi({ health: Effect.succeed(report) }),
+    })
+    expect(fetched).toEqual(AppMessage.HealthFetched({ report }))
+
+    const failed = await runCore(executeCoreCmd({ _tag: "FetchHealth" }), {
+      api: makeApi({ health: Effect.fail(new ApiError({ message: "health down", status: 503 })) }),
+    })
+    expect(failed).toEqual(AppMessage.HealthFetchFailed({ message: "health down" }))
+
+    const booted = await runCore(executeCoreCmd({ _tag: "Bootstrap" }), {
+      api: makeApi({ health: Effect.fail(new ApiError({ message: "health down", status: 503 })) }),
+    })
+    expect(booted._tag).toBe("Bootstrapped")
+    if (booted._tag !== "Bootstrapped") throw new Error()
+    expect(booted.health).toBeNull()
+    expect(booted.healthError).toBe("health down")
+    expect(booted.state?.zynthian.chains.length).toBe(4)
+
+    let panicCalls = 0
+    const midi = makeMidi()
+    await runCore(executeCoreCmdSilent({ _tag: "MidiPanic" }), {
+      api: makeApi({
+        panic: Effect.sync(() => {
+          panicCalls += 1
+        }),
+      }),
+      midi: midi.service,
+    })
+    expect(panicCalls).toBe(1)
+    expect(midi.log).toEqual([["panic", undefined]])
+
+    // A failing HTTP panic must not break the websocket panic path.
+    await runCore(executeCoreCmdSilent({ _tag: "MidiPanic" }), {
+      api: makeApi({ panic: Effect.fail(new ApiError({ message: "down", status: 503 })) }),
+      midi: midi.service,
+    })
+    expect(midi.log).toEqual([
+      ["panic", undefined],
+      ["panic", undefined],
+    ])
   })
 })
 

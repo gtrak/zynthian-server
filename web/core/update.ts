@@ -35,20 +35,35 @@ import { clamp, deckChannel, keyboardEnd, parseNoteBound } from "./pitch.js"
 import { effectiveCanvasSize, hitSurface, knobValueDuringDrag } from "./canvas.js"
 import { monitorToggleIntent } from "./monitor.js"
 import {
+  applySeqScenes,
+  applySeqState,
+  applySeqTiming,
+  parseSeqTimingInput,
   seqClearAll as seqClearAllCore,
   seqEditFailed,
   seqEditSucceeded,
+  seqHistorySucceeded,
   seqPollFailed,
   seqPollPlayhead,
   seqPollState,
+  seqQueueFailed,
+  seqSceneAfterRemove,
+  seqSceneIndex,
+  seqScenePlaySucceeded,
+  seqSceneStart,
+  seqSceneStop,
+  seqSceneStopSucceeded,
   seqSetLength,
   seqSetNotePref,
   seqSetTempo,
   seqStart,
   seqStop,
+  seqTimingCommitted,
+  seqTimingDraftCleared,
+  seqTimingDraftUpdated,
+  seqTimingPatchFor,
   seqToggle,
   seqToggleRoll,
-  applySeqState,
 } from "./sequencer.js"
 import {
   initialSnapshotOpenState,
@@ -59,6 +74,16 @@ import {
   zs3SavedNotice,
   zs3Title,
 } from "./snapshots.js"
+import {
+  initialSetlistReady,
+  setlistAddedNotice,
+  setlistLoadedNotice,
+  setlistMovedNotice,
+  setlistRemovedNotice,
+  setlistSnapshotChoice,
+  setlistStepNotice,
+  setlistZs3Choice,
+} from "./setlist.js"
 import { encodeDevFollow } from "./prefs.js"
 
 type UpdateResult = readonly [AppModel, ReadonlyArray<CoreCmd>]
@@ -298,6 +323,10 @@ const ensureResources = (model: AppModel): UpdateResult => {
     next = { ...next, snapshot: { _tag: "Loading" } }
     cmds.push({ _tag: "FetchSnapshots" })
   }
+  if (compact && route._tag === "MoreSetlist" && next.setlist._tag === "Closed") {
+    next = { ...next, setlist: { _tag: "Loading" } }
+    cmds.push({ _tag: "FetchSetlist" })
+  }
   if (
     compact &&
     route._tag === "MoreDevice" &&
@@ -346,6 +375,13 @@ const applyRouteChange = (
       next = { ...next, snapshot: { _tag: "Loading" } }
       cmds.push({ _tag: "FetchSnapshots" })
     }
+    if (route._tag === "MoreSetlist" && prevRoute?._tag !== "MoreSetlist") {
+      next = { ...next, setlist: { _tag: "Loading" } }
+      cmds.push({ _tag: "FetchSetlist" })
+    } else if (route._tag === "MoreSetlist" && options.resetResources === true) {
+      next = { ...next, setlist: { _tag: "Loading" } }
+      cmds.push({ _tag: "FetchSetlist" })
+    }
     if (route._tag === "MoreDevice" && !isLaunchpadName(route.name)) {
       const same = prevRoute !== null && prevRoute._tag === "MoreDevice" && prevRoute.name === route.name
       if (!same || options.resetResources === true) {
@@ -353,6 +389,14 @@ const applyRouteChange = (
         cmds.push({ _tag: "FetchRoutes" })
       }
     }
+    if (route._tag === "MoreAbout" && prevRoute !== null && prevRoute._tag !== "MoreAbout") {
+      next = { ...next, health: { _tag: "Loading" } }
+      cmds.push({ _tag: "FetchHealth" })
+    }
+  }
+  if (route._tag === "Seq" && prevRoute?._tag !== "Seq") {
+    if (!next.seq.scenesLoaded) cmds.push({ _tag: "FetchSeqScenes" })
+    if (!next.seq.timingLoaded) cmds.push({ _tag: "FetchSeqTiming" })
   }
   next = syncVncStatus(next)
   const ensured = ensureResources(next)
@@ -470,7 +514,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
   switch (msg._tag) {
     // ---- initialization / external events ---------------------------------
     case "Bootstrapped": {
-      let next = model
+      let next: AppModel = { ...model, seqScene: 0, seqSceneDialog: { _tag: "None" } }
       if (msg.state !== null) {
         const applied = applyApiState(next, msg.state.zynthian, msg.state.devices)
         next = applied.model
@@ -481,6 +525,18 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (msg.lp !== null) next = applyLp(next, msg.lp)
       if (msg.seq !== null) next = { ...next, seq: applySeqState(next.seq, msg.seq, decksOf(next)) }
       else if (msg.seqError !== null) next = { ...next, seq: { ...next.seq, error: msg.seqError } }
+      if (msg.seqScenes !== null) next = { ...next, seq: applySeqScenes(next.seq, msg.seqScenes.scenes) }
+      else if (msg.seqScenesError !== null) {
+        next = { ...next, seq: { ...next.seq, sceneError: msg.seqScenesError } }
+      }
+      if (msg.seqTiming !== null) next = { ...next, seq: applySeqTiming(next.seq, msg.seqTiming) }
+      else if (msg.seqTimingError !== null) {
+        next = { ...next, seq: { ...next.seq, sceneError: msg.seqTimingError } }
+      }
+      if (msg.health !== null) next = { ...next, health: { _tag: "Ready", report: msg.health } }
+      else if (msg.healthError !== null) {
+        next = { ...next, health: { _tag: "Failed", message: msg.healthError } }
+      }
       next = { ...next, audioOutputs: msg.audioOutputs }
       const cmds: CoreCmd[] = [{ _tag: "ControlFollow", on: next.followFocus, zmip: null }]
       const routed = applyRouteChange(next, null)
@@ -525,10 +581,11 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "SeqStatePolled": {
-      return noCmd({ ...model, seq: seqPollState(model.seq, msg.state, decksOf(model)) })
+      return noCmd({ ...model, seq: seqPollState(model.seq, msg.state, decksOf(model), model.seqScene) })
     }
 
     case "SeqPlayheadPolled": {
+      if (msg.phrase !== model.seqScene) return noCmd(model)
       return noCmd({ ...model, seq: seqPollPlayhead(model.seq, msg.playhead) })
     }
 
@@ -603,6 +660,8 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
           mixerOpen: false,
           desktopVncOpen: false,
           snapshot: { _tag: "Closed" },
+          setlist: { _tag: "Closed" },
+          setlistOpen: false,
           sheet: { _tag: "Closed" },
         }
         next = syncVncStatus(next)
@@ -614,13 +673,15 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         ]
         return [next, cmds]
       }
-      // leaving compact: close sheet/vnc; drop snapshot overlay view so desktop
-      // does not unexpectedly show a snapshot modal
+      // leaving compact: close sheet/vnc; drop snapshot/setlist overlay state so
+      // desktop does not unexpectedly show a modal
       let next: AppModel = {
         ...nextBase,
         sheet: { _tag: "Closed" },
         location: { ...nextBase.location, historySheet: null },
         snapshot: nextBase.snapshot._tag === "Closed" ? nextBase.snapshot : { _tag: "Closed" },
+        setlist: nextBase.setlist._tag === "Closed" ? nextBase.setlist : { _tag: "Closed" },
+        setlistOpen: false,
       }
       next = syncVncStatus(next)
       return noCmd(next)
@@ -779,6 +840,32 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "ClickedPanicButton":
     case "ShortcutPanic": {
       return panicAll(model)
+    }
+
+    case "ClickedHealthButton": {
+      if (model.healthOpen) return noCmd({ ...model, healthOpen: false })
+      return [
+        { ...model, healthOpen: true, health: { _tag: "Loading" } },
+        [{ _tag: "FetchHealth" }],
+      ]
+    }
+
+    case "ClickedCloseHealth": {
+      return model.healthOpen ? noCmd({ ...model, healthOpen: false }) : noCmd(model)
+    }
+
+    case "ClickedRetryHealth": {
+      return [{ ...model, health: { _tag: "Loading" } }, [{ _tag: "FetchHealth" }]]
+    }
+
+    case "HealthFetched": {
+      if (model.health._tag !== "Loading") return noCmd(model)
+      return noCmd({ ...model, health: { _tag: "Ready", report: msg.report } })
+    }
+
+    case "HealthFetchFailed": {
+      if (model.health._tag !== "Loading") return noCmd(model)
+      return noCmd({ ...model, health: { _tag: "Failed", message: msg.message } })
     }
 
     case "ClickedFullscreenButton": {
@@ -1592,8 +1679,17 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
 
     // ---- sequencer ---------------------------------------------------------
     case "ClickedSeqPlay": {
-      const tr = model.seq.playing ? seqStop(model.seq) : seqStart(model.seq)
-      return [ { ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request })) ]
+      if (model.seqScene === 0) {
+        const tr = model.seq.playing ? seqStop(model.seq) : seqStart(model.seq)
+        return [ { ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request })) ]
+      }
+      // Non-default scenes launch/stop through the phrase-aware scene routes.
+      const seq = model.seq.playing ? seqSceneStop(model.seq) : seqSceneStart(model.seq)
+      if (seq === model.seq) return noCmd(model)
+      const cmd: CoreCmd = model.seq.playing
+        ? { _tag: "SeqSceneStop" }
+        : { _tag: "SeqScenePlay", index: model.seqScene }
+      return [{ ...model, seq }, [cmd]]
     }
 
     case "UpdatedSeqTempoDraft": {
@@ -1612,20 +1708,20 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "UpdatedSeqLength": {
       const deck = focusDeck(model)
       if (deck === null) return noCmd(model)
-      const tr = seqSetLength(model.seq, decksOf(model), deck.id, msg.steps)
+      const tr = seqSetLength(model.seq, decksOf(model), deck.id, msg.steps, model.seqScene)
       return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
     }
 
     case "ClickedSeqClear": {
       if (isCompact(model)) {
         if (!model.seqClearArmed) return noCmd({ ...model, seqClearArmed: true })
-        const cleared = seqClearAllCore({ ...model.seq, pending: model.seq.pending })
+        const cleared = seqClearAllCore({ ...model.seq, pending: model.seq.pending }, model.seqScene)
         return [
           { ...model, seq: cleared.seq, seqClearArmed: false },
           cleared.requests.map((request) => ({ _tag: "SeqEdit", request })),
         ]
       }
-      const cleared = seqClearAllCore(model.seq)
+      const cleared = seqClearAllCore(model.seq, model.seqScene)
       return [
         { ...model, seq: cleared.seq },
         cleared.requests.map((request) => ({ _tag: "SeqEdit", request })),
@@ -1641,12 +1737,14 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "ClickedSeqCell": {
-      const tr = seqToggle(model.seq, decksOf(model), msg.deckId, msg.step)
+      if (model.seq.scenesBusy) return noCmd(model)
+      const tr = seqToggle(model.seq, decksOf(model), msg.deckId, msg.step, model.seqScene)
       return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
     }
 
     case "ClickedSeqRollCell": {
-      const tr = seqToggleRoll(model.seq, decksOf(model), msg.deckId, msg.step, msg.note)
+      if (model.seq.scenesBusy) return noCmd(model)
+      const tr = seqToggleRoll(model.seq, decksOf(model), msg.deckId, msg.step, msg.note, model.seqScene)
       return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
     }
 
@@ -1655,12 +1753,369 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "SeqEditCompleted": {
-      const seq = seqEditSucceeded(model.seq, msg.state, decksOf(model))
+      const seq = seqEditSucceeded(model.seq, msg.state, decksOf(model), model.seqScene)
       return noCmd({ ...model, seq })
     }
 
     case "SeqEditFailed": {
       return noCmd({ ...model, seq: seqEditFailed(model.seq, msg.message) })
+    }
+
+    // ---- sequencer v2: scenes, history, timing -----------------------------
+    case "ClickedSeqScene": {
+      if (model.seq.scenesBusy || model.seq.pending > 0) return noCmd(model)
+      const index = seqSceneIndex(model.seq.scenes, msg.index)
+      return [
+        {
+          ...model,
+          seqScene: index,
+          seqSceneDialog: { _tag: "None" },
+          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+        },
+        [{ _tag: "SeqSceneLoad", index }],
+      ]
+    }
+
+    case "ClickedSeqSceneRefresh": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      return [
+        { ...model, seq: { ...model.seq, sceneError: null } },
+        [{ _tag: "FetchSeqScenes" }, { _tag: "FetchSeqTiming" }],
+      ]
+    }
+
+    case "ClickedSeqSceneAdd": {
+      if (model.seq.scenesBusy || model.seq.pending > 0) return noCmd(model)
+      return [
+        {
+          ...model,
+          seqSceneDialog: { _tag: "None" },
+          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+        },
+        [{ _tag: "SeqSceneAdd", name: null }],
+      ]
+    }
+
+    case "ClickedSeqSceneDuplicate": {
+      if (model.seq.scenesBusy || model.seq.pending > 0) return noCmd(model)
+      return [
+        {
+          ...model,
+          seqSceneDialog: { _tag: "None" },
+          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+        },
+        [{ _tag: "SeqSceneDuplicate", index: model.seqScene, name: null }],
+      ]
+    }
+
+    case "ClickedSeqSceneRename": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      const scene = model.seq.scenes.find((s) => s.index === model.seqScene)
+      const value = scene?.name ?? `Scene ${model.seqScene + 1}`
+      return noCmd({
+        ...model,
+        seqSceneDialog: { _tag: "Rename", index: model.seqScene, value, error: null },
+      })
+    }
+
+    case "UpdatedSeqSceneRename": {
+      if (model.seqSceneDialog._tag !== "Rename") return noCmd(model)
+      return noCmd({
+        ...model,
+        seqSceneDialog: { ...model.seqSceneDialog, value: msg.value, error: null },
+      })
+    }
+
+    case "ClickedSeqSceneRenameSave": {
+      if (model.seqSceneDialog._tag !== "Rename" || model.seq.scenesBusy) return noCmd(model)
+      const dialog = model.seqSceneDialog
+      const name = dialog.value.trim()
+      if (name === "") {
+        return noCmd({
+          ...model,
+          seqSceneDialog: { ...dialog, error: "name is required" },
+        })
+      }
+      if (Array.from(name).length > 64) {
+        return noCmd({
+          ...model,
+          seqSceneDialog: { ...dialog, error: "name is too long (max 64)" },
+        })
+      }
+      return [
+        {
+          ...model,
+          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+        },
+        [{ _tag: "SeqSceneRename", index: dialog.index, name }],
+      ]
+    }
+
+    case "ClickedSeqSceneRenameCancel": {
+      if (model.seqSceneDialog._tag !== "Rename") return noCmd(model)
+      return noCmd({ ...model, seqSceneDialog: { _tag: "None" } })
+    }
+
+    case "ClickedSeqSceneRemove": {
+      if (model.seq.scenesBusy || model.seq.pending > 0 || model.seqScene <= 0) return noCmd(model)
+      return noCmd({
+        ...model,
+        seqSceneDialog: { _tag: "ConfirmRemove", index: model.seqScene },
+      })
+    }
+
+    case "ClickedSeqSceneRemoveConfirm": {
+      if (
+        model.seqSceneDialog._tag !== "ConfirmRemove" ||
+        model.seq.scenesBusy ||
+        model.seq.pending > 0
+      ) {
+        return noCmd(model)
+      }
+      const index = model.seqSceneDialog.index
+      if (index <= 0) return noCmd({ ...model, seqSceneDialog: { _tag: "None" } })
+      return [
+        {
+          ...model,
+          seqSceneDialog: { _tag: "None" },
+          seq: { ...model.seq, scenesBusy: true, sceneError: null, sceneNotice: null },
+        },
+        [{ _tag: "SeqSceneRemove", index }],
+      ]
+    }
+
+    case "ClickedSeqSceneRemoveCancel": {
+      if (model.seqSceneDialog._tag !== "ConfirmRemove") return noCmd(model)
+      return noCmd({ ...model, seqSceneDialog: { _tag: "None" } })
+    }
+
+    case "ClickedSeqScenePlay": {
+      const seq = model.seq.playing ? seqSceneStop(model.seq) : seqSceneStart(model.seq)
+      if (seq === model.seq) return noCmd(model)
+      const cmd: CoreCmd = model.seq.playing
+        ? { _tag: "SeqSceneStop" }
+        : { _tag: "SeqScenePlay", index: model.seqScene }
+      return [{ ...model, seq }, [cmd]]
+    }
+
+    case "ClickedSeqUndo":
+    case "ClickedSeqRedo": {
+      const deck = focusDeck(model)
+      if (deck === null || model.seq.scenesBusy || model.seq.pending > 0) return noCmd(model)
+      const chan = deckChannel(deck)
+      const cmd: CoreCmd =
+        msg._tag === "ClickedSeqUndo"
+          ? { _tag: "SeqUndo", phrase: model.seqScene, chan }
+          : { _tag: "SeqRedo", phrase: model.seqScene, chan }
+      return [
+        {
+          ...model,
+          seq: {
+            ...model.seq,
+            pending: model.seq.pending + 1,
+            sceneError: null,
+            sceneNotice: null,
+          },
+        },
+        [cmd],
+      ]
+    }
+
+    case "ClickedSeqTimingButton": {
+      const open = !model.seqTimingOpen
+      return [
+        { ...model, seqTimingOpen: open },
+        open && !model.seq.timingLoaded ? [{ _tag: "FetchSeqTiming" }] : [],
+      ]
+    }
+
+    case "UpdatedSeqTimingDraft": {
+      return noCmd({ ...model, seq: seqTimingDraftUpdated(model.seq, msg.field, msg.value) })
+    }
+
+    case "UpdatedSeqTiming": {
+      const value = parseSeqTimingInput(msg.field, msg.value)
+      if (value === null) {
+        return noCmd({
+          ...model,
+          seq: {
+            ...seqTimingDraftCleared(model.seq, msg.field),
+            sceneError: "invalid timing value",
+          },
+        })
+      }
+      return [
+        { ...model, seq: seqTimingCommitted(model.seq, msg.field, value) },
+        [{ _tag: "SeqTimingSet", patch: seqTimingPatchFor(msg.field, value) }],
+      ]
+    }
+
+    case "SeqScenesFetched": {
+      const seq = applySeqScenes(model.seq, msg.scenes)
+      const selected = seqSceneIndex(seq.scenes, model.seqScene)
+      if (selected === model.seqScene) return noCmd({ ...model, seq })
+      return [
+        {
+          ...model,
+          seqScene: selected,
+          seq: { ...seq, scenesBusy: true },
+        },
+        [{ _tag: "SeqSceneLoad", index: selected }],
+      ]
+    }
+
+    case "SeqScenesFailed": {
+      return noCmd({ ...model, seq: { ...model.seq, sceneError: msg.message } })
+    }
+
+    case "SeqSceneLoaded": {
+      if (msg.state.phrase !== model.seqScene) return noCmd(model)
+      const applied = applySeqState(model.seq, msg.state, decksOf(model))
+      return noCmd({
+        ...model,
+        seq: {
+          ...applied,
+          scenes: applied.scenes.map((s) =>
+            s.index === model.seqScene ? { ...s, playing: msg.state.playing } : s,
+          ),
+          scenesBusy: false,
+          sceneError: null,
+          error: null,
+        },
+      })
+    }
+
+    case "SeqSceneLoadFailed": {
+      if (msg.index !== model.seqScene) return noCmd(model)
+      return noCmd({
+        ...model,
+        seq: { ...model.seq, scenesBusy: false, sceneError: msg.message },
+      })
+    }
+
+    case "SeqSceneAdded": {
+      const seq = {
+        ...applySeqScenes(model.seq, msg.scenes),
+        scenesBusy: true,
+        sceneNotice: "scene added",
+      }
+      return [
+        { ...model, seqScene: msg.index, seqSceneDialog: { _tag: "None" }, seq },
+        [{ _tag: "SeqSceneLoad", index: msg.index }],
+      ]
+    }
+
+    case "SeqSceneDuplicated": {
+      const seq = {
+        ...applySeqScenes(model.seq, msg.scenes),
+        scenesBusy: true,
+        sceneNotice: "scene duplicated",
+      }
+      return [
+        { ...model, seqScene: msg.index, seqSceneDialog: { _tag: "None" }, seq },
+        [{ _tag: "SeqSceneLoad", index: msg.index }],
+      ]
+    }
+
+    case "SeqSceneRenamed": {
+      const seq = {
+        ...applySeqScenes(model.seq, msg.scenes),
+        scenesBusy: false,
+        sceneNotice: `renamed to “${msg.name}”`,
+      }
+      return noCmd({ ...model, seqSceneDialog: { _tag: "None" }, seq })
+    }
+
+    case "SeqSceneRemoved": {
+      const base = {
+        ...applySeqScenes(model.seq, msg.scenes),
+        scenesBusy: false,
+        sceneNotice: "scene removed",
+        playing: false,
+        step: 0,
+        playSteps: [],
+      }
+      const selected = seqSceneAfterRemove(model.seqScene, msg.index, msg.scenes.length)
+      if (selected !== model.seqScene) {
+        return [
+          {
+            ...model,
+            seqScene: selected,
+            seqSceneDialog: { _tag: "None" },
+            seq: { ...base, scenesBusy: true },
+          },
+          [{ _tag: "SeqSceneLoad", index: selected }],
+        ]
+      }
+      return noCmd({ ...model, seqSceneDialog: { _tag: "None" }, seq: base })
+    }
+
+    case "SeqScenePlayed": {
+      const seq = seqScenePlaySucceeded(model.seq, msg.state, decksOf(model), model.seqScene)
+      return [{ ...model, seq }, [{ _tag: "FetchSeqScenes" }]]
+    }
+
+    case "SeqSceneStopped": {
+      const seq = seqSceneStopSucceeded(model.seq, msg.state, decksOf(model), model.seqScene)
+      return [{ ...model, seq }, [{ _tag: "FetchSeqScenes" }]]
+    }
+
+    case "SeqScenePlayFailed": {
+      return noCmd({ ...model, seq: seqQueueFailed(model.seq, msg.message) })
+    }
+
+    case "SeqSceneActionFailed": {
+      const dialog =
+        msg.operation === "rename" && model.seqSceneDialog._tag === "Rename"
+          ? { ...model.seqSceneDialog, error: msg.message }
+          : model.seqSceneDialog
+      return noCmd({
+        ...model,
+        seqSceneDialog: dialog,
+        seq: {
+          ...model.seq,
+          scenesBusy: false,
+          sceneError: msg.message,
+          sceneNotice: null,
+        },
+      })
+    }
+
+    case "SeqHistoryCompleted": {
+      const seq = seqHistorySucceeded(
+        model.seq,
+        msg.state,
+        decksOf(model),
+        model.seqScene,
+        msg.kind,
+        msg.changed,
+      )
+      return noCmd({ ...model, seq })
+    }
+
+    case "SeqHistoryFailed": {
+      return noCmd({ ...model, seq: seqQueueFailed(model.seq, msg.message) })
+    }
+
+    case "SeqTimingLoaded": {
+      const seq = applySeqTiming(model.seq, msg.timing)
+      // A first successful load clears a bootstrap fetch error; a resync after
+      // a rejected set keeps that rejection visible in the scene notice.
+      return noCmd({
+        ...model,
+        seq: !model.seq.timingLoaded ? { ...seq, sceneError: null } : seq,
+      })
+    }
+
+    case "SeqTimingFailed": {
+      return noCmd({ ...model, seq: { ...model.seq, sceneError: msg.message } })
+    }
+
+    case "SeqTimingSetFailed": {
+      return [
+        { ...model, seq: { ...model.seq, sceneError: msg.message } },
+        [{ _tag: "FetchSeqTiming" }],
+      ]
     }
 
     // ---- sound: presets ----------------------------------------------------
@@ -2541,6 +2996,203 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       })
     }
 
+    // ---- setlist -----------------------------------------------------------
+    case "ClickedSetlistButton": {
+      if (model.setlistOpen) return noCmd({ ...model, setlistOpen: false })
+      if (model.setlist._tag === "Closed" || model.setlist._tag === "Failed") {
+        return [
+          { ...model, setlistOpen: true, setlist: { _tag: "Loading" } },
+          [{ _tag: "FetchSetlist" }],
+        ]
+      }
+      return noCmd({ ...model, setlistOpen: true })
+    }
+
+    case "ClickedCloseSetlist": {
+      return model.setlistOpen ? noCmd({ ...model, setlistOpen: false }) : noCmd(model)
+    }
+
+    case "ClickedRefreshSetlist": {
+      return [{ ...model, setlist: { _tag: "Loading" } }, [{ _tag: "FetchSetlist" }]]
+    }
+
+    case "SetlistFetched": {
+      if (model.setlist._tag !== "Loading") return noCmd(model)
+      return noCmd({ ...model, setlist: initialSetlistReady(msg.view) })
+    }
+
+    case "SetlistFetchFailed": {
+      if (model.setlist._tag !== "Loading") return noCmd(model)
+      return noCmd({ ...model, setlist: { _tag: "Failed", message: msg.message } })
+    }
+
+    case "UpdatedSetlistSnapshotChoice": {
+      if (model.setlist._tag !== "Ready") return noCmd(model)
+      return noCmd({ ...model, setlist: { ...model.setlist, snapshotChoice: msg.value } })
+    }
+
+    case "UpdatedSetlistZs3Choice": {
+      if (model.setlist._tag !== "Ready") return noCmd(model)
+      return noCmd({ ...model, setlist: { ...model.setlist, zs3Choice: msg.value } })
+    }
+
+    case "ClickedSetlistAddSnapshot": {
+      if (model.setlist._tag !== "Ready" || model.setlist.busy) return noCmd(model)
+      const snapshot = setlistSnapshotChoice(model.setlist)
+      if (snapshot === "") {
+        return noCmd({
+          ...model,
+          setlist: { ...model.setlist, error: "no snapshot available to add", notice: null },
+        })
+      }
+      return [
+        { ...model, setlist: { ...model.setlist, busy: true, error: null, notice: null } },
+        [{ _tag: "SetlistAdd", target: { _tag: "Snapshot", snapshot } }],
+      ]
+    }
+
+    case "ClickedSetlistAddZs3": {
+      if (model.setlist._tag !== "Ready" || model.setlist.busy) return noCmd(model)
+      const zs3Id = setlistZs3Choice(model.setlist)
+      if (zs3Id === "") {
+        return noCmd({
+          ...model,
+          setlist: { ...model.setlist, error: "no ZS3 in the current snapshot", notice: null },
+        })
+      }
+      return [
+        { ...model, setlist: { ...model.setlist, busy: true, error: null, notice: null } },
+        [{ _tag: "SetlistAdd", target: { _tag: "Zs3", zs3Id } }],
+      ]
+    }
+
+    case "ClickedSetlistRemove": {
+      if (model.setlist._tag !== "Ready" || model.setlist.busy) return noCmd(model)
+      return [
+        { ...model, setlist: { ...model.setlist, busy: true, error: null, notice: null } },
+        [{ _tag: "SetlistRemove", id: msg.id }],
+      ]
+    }
+
+    case "ClickedSetlistMove": {
+      if (model.setlist._tag !== "Ready" || model.setlist.busy) return noCmd(model)
+      if (msg.delta === 0) return noCmd(model)
+      return [
+        { ...model, setlist: { ...model.setlist, busy: true, error: null, notice: null } },
+        [{ _tag: "SetlistMove", id: msg.id, delta: msg.delta }],
+      ]
+    }
+
+    case "ClickedSetlistLoad": {
+      if (model.setlist._tag !== "Ready" || model.setlist.busy) return noCmd(model)
+      return [
+        { ...model, setlist: { ...model.setlist, busy: true, error: null, notice: null } },
+        [{ _tag: "SetlistLoad", id: msg.id }],
+      ]
+    }
+
+    case "ClickedSetlistStep": {
+      if (model.setlist._tag !== "Ready" || model.setlist.busy) return noCmd(model)
+      if (model.setlist.view.items.length === 0) return noCmd(model)
+      return [
+        { ...model, setlist: { ...model.setlist, busy: true, error: null, notice: null } },
+        [{ _tag: "SetlistStep", forward: msg.forward }],
+      ]
+    }
+
+    case "SetlistAdded": {
+      if (model.setlist._tag !== "Ready") return noCmd(model)
+      return noCmd({
+        ...model,
+        setlist: {
+          ...model.setlist,
+          view: msg.view,
+          busy: false,
+          error: null,
+          notice: setlistAddedNotice(msg.item),
+        },
+      })
+    }
+
+    case "SetlistRemoved": {
+      if (model.setlist._tag !== "Ready") return noCmd(model)
+      return noCmd({
+        ...model,
+        setlist: {
+          ...model.setlist,
+          view: msg.view,
+          busy: false,
+          error: null,
+          notice: setlistRemovedNotice(msg.item),
+        },
+      })
+    }
+
+    case "SetlistMoved": {
+      if (model.setlist._tag !== "Ready") return noCmd(model)
+      return noCmd({
+        ...model,
+        setlist: {
+          ...model.setlist,
+          view: msg.view,
+          busy: false,
+          error: null,
+          notice: setlistMovedNotice(msg.item),
+        },
+      })
+    }
+
+    case "SetlistLoaded": {
+      if (model.setlist._tag !== "Ready") return noCmd(model)
+      const next: AppModel = {
+        ...model,
+        selectedProcId: null,
+        sound: resetSoundAfterRestore(model.sound),
+        setlist: {
+          ...model.setlist,
+          view: msg.view,
+          busy: false,
+          error: null,
+          notice: setlistLoadedNotice(msg.item),
+          snapshotChoice: "",
+          zs3Choice: "",
+        },
+      }
+      if (!msg.changed) return noCmd(next)
+      return [next, [{ _tag: "RefreshAll", reason: "restore" }]]
+    }
+
+    case "SetlistStepped": {
+      if (model.setlist._tag !== "Ready") return noCmd(model)
+      const next: AppModel = {
+        ...model,
+        setlist: {
+          ...model.setlist,
+          view: msg.view,
+          busy: false,
+          error: null,
+          notice: setlistStepNotice(msg.item, msg.changed, msg.forward),
+        },
+      }
+      if (!msg.changed) return noCmd(next)
+      return [
+        {
+          ...next,
+          selectedProcId: null,
+          sound: resetSoundAfterRestore(next.sound),
+        },
+        [{ _tag: "RefreshAll", reason: "restore" }],
+      ]
+    }
+
+    case "SetlistActionFailed": {
+      if (model.setlist._tag !== "Ready") return noCmd(model)
+      return noCmd({
+        ...model,
+        setlist: { ...model.setlist, busy: false, error: msg.message, notice: null },
+      })
+    }
+
     case "BackendRefreshed": {
       let next = model
       if (msg.state !== null) {
@@ -2548,7 +3200,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         next = applied.model
       }
       if (msg.seq !== null) {
-        next = { ...next, seq: seqPollState(next.seq, msg.seq, decksOf(next)) }
+        next = { ...next, seq: seqPollState(next.seq, msg.seq, decksOf(next), next.seqScene) }
       }
       if (msg.lp !== null) next = applyLp(next, msg.lp)
       const ensured = ensureResources(next)

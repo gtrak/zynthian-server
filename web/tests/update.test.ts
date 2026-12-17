@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { DEFAULT_PROPS, EMPTY_MODEL, EMPTY_STATS, type AppModel, type MonitorState } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
-import type { CoreCmd } from "../domain/commands.js"
+import { makeLpSet, type CoreCmd } from "../domain/commands.js"
 import { update } from "../core/update.js"
 import { hitSurface, padCenter, padGeom, topCenter } from "../core/canvas.js"
 import { baseModel, bootstrappedMsg, deck, seqStateFixture } from "./fixtures.js"
@@ -244,7 +244,7 @@ describe("surface, canvas pointers and shortcuts", () => {
   test("pad controls build Lp set commands; pad mode also switches surface", () => {
     const m = baseModel()
     expect(step(m, AppMessage.SelectedPadMixFn({ mixFn: "volume" }))[1]).toEqual([
-      { _tag: "LpAction", action: { _tag: "Set", padMode: null, mixFn: "volume", armedChan: null, armedDeck: null, root: null, scale: null, octave: null, padPage: null, rollBase: null } },
+      { _tag: "LpAction", action: { _tag: "Set", padMode: null, mixFn: "volume", armedChan: null, armedDeck: null, root: null, scale: null, octave: null, padPage: null, rollBase: null, setlistPage: null } },
     ])
     expect(step(m, AppMessage.SelectedPadRoot({ root: 5 }))[1][0]).toMatchObject({ _tag: "LpAction", action: { _tag: "Set", root: 5 } })
     expect(step(m, AppMessage.SelectedPadScale({ scale: "major" }))[1][0]).toMatchObject({ _tag: "LpAction", action: { _tag: "Set", scale: "major" } })
@@ -257,6 +257,10 @@ describe("surface, canvas pointers and shortcuts", () => {
     const padM = { ...baseModel(), surface: "pads" as const }
     expect(step(padM, AppMessage.ShortcutTogglePadMode())[1][0]).toMatchObject({ _tag: "LpAction", action: { _tag: "Set", padMode: "roll" } })
     expect(step({ ...padM, lp: { ...padM.lp, padMode: "roll" } }, AppMessage.ShortcutTogglePadMode())[1][0]).toMatchObject({ _tag: "LpAction", action: { _tag: "Set", padMode: "notes" } })
+    const [setlistMode, setlistCmds] = step(baseModel(), AppMessage.SelectedPadMode({ padMode: "setlist" }))
+    expect(setlistMode.surface).toBe("pads")
+    expect(setlistCmds[setlistCmds.length - 1]).toMatchObject({ _tag: "LpAction", action: { _tag: "Set", padMode: "setlist" } })
+    expect(step(padM, AppMessage.RequestedLpAction({ action: makeLpSet({ setlistPage: 1 }) }))[1][0]).toMatchObject({ _tag: "LpAction", action: { _tag: "Set", setlistPage: 1 } })
   })
 })
 
@@ -562,15 +566,15 @@ describe("sequencer UI transitions", () => {
     expect(t.seq.tempo).toBe(130.56)
     expect(tc[0]).toEqual({ _tag: "SeqEdit", request: { _tag: "Tempo", bpm: 130.56 } })
     const [len, lc] = step(m, AppMessage.UpdatedSeqLength({ steps: 8 }))
-    expect(lc[0]).toEqual({ _tag: "SeqEdit", request: { _tag: "Length", chan: 0, steps: 8 } })
+    expect(lc[0]).toEqual({ _tag: "SeqEdit", request: { _tag: "Length", phrase: 0, chan: 0, steps: 8 } })
     expect(len.seq.pending).toBe(1)
     const [pref] = step(m, AppMessage.UpdatedSeqRowNote({ deckId: 2, value: "67" }))
     expect(pref.seq.notePrefs).toEqual([{ chan: 0, note: 67 }])
     const [cell, cc] = step(pref, AppMessage.ClickedSeqCell({ deckId: 2, step: 0 }))
-    expect(cc).toEqual([{ _tag: "SeqEdit", request: { _tag: "NoteAdd", chan: 0, step: 0, note: 67, velocity: 100, duration: 1 } }])
+    expect(cc).toEqual([{ _tag: "SeqEdit", request: { _tag: "NoteAdd", phrase: 0, chan: 0, step: 0, note: 67, velocity: 100, duration: 1 } }])
     expect(cell.seq.pending).toBe(1)
     const [roll, rc] = step(m, AppMessage.ClickedSeqRollCell({ deckId: 2, step: 2, note: 70 }))
-    expect(rc[0]).toEqual({ _tag: "SeqEdit", request: { _tag: "NoteAdd", chan: 0, step: 2, note: 70, velocity: 100, duration: 1 } })
+    expect(rc[0]).toEqual({ _tag: "SeqEdit", request: { _tag: "NoteAdd", phrase: 0, chan: 0, step: 2, note: 70, velocity: 100, duration: 1 } })
     // compact clear is two-step with cancellation timer
     const c = compact(baseModel())
     const [armed, ac] = step(c, AppMessage.ClickedSeqClear())
@@ -579,11 +583,11 @@ describe("sequencer UI transitions", () => {
     expect(step(armed, AppMessage.SeqClearTimerElapsed())[0].seqClearArmed).toBe(false)
     const [cleared, clc] = step(armed, AppMessage.ClickedSeqClear())
     expect(cleared.seqClearArmed).toBe(false)
-    expect(clc).toEqual([{ _tag: "SeqEdit", request: { _tag: "Clear", chan: null } }])
+    expect(clc).toEqual([{ _tag: "SeqEdit", request: { _tag: "Clear", phrase: 0, chan: null } }])
     // desktop clear is immediate
     const [deskClear, dc] = step(m, AppMessage.ClickedSeqClear())
     expect(deskClear.seqClearArmed).toBe(false)
-    expect(dc).toEqual([{ _tag: "SeqEdit", request: { _tag: "Clear", chan: null } }])
+    expect(dc).toEqual([{ _tag: "SeqEdit", request: { _tag: "Clear", phrase: 0, chan: null } }])
   })
 
   test("seq view persists and polling/failed/completed results reconcile", () => {
@@ -597,11 +601,11 @@ describe("sequencer UI transitions", () => {
     const pending = { ...polled, seq: { ...polled.seq, pending: 1 } }
     expect(step(pending, AppMessage.SeqStatePolled({ state }))[0].seq.loaded).toBe(true) // ignored (same seq)
     const [started] = step(polled, AppMessage.ClickedSeqPlay())
-    const [ph] = step({ ...started, seq: { ...started.seq, pending: 0 } }, AppMessage.SeqPlayheadPolled({ playhead: { ok: true, beat: 2, playing: true, playingSequences: 1, step: 4, decks: [{ chan: 0, playState: 1, playStep: 4 }] } }))
+    const [ph] = step({ ...started, seq: { ...started.seq, pending: 0 } }, AppMessage.SeqPlayheadPolled({ phrase: 0, playhead: { ok: true, beat: 2, playing: true, playingSequences: 1, step: 4, decks: [{ chan: 0, playState: 1, playStep: 4 }] } }))
     expect(ph.seq.step).toBe(4)
     expect(ph.seq.playing).toBe(true)
     // while an edit is pending the poll is ignored
-    expect(step(started, AppMessage.SeqPlayheadPolled({ playhead: { ok: true, beat: 2, playing: true, playingSequences: 1, step: 4, decks: [] } }))[0].seq.pending).toBe(1)
+    expect(step(started, AppMessage.SeqPlayheadPolled({ phrase: 0, playhead: { ok: true, beat: 2, playing: true, playingSequences: 1, step: 4, decks: [] } }))[0].seq.pending).toBe(1)
     const [fail] = step(m, AppMessage.SeqPollFailed({ message: "engine down" }))
     expect(fail.seq.error).toBe("engine down")
     const [done] = step({ ...started, seq: { ...started.seq, pending: 1 } }, AppMessage.SeqEditCompleted({ state }))

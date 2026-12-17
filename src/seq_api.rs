@@ -19,7 +19,7 @@
 
 use topcoat::router::{StatusCode, content::Json};
 
-use crate::seq_rpc::{SeqError, SeqRpc};
+use crate::seq_rpc::{SeqError, SeqRpc, expect_bool, expect_f32, expect_u8, expect_u32};
 use serde_json::{Value, json};
 
 /// Layout constants (see module docs).
@@ -34,7 +34,7 @@ pub(crate) const SEQ_PLAYING: u8 = 1;
 
 /// `constants.h`: `TRANSPORT_CLIENT_ZYNSEQ 1` (registered by `setPlayState`);
 /// the web UI registers its own client id (free slot 4).
-const TRANSPORT_CLIENT_WEBUI: u8 = 4;
+pub(crate) const TRANSPORT_CLIENT_WEBUI: u8 = 4;
 
 /// `MIDI_NOTE_ON` in the pattern event list.
 const MIDI_NOTE_ON: u64 = 0x90;
@@ -45,9 +45,12 @@ const DEFAULT_DURATION: f32 = 1.0;
 // ---------------------------------------------------------------------------
 // Errors
 
+#[derive(Debug)]
 pub enum SeqApiError {
     BadRequest(String),
     Seq(SeqError),
+    /// Local metadata persistence failure (not an engine error).
+    Internal(String),
 }
 
 impl From<SeqError> for SeqApiError {
@@ -71,14 +74,21 @@ pub fn reply(result: Result<Value, SeqApiError>) -> (StatusCode, Json<Value>) {
                     StatusCode::BAD_GATEWAY,
                     format!("zynseq bridge error: {message}"),
                 ),
+                SeqApiError::Internal(message) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, message)
+                }
             };
             (status, Json(json!({"ok": false, "error": message})))
         }
     }
 }
 
-fn bad_request(message: impl Into<String>) -> SeqApiError {
+pub(crate) fn bad_request(message: impl Into<String>) -> SeqApiError {
     SeqApiError::BadRequest(message.into())
+}
+
+pub(crate) fn internal_error(message: impl Into<String>) -> SeqApiError {
+    SeqApiError::Internal(message.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -105,18 +115,25 @@ pub struct NoteReq {
     pub duration: Option<f32>,
     #[serde(default)]
     pub remove: bool,
+    /// Scene/phrase row; 0 (the default) preserves the original API.
+    #[serde(default)]
+    pub phrase: u8,
 }
 
 #[derive(serde::Deserialize, Default)]
 pub struct ClearReq {
     #[serde(default)]
     pub chan: Option<u8>,
+    #[serde(default)]
+    pub phrase: u8,
 }
 
 #[derive(serde::Deserialize)]
 pub struct LengthReq {
     pub chan: u8,
     pub steps: u32,
+    #[serde(default)]
+    pub phrase: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +196,20 @@ pub struct SeqPlayheadView {
     pub decks: Vec<SeqPlayDeckView>,
 }
 
-fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, SeqError> {
+/// Engine timing controls.  Metronome mode/volume are engine-global; swing
+/// amount/div and quantize are per-pattern in libzynseq.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeqTimingView {
+    pub ok: bool,
+    pub metronome_mode: u8,
+    pub metronome_volume: f32,
+    pub swing_amount: f32,
+    pub swing_div: u32,
+    pub quantize: u8,
+}
+
+pub(crate) fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, SeqError> {
     serde_json::to_value(value).map_err(|e| SeqError::Rpc(format!("serialize view: {e}")))
 }
 
@@ -204,6 +234,191 @@ pub fn deck_channels() -> Vec<u8> {
         }
     }
     channels
+}
+
+// ---------------------------------------------------------------------------
+// JSON body / engine-state helpers
+
+pub(crate) fn validate_chan(chan: u8) -> Result<(), SeqApiError> {
+    if chan > 15 {
+        return Err(bad_request(format!("chan {chan} out of range 0..15")));
+    }
+    Ok(())
+}
+
+/// Parse a POST body as a JSON object.  An empty body is `{}` so endpoints
+/// whose fields are all optional accept `POST` without a body; malformed JSON
+/// and non-object bodies become a JSON 400 instead of the extractor's
+/// plain-text rejection.
+pub(crate) fn parse_json_object(raw: &str, what: &str) -> Result<Value, SeqApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    let value: Value = serde_json::from_str(trimmed)
+        .map_err(|e| bad_request(format!("invalid {what} request body: {e}")))?;
+    if !value.is_object() {
+        return Err(bad_request(format!(
+            "invalid {what} request body: expected an object"
+        )));
+    }
+    Ok(value)
+}
+
+pub(crate) fn body_u8(obj: &Value, field: &str) -> Result<u8, SeqApiError> {
+    let value = obj
+        .get(field)
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| bad_request(format!("{field} is required")))?;
+    let n = value
+        .as_u64()
+        .ok_or_else(|| bad_request(format!("{field} must be an integer 0..255")))?;
+    u8::try_from(n).map_err(|_| bad_request(format!("{field} {n} out of range 0..255")))
+}
+
+pub(crate) fn body_optional_string(
+    obj: &Value,
+    field: &str,
+) -> Result<Option<String>, SeqApiError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(bad_request(format!("{field} must be a string"))),
+    }
+}
+
+/// Number of phrase rows in scene 0 from the `getState()` JSON.
+pub(crate) fn phrase_count(engine_state: &Value) -> usize {
+    engine_state
+        .pointer("/scenes/0/phrases")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0)
+}
+
+fn phrase_json(engine_state: &Value, phrase: usize) -> Option<&Value> {
+    engine_state
+        .pointer("/scenes/0/phrases")?
+        .as_array()?
+        .get(phrase)
+}
+
+fn sequence_json(engine_state: &Value, phrase: usize, chan: u8) -> Option<&Value> {
+    phrase_json(engine_state, phrase)?
+        .get("sequences")?
+        .as_array()?
+        .get(usize::from(chan))
+}
+
+/// Pattern id attached at `(scene 0, phrase, sequence = chan, track 0, pos 0)`
+/// in the `getState()` JSON.
+pub(crate) fn phrase_deck_pattern(
+    engine_state: &Value,
+    phrase: usize,
+    chan: u8,
+) -> Option<u32> {
+    let track = sequence_json(engine_state, phrase, chan)?
+        .get("tracks")?
+        .as_array()?
+        .first()?;
+    let id = track.get("patns")?.get("0")?.as_u64()?;
+    u32::try_from(id).ok()
+}
+
+pub(crate) fn phrase_deck_patterns(
+    engine_state: &Value,
+    phrase: usize,
+    channels: &[u8],
+) -> Vec<Option<u32>> {
+    channels
+        .iter()
+        .map(|&chan| phrase_deck_pattern(engine_state, phrase, chan))
+        .collect()
+}
+
+/// Whether a deck sequence's play state in `phrase` is not `STOPPED`.
+pub(crate) fn phrase_sequence_playing(
+    engine_state: &Value,
+    phrase: usize,
+    chan: u8,
+) -> bool {
+    sequence_json(engine_state, phrase, chan)
+        .and_then(|seq| seq.get("state"))
+        .and_then(Value::as_u64)
+        .is_some_and(|state| play_state_is_playing(state as u8))
+}
+
+pub(crate) fn phrase_any_deck_playing(
+    engine_state: &Value,
+    phrase: usize,
+    channels: &[u8],
+) -> bool {
+    channels
+        .iter()
+        .any(|&chan| phrase_sequence_playing(engine_state, phrase, chan))
+}
+
+/// Raw event arrays of a pattern from `getState().patns`; empty when the
+/// pattern is empty (libzynseq omits empty patterns from `patns`).
+pub(crate) fn pattern_events(engine_state: &Value, pattern: u32) -> Vec<Value> {
+    engine_state
+        .get("patns")
+        .and_then(|patns| patns.get(pattern.to_string()))
+        .and_then(|patn| patn.get("events"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn collect_phrase_pattern_ids(phrase: &Value, ids: &mut std::collections::HashSet<u32>) {
+    let Some(sequences) = phrase.get("sequences").and_then(Value::as_array) else {
+        return;
+    };
+    for sequence in sequences {
+        let Some(tracks) = sequence.get("tracks").and_then(Value::as_array) else {
+            continue;
+        };
+        for track in tracks {
+            let Some(patns) = track.get("patns").and_then(Value::as_object) else {
+                continue;
+            };
+            for id in patns.values() {
+                if let Some(id) = id.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+}
+
+/// Every pattern id attached anywhere in scene 0's phrase rows.
+pub(crate) fn all_attached_pattern_ids(
+    engine_state: &Value,
+) -> std::collections::HashSet<u32> {
+    let mut ids = std::collections::HashSet::new();
+    if let Some(phrases) = engine_state
+        .pointer("/scenes/0/phrases")
+        .and_then(Value::as_array)
+    {
+        for phrase in phrases {
+            collect_phrase_pattern_ids(phrase, &mut ids);
+        }
+    }
+    ids
+}
+
+/// True when `phrase` carries any pattern id not present in `before`; used to
+/// locate where the engine placed a freshly duplicated phrase.
+pub(crate) fn phrase_has_new_pattern(
+    engine_state: &Value,
+    phrase: usize,
+    before: &std::collections::HashSet<u32>,
+) -> bool {
+    let mut ids = std::collections::HashSet::new();
+    if let Some(phrase_json) = phrase_json(engine_state, phrase) {
+        collect_phrase_pattern_ids(phrase_json, &mut ids);
+    }
+    ids.iter().any(|id| !before.contains(id))
 }
 
 // ---------------------------------------------------------------------------
@@ -286,18 +501,19 @@ async fn deck_view(
     engine_state: &Value,
     chan: u8,
     ppqn: u32,
+    phrase: u8,
 ) -> Result<SeqDeckView, SeqError> {
     let pattern = rpc
-        .get_pattern(SEQ_SCENE, SEQ_PHRASE, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
+        .get_pattern(SEQ_SCENE, phrase, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
         .await?;
-    let play_state = rpc.get_play_state(SEQ_SCENE, SEQ_PHRASE, chan).await?;
+    let play_state = rpc.get_play_state(SEQ_SCENE, phrase, chan).await?;
     let position = rpc
-        .get_sequence_play_position(SEQ_SCENE, SEQ_PHRASE, chan)
+        .get_sequence_play_position(SEQ_SCENE, phrase, chan)
         .await?;
     let mut view = SeqDeckView {
         chan,
         scene: SEQ_SCENE,
-        phrase: SEQ_PHRASE,
+        phrase,
         sequence: chan,
         track: SEQ_TRACK,
         pattern,
@@ -322,15 +538,42 @@ async fn deck_view(
     Ok(view)
 }
 
+/// Validate a non-default phrase index against the engine's phrase count.
+/// Phrase 0 is the fixed default lane and is not probed (keeps the default
+/// endpoints' RPC count unchanged).
+pub(crate) async fn validate_phrase(rpc: &SeqRpc, phrase: u8) -> Result<(), SeqApiError> {
+    if phrase == SEQ_PHRASE {
+        return Ok(());
+    }
+    let engine_state = rpc.get_state().await?;
+    let count = phrase_count(&engine_state);
+    if usize::from(phrase) >= count {
+        return Err(bad_request(format!(
+            "phrase {phrase} out of range (0..{count})"
+        )));
+    }
+    Ok(())
+}
+
 /// `GET /api/seq/state` (and the reply of every mutation).
 pub async fn state(rpc: &SeqRpc) -> Result<Value, SeqApiError> {
-    let view = state_view(rpc).await?;
+    state_value(rpc, SEQ_PHRASE).await
+}
+
+/// `SeqStateView` as JSON for `phrase`.
+pub(crate) async fn state_value(rpc: &SeqRpc, phrase: u8) -> Result<Value, SeqApiError> {
+    let view = state_view_for_phrase(rpc, phrase).await?;
     to_value(&view).map_err(SeqApiError::Seq)
 }
 
 /// The engine-backed sequencer view as a typed struct (used by both the HTTP
 /// route and the Launchpad surface; one engine mapping for both).
 pub async fn state_view(rpc: &SeqRpc) -> Result<SeqStateView, SeqError> {
+    state_view_for_phrase(rpc, SEQ_PHRASE).await
+}
+
+/// `SeqStateView` computed for one scene/phrase row.
+pub async fn state_view_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<SeqStateView, SeqError> {
     let engine_state = rpc.get_state().await?;
     let tempo = rpc.get_tempo().await?;
     let bpb = rpc.get_bpb().await?;
@@ -340,7 +583,7 @@ pub async fn state_view(rpc: &SeqRpc) -> Result<SeqStateView, SeqError> {
 
     let mut decks = Vec::new();
     for chan in deck_channels() {
-        decks.push(deck_view(rpc, &engine_state, chan, ppqn).await?);
+        decks.push(deck_view(rpc, &engine_state, chan, ppqn, phrase).await?);
     }
     let playing = decks.iter().any(|d| play_state_is_playing(d.play_state));
     let step = decks
@@ -352,7 +595,7 @@ pub async fn state_view(rpc: &SeqRpc) -> Result<SeqStateView, SeqError> {
     Ok(SeqStateView {
         ok: true,
         scene: SEQ_SCENE,
-        phrase: SEQ_PHRASE,
+        phrase,
         tempo,
         bpb,
         beat,
@@ -363,19 +606,64 @@ pub async fn state_view(rpc: &SeqRpc) -> Result<SeqStateView, SeqError> {
     })
 }
 
+/// Parse the optional `?phrase=N` query for `/api/seq/playhead`.
+pub fn parse_phrase_query(query: Option<&str>) -> Result<Option<u8>, SeqApiError> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut phrase = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != "phrase" {
+            continue;
+        }
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad_request(format!(
+                "invalid phrase query '{value}' (expected an integer 0..255)"
+            )));
+        }
+        let parsed = value
+            .parse::<u8>()
+            .map_err(|_| bad_request(format!("invalid phrase query '{value}'")))?;
+        phrase = Some(parsed);
+    }
+    Ok(phrase)
+}
+
 /// `GET /api/seq/playhead`: cheap scalar-only poll for the playhead while
 /// playing (no `getState()`).
 pub async fn playhead(rpc: &SeqRpc) -> Result<Value, SeqApiError> {
+    playhead_for_phrase(rpc, SEQ_PHRASE).await
+}
+
+/// Playhead poll for one scene/phrase row (`?phrase=N`).
+pub async fn playhead_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<Value, SeqApiError> {
+    let channels = deck_channels();
+    if phrase != SEQ_PHRASE {
+        // Cheap existence probe: every phrase created by libzynseq has track 0
+        // on sequence 0, while a nonexistent phrase reports 0 tracks.
+        let probe = channels.first().copied().unwrap_or(0);
+        if rpc
+            .get_tracks_in_sequence(SEQ_SCENE, phrase, probe)
+            .await?
+            == 0
+        {
+            return Err(bad_request(format!("phrase {phrase} does not exist")));
+        }
+    }
     let beat = rpc.get_beat().await?;
     let playing_sequences = rpc.get_playing_sequences().await?;
     let mut decks = Vec::new();
-    for chan in deck_channels() {
-        let play_state = rpc.get_play_state(SEQ_SCENE, SEQ_PHRASE, chan).await?;
+    for chan in channels {
+        let play_state = rpc.get_play_state(SEQ_SCENE, phrase, chan).await?;
         let position = rpc
-            .get_sequence_play_position(SEQ_SCENE, SEQ_PHRASE, chan)
+            .get_sequence_play_position(SEQ_SCENE, phrase, chan)
             .await?;
         let pattern = rpc
-            .get_pattern(SEQ_SCENE, SEQ_PHRASE, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
+            .get_pattern(SEQ_SCENE, phrase, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
             .await?;
         let clocks_per_step = match pattern {
             Some(pattern) => rpc.get_clocks_per_step(pattern).await?,
@@ -491,38 +779,42 @@ async fn stop(rpc: &SeqRpc, channels: &[u8]) -> Result<(), SeqError> {
     Ok(())
 }
 
-/// Make sure `(scene 0, phrase 0, sequence = chan, track 0, position 0)` has a
+/// Make sure `(scene 0, phrase, sequence = chan, track 0, position 0)` has a
 /// pattern; creates the track/pattern when the slot is empty.
-async fn ensure_pattern(rpc: &SeqRpc, chan: u8) -> Result<u32, SeqApiError> {
+pub(crate) async fn ensure_pattern(
+    rpc: &SeqRpc,
+    phrase: u8,
+    chan: u8,
+) -> Result<u32, SeqApiError> {
     if let Some(pattern) = rpc
-        .get_pattern(SEQ_SCENE, SEQ_PHRASE, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
+        .get_pattern(SEQ_SCENE, phrase, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
         .await?
     {
         return Ok(pattern);
     }
     let mut track = SEQ_TRACK;
     if rpc
-        .get_tracks_in_sequence(SEQ_SCENE, SEQ_PHRASE, chan)
+        .get_tracks_in_sequence(SEQ_SCENE, phrase, chan)
         .await?
         == 0
     {
         track = rpc
-            .add_track_to_sequence(SEQ_SCENE, SEQ_PHRASE, chan, u32::MAX)
+            .add_track_to_sequence(SEQ_SCENE, phrase, chan, u32::MAX)
             .await?;
     }
     if rpc
-        .get_channel(SEQ_SCENE, SEQ_PHRASE, chan, track)
+        .get_channel(SEQ_SCENE, phrase, chan, track)
         .await?
         != chan
     {
-        rpc.set_channel(SEQ_SCENE, SEQ_PHRASE, chan, track, chan)
+        rpc.set_channel(SEQ_SCENE, phrase, chan, track, chan)
             .await?;
     }
     let pattern = rpc.create_pattern().await?;
     let attached = rpc
         .add_pattern(
             SEQ_SCENE,
-            SEQ_PHRASE,
+            phrase,
             chan,
             track,
             SEQ_PATTERN_POSITION,
@@ -536,7 +828,7 @@ async fn ensure_pattern(rpc: &SeqRpc, chan: u8) -> Result<u32, SeqApiError> {
         ))));
     }
     match rpc
-        .get_pattern(SEQ_SCENE, SEQ_PHRASE, chan, track, SEQ_PATTERN_POSITION)
+        .get_pattern(SEQ_SCENE, phrase, chan, track, SEQ_PATTERN_POSITION)
         .await?
     {
         Some(actual) if actual == pattern => Ok(pattern),
@@ -546,10 +838,13 @@ async fn ensure_pattern(rpc: &SeqRpc, chan: u8) -> Result<u32, SeqApiError> {
     }
 }
 
-/// `POST /api/seq/note` `{chan, step, note, velocity?, duration?, remove?}`.
+/// `POST /api/seq/note` `{chan, step, note, velocity?, duration?, remove?,
+/// phrase?}`.
 ///
-/// Add (or replace) a note on the deck channel's pattern, or remove it when
-/// `remove` is true.  Creates the pattern first when the lane is empty.
+/// Add (or replace) a note on the deck channel's pattern in `phrase`
+/// (default 0), or remove it when `remove` is true.  Creates the pattern first
+/// when the lane is empty and snapshots the edited pattern so `/api/seq/undo`
+/// can revert it (libzynseq does not snapshot edits automatically).
 pub async fn note(rpc: &SeqRpc, req: &NoteReq) -> Result<Value, SeqApiError> {
     let view = note_view(rpc, req).await?;
     to_value(&view).map_err(SeqApiError::Seq)
@@ -576,12 +871,13 @@ pub async fn note_view(rpc: &SeqRpc, req: &NoteReq) -> Result<SeqStateView, SeqA
             "duration {duration} out of range (0, 1024]"
         )));
     }
+    validate_phrase(rpc, req.phrase).await?;
 
     let pattern = if req.remove {
-        rpc.get_pattern(SEQ_SCENE, SEQ_PHRASE, req.chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
+        rpc.get_pattern(SEQ_SCENE, req.phrase, req.chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
             .await?
     } else {
-        Some(ensure_pattern(rpc, req.chan).await?)
+        Some(ensure_pattern(rpc, req.phrase, req.chan).await?)
     };
 
     if let Some(pattern) = pattern {
@@ -595,29 +891,45 @@ pub async fn note_view(rpc: &SeqRpc, req: &NoteReq) -> Result<SeqStateView, SeqA
                 )));
             }
         }
-        // selectPattern then act immediately: both run under the bridge's
-        // engine mutex, so keep them adjacent.
-        rpc.select_pattern(pattern).await?;
         if req.remove {
-            rpc.remove_note(req.step, req.note).await?;
+            // selectPattern + mutate + snapshot over one connection: the
+            // bridge answers in order, so no other handler can change
+            // g_pPattern in between.
+            rpc.call_batch(&[
+                ("selectPattern", json!([pattern])),
+                ("removeNote", json!([req.step, req.note])),
+                ("savePatternSnapshot", json!([])),
+            ])
+            .await?;
         } else {
-            let added = rpc
-                .add_note(req.step, req.note, velocity, duration, 0.0)
+            let replies = rpc
+                .call_batch(&[
+                    ("selectPattern", json!([pattern])),
+                    ("addNote", json!([req.step, req.note, velocity, duration, 0.0])),
+                ])
                 .await?;
+            let added = expect_bool(&replies[1].result, "addNote")?;
             if !added {
                 return Err(bad_request(format!(
                     "addNote rejected step {} note {}",
                     req.step, req.note
                 )));
             }
+            rpc.call_batch(&[
+                ("selectPattern", json!([pattern])),
+                ("savePatternSnapshot", json!([])),
+            ])
+            .await?;
         }
     }
 
-    state_view(rpc).await.map_err(SeqApiError::Seq)
+    state_view_for_phrase(rpc, req.phrase)
+        .await
+        .map_err(SeqApiError::Seq)
 }
 
-/// `POST /api/seq/clear` `{chan?}`: clear the deck's pattern (all lanes when
-/// `chan` is omitted).
+/// `POST /api/seq/clear` `{chan?, phrase?}`: clear the deck's pattern in
+/// `phrase` (all lanes when `chan` is omitted).
 pub async fn clear(rpc: &SeqRpc, req: &ClearReq) -> Result<Value, SeqApiError> {
     let channels: Vec<u8> = match req.chan {
         Some(chan) if chan > 15 => {
@@ -626,20 +938,27 @@ pub async fn clear(rpc: &SeqRpc, req: &ClearReq) -> Result<Value, SeqApiError> {
         Some(chan) => vec![chan],
         None => deck_channels(),
     };
+    validate_phrase(rpc, req.phrase).await?;
     for chan in channels {
         if let Some(pattern) = rpc
-            .get_pattern(SEQ_SCENE, SEQ_PHRASE, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
+            .get_pattern(SEQ_SCENE, req.phrase, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
             .await?
         {
-            rpc.clear_pattern(pattern).await?;
+            rpc.call_batch(&[
+                ("selectPattern", json!([pattern])),
+                ("clearPattern", json!([pattern])),
+                ("savePatternSnapshot", json!([])),
+            ])
+            .await?;
         }
     }
-    state(rpc).await
+    state_value(rpc, req.phrase).await
 }
 
-/// `POST /api/seq/length` `{chan, steps}`: set the deck pattern's length in
-/// steps via `setBeatsInPattern` (`steps` must be a multiple of the engine's
-/// steps-per-beat).
+/// `POST /api/seq/length` `{chan, steps, phrase?}`: set the deck pattern's
+/// length in steps via `setBeatsInPattern` (`steps` must be a multiple of the
+/// engine's steps-per-beat).  Resets the selected pattern's undo history, as
+/// the native pattern editor does after a length change.
 pub async fn length(rpc: &SeqRpc, req: &LengthReq) -> Result<Value, SeqApiError> {
     if req.chan > 15 {
         return Err(bad_request(format!("chan {} out of range 0..15", req.chan)));
@@ -650,7 +969,8 @@ pub async fn length(rpc: &SeqRpc, req: &LengthReq) -> Result<Value, SeqApiError>
             req.steps
         )));
     }
-    let pattern = ensure_pattern(rpc, req.chan).await?;
+    validate_phrase(rpc, req.phrase).await?;
+    let pattern = ensure_pattern(rpc, req.phrase, req.chan).await?;
     let ppqn = rpc.get_ppqn().await?;
     let shape = pattern_shape(rpc, pattern, ppqn).await?;
     if shape.steps_per_beat == 0 {
@@ -667,7 +987,399 @@ pub async fn length(rpc: &SeqRpc, req: &LengthReq) -> Result<Value, SeqApiError>
     }
     let beats = req.steps / shape.steps_per_beat;
     if beats != shape.beats {
-        rpc.set_beats_in_pattern(pattern, beats).await?;
+        rpc.call_batch(&[
+            ("selectPattern", json!([pattern])),
+            ("setBeatsInPattern", json!([pattern, beats])),
+            ("resetPatternSnapshots", json!([])),
+        ])
+        .await?;
     }
-    state(rpc).await
+    state_value(rpc, req.phrase).await
+}
+
+// ---------------------------------------------------------------------------
+// Undo / redo
+
+/// `POST /api/seq/undo` | `POST /api/seq/redo` `{phrase, chan}`.
+pub async fn undo(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
+    undo_redo(rpc, body, false).await
+}
+
+pub async fn redo(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
+    undo_redo(rpc, body, true).await
+}
+
+async fn undo_redo(rpc: &SeqRpc, body: &str, redo: bool) -> Result<Value, SeqApiError> {
+    let what = if redo { "redo" } else { "undo" };
+    let obj = parse_json_object(body, what)?;
+    let phrase = body_u8(&obj, "phrase")?;
+    let chan = body_u8(&obj, "chan")?;
+    validate_chan(chan)?;
+    validate_phrase(rpc, phrase).await?;
+    let pattern = ensure_pattern(rpc, phrase, chan).await?;
+    let op = if redo { "redoPattern" } else { "undoPattern" };
+    let replies = rpc
+        .call_batch(&[
+            ("selectPattern", json!([pattern])),
+            (op, json!([])),
+        ])
+        .await?;
+    let changed = expect_bool(&replies[1].result, op)?;
+    let view = state_view_for_phrase(rpc, phrase)
+        .await
+        .map_err(SeqApiError::Seq)?;
+    Ok(json!({"ok": true, "changed": changed, "view": view}))
+}
+
+// ---------------------------------------------------------------------------
+// Timing controls
+
+/// `GET /api/seq/timing`: metronome mode/volume plus swing/quantize from the
+/// canonical live deck pattern (first live deck in the active phrase, falling
+/// back to phrase 0 / any attached pattern / pattern 0).
+pub async fn timing(rpc: &SeqRpc) -> Result<Value, SeqApiError> {
+    let engine_state = rpc.get_state().await?;
+    let count = phrase_count(&engine_state);
+    let meta = crate::seq_scenes::read_metadata();
+    let active = crate::seq_scenes::resolve_active(&meta, count);
+    let channels = deck_channels();
+    let pattern = canonical_timing_pattern(&engine_state, active, &channels);
+    let replies = rpc
+        .call_batch(&[
+            ("selectPattern", json!([pattern])),
+            ("getMetronomeMode", json!([])),
+            ("getMetronomeVolume", json!([])),
+            ("getSwingAmount", json!([])),
+            ("getSwingDiv", json!([])),
+            ("getQuantizeNotes", json!([])),
+        ])
+        .await?;
+    let view = SeqTimingView {
+        ok: true,
+        metronome_mode: expect_u8(&replies[1].result, "getMetronomeMode")?,
+        metronome_volume: expect_f32(&replies[2].result, "getMetronomeVolume")?,
+        swing_amount: expect_f32(&replies[3].result, "getSwingAmount")?,
+        swing_div: expect_u32(&replies[4].result, "getSwingDiv")?,
+        quantize: expect_u8(&replies[5].result, "getQuantizeNotes")?,
+    };
+    to_value(&view).map_err(SeqApiError::Seq)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TimingUpdate {
+    metronome_mode: Option<u8>,
+    metronome_volume: Option<f32>,
+    swing_amount: Option<f32>,
+    swing_div: Option<u32>,
+    quantize: Option<u8>,
+}
+
+fn optional_timing_number(obj: &Value, field: &str) -> Result<Option<f64>, SeqApiError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let Some(n) = value.as_f64() else {
+                return Err(bad_request(format!("{field} must be a finite number")));
+            };
+            if !n.is_finite() {
+                return Err(bad_request(format!("{field} must be a finite number")));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+fn optional_timing_integer(obj: &Value, field: &str) -> Result<Option<u64>, SeqApiError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| bad_request(format!("{field} must be a non-negative integer"))),
+    }
+}
+
+/// Validate the timing POST fields against the engine-observed limits:
+/// `metronomeMode` 0..=5 (`METRO_MODE_LAST - 1`), `metronomeVolume` 0..=1,
+/// `swingAmount` 0..=1 (per-pattern value has no engine clamp),
+/// `swingDiv` 1..=steps_per_beat (checked later), `quantize` 0..=16
+/// (0 off, 1 step, N>1 = 1/N step; native UI offers 0,1,2,3,4,6,8).
+fn parse_timing_update(obj: &Value) -> Result<TimingUpdate, SeqApiError> {
+    let mut update = TimingUpdate::default();
+    if let Some(n) = optional_timing_integer(obj, "metronomeMode")? {
+        let mode = u8::try_from(n)
+            .map_err(|_| bad_request(format!("metronomeMode {n} out of range 0..5")))?;
+        if mode > 5 {
+            return Err(bad_request(format!(
+                "metronomeMode {mode} out of range 0..5"
+            )));
+        }
+        update.metronome_mode = Some(mode);
+    }
+    if let Some(n) = optional_timing_number(obj, "metronomeVolume")? {
+        if !(0.0..=1.0).contains(&n) {
+            return Err(bad_request(format!(
+                "metronomeVolume {n} out of range 0..1"
+            )));
+        }
+        update.metronome_volume = Some(n as f32);
+    }
+    if let Some(n) = optional_timing_number(obj, "swingAmount")? {
+        if !(0.0..=1.0).contains(&n) {
+            return Err(bad_request(format!("swingAmount {n} out of range 0..1")));
+        }
+        update.swing_amount = Some(n as f32);
+    }
+    if let Some(n) = optional_timing_integer(obj, "swingDiv")? {
+        let div = u32::try_from(n)
+            .map_err(|_| bad_request(format!("swingDiv {n} out of range 1..=steps_per_beat")))?;
+        if div == 0 {
+            return Err(bad_request("swingDiv 0 out of range 1..=steps_per_beat"));
+        }
+        update.swing_div = Some(div);
+    }
+    if let Some(n) = optional_timing_integer(obj, "quantize")? {
+        let quantize = u8::try_from(n)
+            .map_err(|_| bad_request(format!("quantize {n} out of range 0..16")))?;
+        if quantize > 16 {
+            return Err(bad_request(format!(
+                "quantize {quantize} out of range 0..16"
+            )));
+        }
+        update.quantize = Some(quantize);
+    }
+    Ok(update)
+}
+
+fn canonical_timing_pattern(engine_state: &Value, active: u8, channels: &[u8]) -> u32 {
+    let count = phrase_count(engine_state);
+    if usize::from(active) < count {
+        if let Some(pattern) =
+            phrase_deck_patterns(engine_state, usize::from(active), channels)
+                .into_iter()
+                .flatten()
+                .next()
+        {
+            return pattern;
+        }
+    }
+    if count > 0 {
+        if let Some(pattern) = phrase_deck_patterns(engine_state, 0, channels)
+            .into_iter()
+            .flatten()
+            .next()
+        {
+            return pattern;
+        }
+    }
+    all_attached_pattern_ids(engine_state)
+        .into_iter()
+        .min()
+        .unwrap_or(0)
+}
+
+fn timing_target_patterns(engine_state: &Value, channels: &[u8], canonical: u32) -> Vec<u32> {
+    let count = phrase_count(engine_state);
+    let mut targets = Vec::new();
+    for phrase in 0..count {
+        for &chan in channels {
+            if let Some(pattern) = phrase_deck_pattern(engine_state, phrase, chan) {
+                if !targets.contains(&pattern) {
+                    targets.push(pattern);
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        targets.push(canonical);
+    } else if !targets.contains(&canonical) {
+        targets.push(canonical);
+    }
+    targets
+}
+
+/// `POST /api/seq/timing`: accepts any subset of `metronomeMode`,
+/// `metronomeVolume`, `swingAmount`, `swingDiv`, `quantize`; validates them,
+/// calls the engine setters, and returns the full timing object read back from
+/// the engine getters.  Metronome values are engine-global; swing/quantize are
+/// per-pattern in libzynseq, so they are fanned out to every live deck pattern
+/// in every phrase (and the canonical pattern is selected for the getter
+/// read-back).
+pub async fn set_timing(rpc: &SeqRpc, body: &str) -> Result<Value, SeqApiError> {
+    let obj = parse_json_object(body, "timing")?;
+    let update = parse_timing_update(&obj)?;
+    let engine_state = rpc.get_state().await?;
+    let count = phrase_count(&engine_state);
+    let meta = crate::seq_scenes::read_metadata();
+    let active = crate::seq_scenes::resolve_active(&meta, count);
+    let channels = deck_channels();
+    let canonical = canonical_timing_pattern(&engine_state, active, &channels);
+
+    if let Some(div) = update.swing_div {
+        let ppqn = rpc.get_ppqn().await?;
+        let shape = pattern_shape(rpc, canonical, ppqn).await?;
+        if shape.steps_per_beat == 0 {
+            return Err(SeqApiError::Seq(SeqError::Rpc(format!(
+                "pattern {canonical} reports clocks_per_step {} (ppqn {ppqn})",
+                shape.clocks_per_step
+            ))));
+        }
+        if div > shape.steps_per_beat {
+            return Err(bad_request(format!(
+                "swingDiv {div} out of range 1..={}",
+                shape.steps_per_beat
+            )));
+        }
+    }
+
+    let mut calls: Vec<(&str, Value)> = Vec::new();
+    if let Some(mode) = update.metronome_mode {
+        calls.push(("setMetronomeMode", json!([mode])));
+    }
+    if let Some(volume) = update.metronome_volume {
+        calls.push(("setMetronomeVolume", json!([volume])));
+    }
+    if update.swing_amount.is_some() || update.swing_div.is_some() || update.quantize.is_some() {
+        for pattern in timing_target_patterns(&engine_state, &channels, canonical) {
+            calls.push(("selectPattern", json!([pattern])));
+            if let Some(amount) = update.swing_amount {
+                calls.push(("setSwingAmount", json!([amount])));
+            }
+            if let Some(div) = update.swing_div {
+                calls.push(("setSwingDiv", json!([div])));
+            }
+            if let Some(quantize) = update.quantize {
+                calls.push(("setQuantizeNotes", json!([quantize])));
+            }
+        }
+    }
+    calls.push(("selectPattern", json!([canonical])));
+    calls.push(("getMetronomeMode", json!([])));
+    calls.push(("getMetronomeVolume", json!([])));
+    calls.push(("getSwingAmount", json!([])));
+    calls.push(("getSwingDiv", json!([])));
+    calls.push(("getQuantizeNotes", json!([])));
+    let replies = rpc.call_batch(&calls).await?;
+    let n = replies.len();
+    let view = SeqTimingView {
+        ok: true,
+        metronome_mode: expect_u8(&replies[n - 5].result, "getMetronomeMode")?,
+        metronome_volume: expect_f32(&replies[n - 4].result, "getMetronomeVolume")?,
+        swing_amount: expect_f32(&replies[n - 3].result, "getSwingAmount")?,
+        swing_div: expect_u32(&replies[n - 2].result, "getSwingDiv")?,
+        quantize: expect_u8(&replies[n - 1].result, "getQuantizeNotes")?,
+    };
+    to_value(&view).map_err(SeqApiError::Seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_update_accepts_valid_subsets_and_rejects_invalid_values() {
+        assert_eq!(
+            parse_timing_update(&json!({
+                "metronomeMode": 1,
+                "metronomeVolume": 0.5,
+                "swingAmount": 0.25,
+                "swingDiv": 2,
+                "quantize": 4
+            }))
+            .unwrap(),
+            TimingUpdate {
+                metronome_mode: Some(1),
+                metronome_volume: Some(0.5),
+                swing_amount: Some(0.25),
+                swing_div: Some(2),
+                quantize: Some(4),
+            }
+        );
+        assert_eq!(
+            parse_timing_update(&json!({})).unwrap(),
+            TimingUpdate::default()
+        );
+        // Explicit null behaves like an absent field; unknown keys are ignored.
+        assert_eq!(
+            parse_timing_update(&json!({"metronomeMode": null, "bogus": 1})).unwrap(),
+            TimingUpdate::default()
+        );
+
+        for bad in [
+            json!({"metronomeMode": 6}),
+            json!({"metronomeMode": -1}),
+            json!({"metronomeMode": 1.5}),
+            json!({"metronomeMode": "1"}),
+            json!({"metronomeVolume": -0.1}),
+            json!({"metronomeVolume": 1.1}),
+            json!({"metronomeVolume": "loud"}),
+            json!({"swingAmount": -0.1}),
+            json!({"swingAmount": 1.1}),
+            json!({"swingAmount": "half"}),
+            json!({"swingDiv": 0}),
+            json!({"swingDiv": -1}),
+            json!({"swingDiv": 1.5}),
+            json!({"quantize": 17}),
+            json!({"quantize": -1}),
+            json!({"quantize": 2.5}),
+        ] {
+            assert!(
+                matches!(parse_timing_update(&bad), Err(SeqApiError::BadRequest(_))),
+                "expected 400 for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn phrase_query_accepts_only_decimal_u8_values() {
+        assert_eq!(parse_phrase_query(None).unwrap(), None);
+        assert_eq!(parse_phrase_query(Some("")).unwrap(), None);
+        assert_eq!(parse_phrase_query(Some("phrase=0")).unwrap(), Some(0));
+        assert_eq!(
+            parse_phrase_query(Some("other=1&phrase=15")).unwrap(),
+            Some(15)
+        );
+        for bad in ["phrase=", "phrase=+1", "phrase=-1", "phrase=256", "phrase=abc"] {
+            assert!(
+                matches!(
+                    parse_phrase_query(Some(bad)),
+                    Err(SeqApiError::BadRequest(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_body_helpers_report_json_validation_errors() {
+        assert_eq!(parse_json_object("", "test").unwrap(), json!({}));
+        assert_eq!(
+            parse_json_object("{\"index\": 2}", "test").unwrap(),
+            json!({"index": 2})
+        );
+        assert!(matches!(
+            parse_json_object("{not json", "test"),
+            Err(SeqApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse_json_object("[1]", "test"),
+            Err(SeqApiError::BadRequest(_))
+        ));
+        let obj = json!({"index": 255, "label": "x"});
+        assert_eq!(body_u8(&obj, "index").unwrap(), 255);
+        assert!(matches!(body_u8(&obj, "missing"), Err(SeqApiError::BadRequest(_))));
+        assert!(matches!(
+            body_u8(&json!({"index": 256}), "index"),
+            Err(SeqApiError::BadRequest(_))
+        ));
+        assert_eq!(
+            body_optional_string(&obj, "label").unwrap(),
+            Some("x".to_string())
+        );
+        assert_eq!(body_optional_string(&obj, "missing").unwrap(), None);
+        assert!(matches!(
+            body_optional_string(&json!({"label": 5}), "label"),
+            Err(SeqApiError::BadRequest(_))
+        ));
+    }
 }

@@ -50,6 +50,7 @@ import {
 } from "../core/prefs.js"
 import {
   RawApiState,
+  RawController,
   RawLpState,
   normalizeApiState,
   normalizeController,
@@ -185,6 +186,7 @@ describe("routing", () => {
       { _tag: "Seq" as const },
       { _tag: "Mix" as const },
       { _tag: "MoreRoot" as const },
+      { _tag: "MoreSetlist" as const },
       { _tag: "MoreSnapshots" as const },
       { _tag: "MoreScreen" as const },
       { _tag: "MoreDevices" as const },
@@ -199,6 +201,9 @@ describe("routing", () => {
     expect(navTabRoute("seq", "presets")).toEqual({ _tag: "Seq" })
     expect(parentRoute({ _tag: "MoreDevice", name: "x" })).toEqual({ _tag: "MoreDevices" })
     expect(parentRoute({ _tag: "MoreScreen" })).toEqual({ _tag: "MoreRoot" })
+    expect(parentRoute({ _tag: "MoreSetlist" })).toEqual({ _tag: "MoreRoot" })
+    expect(routeTab({ _tag: "MoreSetlist" })).toBe("more")
+    expect(moreTitle({ _tag: "MoreSetlist" })).toBe("Setlist")
     expect(moreTitle({ _tag: "MoreAbout" })).toBe("About & status")
   })
   test("compact breakpoint matches the CSS media query", () => {
@@ -328,6 +333,10 @@ describe("server normalization", () => {
     expect(normalizeMixer({})).toEqual({ level: 0.8, balance: 0, mute: false, solo: false })
     const c = normalizeController({ symbol: "x" })
     expect(c).toEqual({ symbol: "x", name: "x", value: 0, min: 0, max: 1, default: null, toggle: false, labels: null, group: null })
+    // Engines such as Calf Monosynth report a toggle default as a label string;
+    // decoding must not drop the whole state (the default becomes null).
+    const decoded = Schema.decodeUnknownSync(RawController)({ symbol: "env2amp", default: "off", toggle: true, labels: ["off", "on"] })
+    expect(normalizeController(decoded)).toMatchObject({ symbol: "env2amp", default: null, toggle: true, labels: ["off", "on"] })
   })
   test("lp normalize sanitizes ranges and fallbacks", () => {
     const raw = Schema.decodeUnknownSync(RawLpState)({

@@ -66,6 +66,7 @@ const toLpPayload = (raw: unknown): LpActionPayload | null => {
       ...(typeof a.octave === "number" ? { octave: a.octave } : {}),
       ...(typeof a.padPage === "number" ? { padPage: a.padPage } : {}),
       ...(typeof a.rollBase === "number" ? { rollBase: a.rollBase } : {}),
+      ...(typeof a.setlistPage === "number" ? { setlistPage: a.setlistPage } : {}),
     })
   }
   return null
@@ -236,6 +237,9 @@ const installFacade = (root: RootLike): void => {
     },
     get bpm() {
       return model()?.seq.tempo ?? 120
+    },
+    get scene() {
+      return model()?.seqScene ?? 0
     },
     row(deckId: number) {
       const m = model()

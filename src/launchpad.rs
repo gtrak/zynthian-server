@@ -4,10 +4,19 @@
 //! Launchpad capture ports, this module owns the surface state machine
 //! (props from the approved browser implementation in `web/app.ts` and
 //! `docs/launchpad.md`), drives the LEDs over `dev_out`, edits zynseq through
-//! the same `seq_api` mapping as `/api/seq/*`, and talks to Zynthian's mixer /
-//! driver through the existing ctrldev SysEx channel.  Pad notes are played by
-//! the RT transform in `jack.rs` (armed deck, zero added period); the browser
-//! pads view is only a mirror/remote of `/api/lp/state` + `/api/lp/action`.
+//! the same `seq_api` mapping as `/api/seq/*`, talks to Zynthian's mixer /
+//! driver through the existing ctrldev SysEx channel, and recalls setlist
+//! items through the shared `setlist_api` path (`snapshot_api`, no duplicated
+//! load logic).  Pad notes are played by the RT transform in `jack.rs` (armed
+//! deck, zero added period); the browser pads view is only a mirror/remote of
+//! `/api/lp/state` + `/api/lp/action`.
+//!
+//! Setlist recall needs the shared [`crate::AppState`], which is constructed
+//! after [`spawn`].  Instead of storing a strong `Arc<AppState>` inside the
+//! task (an ownership cycle: `AppState` owns [`LpHandle`]), `main` calls
+//! [`LpHandle::attach`] once after building the state; the task reads the
+//! attached `Arc` through a `OnceLock<Weak<AppState>>` only while an operation
+//! runs.
 //!
 //! Persisted settings (survive restarts, independent of browser localStorage):
 //! `/zynthian/zynthian-my-data/webui-launchpad.json` (override with
@@ -15,8 +24,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,6 +35,7 @@ use crate::jack::{DeviceKind, JackBridge, MAX_TAPS, TapEvent, TransformTable, UN
 use crate::midi;
 use crate::seq_api::{self, SeqStateView};
 use crate::seq_rpc::SeqRpc;
+use crate::setlist_api::{self, SetlistStatus};
 
 /// Persisted Launchpad settings file.
 pub const SETTINGS_FILE: &str = "/zynthian/zynthian-my-data/webui-launchpad.json";
@@ -49,6 +59,14 @@ const PAL_RED: u8 = 5;
 const PAL_ORANGE: u8 = 9;
 const PAL_YELLOW: u8 = 13;
 const PAL_GREEN_BRIGHT: u8 = 21;
+/// Dim teal for setlist items that exist on the current page.
+const PAL_TEAL: u8 = 39;
+
+/// Hardware Session hold threshold: 5 × 100 ms task ticks.
+pub const SESSION_HOLD_MS: u64 = 500;
+/// Setlist grid slots per page (8×8) and pages (0..=1, 128 items max).
+pub const SETLIST_PAGE_SIZE: usize = 64;
+pub const SETLIST_PAGE_MAX: i32 = 1;
 
 const SCALE_ORDER: [&str; 6] = [
     "minor pentatonic",
@@ -96,6 +114,9 @@ pub struct LpSettings {
     pub pad_page: i32,
     #[serde(default = "default_roll_base")]
     pub roll_base: i32,
+    /// Setlist grid page (0..=1; 64 slots per page, 128 items max).
+    #[serde(default)]
+    pub setlist_page: i32,
 }
 
 impl Default for LpSettings {
@@ -109,13 +130,14 @@ impl Default for LpSettings {
             octave: default_octave(),
             pad_page: 0,
             roll_base: default_roll_base(),
+            setlist_page: 0,
         }
     }
 }
 
 impl LpSettings {
     fn sanitize(&mut self) {
-        if !matches!(self.pad_mode.as_str(), "stepper" | "notes" | "roll") {
+        if !matches!(self.pad_mode.as_str(), "stepper" | "notes" | "roll" | "setlist") {
             self.pad_mode = default_pad_mode();
         }
         if !matches!(
@@ -126,6 +148,10 @@ impl LpSettings {
         }
         if self.mix_fn == "sendA" || self.mix_fn == "sendB" {
             // unavailable in Zynthian's per-chain mixer
+            self.mix_fn = default_mix_fn();
+        }
+        if self.pad_mode == "setlist" {
+            // Right-column mixer functions are ignored in setlist mode.
             self.mix_fn = default_mix_fn();
         }
         if let Some(chan) = self.armed_chan {
@@ -140,6 +166,7 @@ impl LpSettings {
         self.octave = self.octave.clamp(12, 96);
         self.pad_page = self.pad_page.clamp(0, 7);
         self.roll_base = self.roll_base.clamp(0, 120);
+        self.setlist_page = clamp_setlist_page(self.setlist_page);
     }
 }
 
@@ -296,6 +323,140 @@ fn mk1_vel(level: u8) -> u8 {
     [12, 28, 60, 63, 62, 15].get(level as usize).copied().unwrap_or(12)
 }
 
+// ---------------------------------------------------------------------------
+// Pure setlist / hold mapping (unit-tested)
+
+/// Clamp a setlist page into the supported range (0..=1).
+pub fn clamp_setlist_page(page: i32) -> i32 {
+    page.clamp(0, SETLIST_PAGE_MAX)
+}
+
+/// Setlist item index for grid pad `pad` on `page` (`page*64 + pad`).
+pub fn setlist_slot_index(page: i32, pad: usize) -> Option<usize> {
+    if !(0..=SETLIST_PAGE_MAX).contains(&page) || pad >= SETLIST_PAGE_SIZE {
+        return None;
+    }
+    let index = page as usize * SETLIST_PAGE_SIZE + pad;
+    (index < setlist_api::MAX_ITEMS).then_some(index)
+}
+
+/// Clamp a page +/- delta to the supported setlist pages.
+pub fn setlist_page_step(page: i32, delta: i32) -> i32 {
+    clamp_setlist_page(page.saturating_add(delta))
+}
+
+/// Top-row button role in setlist mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetlistNav {
+    PageUp,
+    PageDown,
+    Prev,
+    Next,
+}
+
+pub fn setlist_nav(t: usize) -> Option<SetlistNav> {
+    match t {
+        0 => Some(SetlistNav::PageUp),
+        1 => Some(SetlistNav::PageDown),
+        2 => Some(SetlistNav::Prev),
+        3 => Some(SetlistNav::Next),
+        _ => None,
+    }
+}
+
+/// Deterministic grid palette for setlist pad `i` on `page`.
+pub fn setlist_cell_pal(status: &SetlistStatus, page: i32, i: usize, pressed: bool) -> u8 {
+    let Some(index) = setlist_slot_index(page, i) else {
+        return PAL_OFF;
+    };
+    if index >= status.items.len() {
+        return PAL_OFF;
+    }
+    if status.active_index() == Some(index) {
+        PAL_GREEN_BRIGHT
+    } else if pressed {
+        PAL_WHITE
+    } else {
+        PAL_TEAL
+    }
+}
+
+pub fn setlist_grid_leds(status: &SetlistStatus, page: i32, pressed: &[bool; 64]) -> [u8; 64] {
+    let mut grid = [PAL_OFF; 64];
+    for (i, slot) in grid.iter_mut().enumerate() {
+        *slot = setlist_cell_pal(status, page, i, pressed[i]);
+    }
+    grid
+}
+
+/// Replace the cached setlist status; returns whether items or active changed.
+pub fn update_setlist_status(cache: &mut SetlistStatus, next: SetlistStatus) -> bool {
+    let changed = *cache != next;
+    if changed {
+        *cache = next;
+    }
+    changed
+}
+
+/// Minimal setlist fields published in `/api/lp/state` for the browser mirror
+/// and tests (ids + titles, active id, clamped page).
+pub fn setlist_view_fields(status: &SetlistStatus, page: i32) -> Value {
+    json!({
+        "setlistPage": clamp_setlist_page(page),
+        "setlistActiveId": status.active_id.clone(),
+        "setlistItems": status
+            .items
+            .iter()
+            .map(|item| json!({"id": item.id.clone(), "title": item.title.clone()}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Result of a hardware top-row press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopPressAction {
+    /// Run the normal button action immediately.
+    Immediate,
+    /// Session press: wait for release to tell a short click from a hold.
+    HoldPending,
+}
+
+/// Result of a hardware top-row release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopReleaseAction {
+    Ignore,
+    /// Short Session click: switch to stepper mode.
+    Stepper,
+    /// Session held at least [`SESSION_HOLD_MS`]: enter setlist mode.
+    Setlist,
+}
+
+pub fn top_press_action(t: usize) -> TopPressAction {
+    if t == 4 {
+        TopPressAction::HoldPending
+    } else {
+        TopPressAction::Immediate
+    }
+}
+
+pub fn top_release_action(t: usize, held_ms: u64) -> TopReleaseAction {
+    if t != 4 {
+        return TopReleaseAction::Ignore;
+    }
+    if held_ms >= SESSION_HOLD_MS {
+        TopReleaseAction::Setlist
+    } else {
+        TopReleaseAction::Stepper
+    }
+}
+
+/// `/api/lp/action` top requests are short clicks unless they explicitly ask
+/// for the Session hold gesture (`{"action":"top","t":4,"hold":true}`).
+pub fn is_session_hold_action(t: usize, hold: bool) -> bool {
+    t == 4 && hold
+}
+
+
 /// One whole-surface Launchpad X LED SysEx (cmd 03h): 80 static entries
 /// covering grid (11..88), top row (91..98) and right column (19..89).
 fn lpx_led_sysex(grid: &[u8; 64], top: &[u8; 8], right: &[u8; 8]) -> Vec<u8> {
@@ -386,6 +547,64 @@ fn deck_sig(decks: &[DeckInfo]) -> Vec<(i64, Option<u8>, String)> {
     decks.iter().map(|d| (d.id, d.chan, d.title.clone())).collect()
 }
 
+/// Apply a `/api/lp/action` `set` patch onto [`LpSettings`].
+///
+/// Returns `(changed, mode_changed)`; the settings are sanitized when at
+/// least one field was present so invalid values fall back deterministically.
+fn apply_set_action(
+    settings: &mut LpSettings,
+    action: &Value,
+    decks: &[DeckInfo],
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut mode_changed = false;
+    if let Some(v) = action.get("padMode").and_then(Value::as_str) {
+        settings.pad_mode = v.to_string();
+        changed = true;
+        mode_changed = true;
+    }
+    if let Some(v) = action.get("mixFn").and_then(Value::as_str) {
+        settings.mix_fn = v.to_string();
+        changed = true;
+    }
+    if let Some(v) = action.get("armedChan").and_then(Value::as_i64) {
+        settings.armed_chan = u8::try_from(v).ok().filter(|c| *c <= 15);
+        changed = true;
+    }
+    if let Some(id) = action.get("armedDeck").and_then(Value::as_i64) {
+        settings.armed_chan = decks.iter().find(|d| d.id == id).and_then(|d| d.chan);
+        changed = true;
+    }
+    if let Some(v) = action.get("root").and_then(Value::as_i64) {
+        settings.root = v as i32;
+        changed = true;
+    }
+    if let Some(v) = action.get("scale").and_then(Value::as_str) {
+        settings.scale = v.to_string();
+        changed = true;
+    }
+    if let Some(v) = action.get("octave").and_then(Value::as_i64) {
+        settings.octave = v as i32;
+        changed = true;
+    }
+    if let Some(v) = action.get("padPage").and_then(Value::as_i64) {
+        settings.pad_page = v as i32;
+        changed = true;
+    }
+    if let Some(v) = action.get("rollBase").and_then(Value::as_i64) {
+        settings.roll_base = v as i32;
+        changed = true;
+    }
+    if let Some(v) = action.get("setlistPage").and_then(Value::as_i64) {
+        settings.setlist_page = v as i32;
+        changed = true;
+    }
+    if changed {
+        settings.sanitize();
+    }
+    (changed, mode_changed)
+}
+
 // ---------------------------------------------------------------------------
 // Engine cache
 
@@ -465,6 +684,8 @@ struct LpInner {
     seq: Arc<SeqRpc>,
     cmd_seq: Arc<AtomicUsize>,
     view: Arc<Mutex<Value>>,
+    /// Late-attached shared state (weak: no ownership cycle).
+    state: Arc<OnceLock<Weak<crate::AppState>>>,
     settings: LpSettings,
     decks: Vec<DeckInfo>,
     engine: Vec<DeckEngine>,
@@ -472,6 +693,14 @@ struct LpInner {
     /// Tap slot (0-based `webui:in{N}`) -> capture index (0 = unassigned).
     tap_captures: [u8; MAX_TAPS],
     pressed: [bool; 64],
+    /// Hardware Session press instant (hold detection on release).
+    session_pressed_at: Option<Instant>,
+    /// Cached setlist file status (items + active id).
+    setlist: SetlistStatus,
+    /// Setlist grid pads currently held (feedback state only).
+    setlist_pressed: [bool; 64],
+    /// Guard so a running setlist load/step ignores repeated triggers.
+    setlist_busy: bool,
     playing: bool,
     step: u32,
     play_steps: Vec<(u8, u32)>,
@@ -480,6 +709,11 @@ struct LpInner {
 }
 
 impl LpInner {
+    /// Upgrade the late-attached [`crate::AppState`] for a setlist operation.
+    fn app_state(&self) -> Option<Arc<crate::AppState>> {
+        self.state.get().and_then(Weak::upgrade)
+    }
+
     fn armed_deck(&self) -> Option<&DeckInfo> {
         if let Some(chan) = self.settings.armed_chan {
             if let Some(d) = self.decks.iter().find(|d| d.chan == Some(chan)) {
@@ -540,6 +774,14 @@ impl LpInner {
     // ---- LED view ---------------------------------------------------------
 
     fn cell_pal(&self, i: usize) -> u8 {
+        if self.settings.pad_mode == "setlist" {
+            return setlist_cell_pal(
+                &self.setlist,
+                clamp_setlist_page(self.settings.setlist_page),
+                i,
+                self.setlist_pressed[i],
+            );
+        }
         let c = i % 8;
         let r = i / 8;
         let fn_ = self.settings.mix_fn.as_str();
@@ -637,17 +879,18 @@ impl LpInner {
     fn top_pal(&self, t: usize) -> u8 {
         match t {
             0..=3 => PAL_DIM,
-            4 => {
-                if self.settings.pad_mode == "stepper" {
+            4 => match self.settings.pad_mode.as_str() {
+                "stepper" => {
                     if self.settings.mix_fn != "none" {
                         PAL_ORANGE
                     } else {
                         PAL_GREEN_BRIGHT
                     }
-                } else {
-                    PAL_DIM
                 }
-            }
+                // Setlist active indicator: Session amber.
+                "setlist" => PAL_ORANGE,
+                _ => PAL_DIM,
+            },
             5 => {
                 if self.settings.pad_mode == "notes" {
                     PAL_GREEN_BRIGHT
@@ -687,8 +930,16 @@ impl LpInner {
 
     fn led_arrays(&self) -> ([u8; 64], [u8; 8], [u8; 8]) {
         let mut grid = [0u8; 64];
-        for (i, slot) in grid.iter_mut().enumerate() {
-            *slot = self.cell_pal(i);
+        if self.settings.pad_mode == "setlist" {
+            grid = setlist_grid_leds(
+                &self.setlist,
+                clamp_setlist_page(self.settings.setlist_page),
+                &self.setlist_pressed,
+            );
+        } else {
+            for (i, slot) in grid.iter_mut().enumerate() {
+                *slot = self.cell_pal(i);
+            }
         }
         let mut top = [0u8; 8];
         for (t, slot) in top.iter_mut().enumerate() {
@@ -702,7 +953,9 @@ impl LpInner {
     }
 
     fn playhead_active(&self) -> bool {
-        self.playing && self.settings.mix_fn == "none" && self.settings.pad_mode != "notes"
+        self.playing
+            && self.settings.mix_fn == "none"
+            && matches!(self.settings.pad_mode.as_str(), "stepper" | "roll")
     }
 
     /// Repaint one playhead step: `hot` uses the white pulse channel, else
@@ -782,7 +1035,7 @@ impl LpInner {
     fn render_view(&self) -> Value {
         let (grid, top, right) = self.led_arrays();
         let armed = self.armed_deck();
-        let view = json!({
+        let mut view = json!({
             "ok": true,
             "padMode": self.settings.pad_mode,
             "mixFn": self.settings.mix_fn,
@@ -813,6 +1066,15 @@ impl LpInner {
             },
             "programmer": self.has_kind(DeviceKind::LaunchpadX),
         });
+        if let Some(obj) = view.as_object_mut() {
+            if let Some(extra) =
+                setlist_view_fields(&self.setlist, self.settings.setlist_page).as_object()
+            {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
         if let Ok(mut slot) = self.view.lock() {
             *slot = view.clone();
         }
@@ -880,6 +1142,9 @@ impl LpInner {
             Err(seq_api::SeqApiError::BadRequest(e)) => {
                 eprintln!("launchpad: transport toggle rejected: {e}")
             }
+            Err(seq_api::SeqApiError::Internal(e)) => {
+                eprintln!("launchpad: transport toggle failed: {e}")
+            }
         }
     }
 
@@ -891,6 +1156,9 @@ impl LpInner {
             }
             Err(seq_api::SeqApiError::BadRequest(e)) => {
                 eprintln!("launchpad: note edit rejected: {e}")
+            }
+            Err(seq_api::SeqApiError::Internal(e)) => {
+                eprintln!("launchpad: note edit failed: {e}")
             }
         }
     }
@@ -927,6 +1195,7 @@ impl LpInner {
                     velocity: None,
                     duration: None,
                     remove: true,
+                    phrase: 0,
                 };
                 self.note_edit(&req).await;
             }
@@ -939,6 +1208,7 @@ impl LpInner {
                 velocity: Some(100),
                 duration: Some(1.0),
                 remove: false,
+                phrase: 0,
             };
             self.note_edit(&req).await;
         }
@@ -964,6 +1234,7 @@ impl LpInner {
             velocity: if exists { None } else { Some(100) },
             duration: if exists { None } else { Some(1.0) },
             remove: exists,
+            phrase: 0,
         };
         self.note_edit(&req).await;
     }
@@ -987,6 +1258,7 @@ impl LpInner {
             velocity: Some(100),
             duration: Some(1.0),
             remove: false,
+            phrase: 0,
         };
         self.note_edit(&req).await;
     }
@@ -1073,6 +1345,7 @@ impl LpInner {
             }
         }
         let _ = any;
+        self.setlist_pressed = [false; 64];
     }
 
     fn settings_changed(&mut self) {
@@ -1082,9 +1355,107 @@ impl LpInner {
         self.sync_leds();
     }
 
+    // ---- setlist recall ---------------------------------------------------
+
+    /// Reload cached setlist status from disk; returns whether it changed.
+    fn refresh_setlist_cache(&mut self) -> bool {
+        let next = setlist_api::read_status();
+        update_setlist_status(&mut self.setlist, next)
+    }
+
+    fn apply_setlist_outcome(&mut self, outcome: setlist_api::SetlistOutcome) {
+        self.setlist = outcome.status();
+    }
+
+    /// Refresh decks/engine after a successful setlist recall (the snapshot or
+    /// ZS3 may have rebuilt chains); bounded and logged, never fatal.
+    async fn refresh_after_setlist_load(&mut self) {
+        let old_sig = deck_sig(&self.decks);
+        self.decks = read_decks();
+        if old_sig != deck_sig(&self.decks) {
+            self.publish_transform();
+        }
+        if !self.playing {
+            self.refresh_engine().await;
+        }
+    }
+
+    /// Enter setlist mode (hardware Session hold release or action `hold`).
+    fn enter_setlist(&mut self) {
+        self.release_held();
+        self.settings.mix_fn = default_mix_fn();
+        self.settings.pad_mode = "setlist".to_string();
+        self.refresh_setlist_cache();
+        self.settings_changed();
+    }
+
+    /// Recall the setlist slot in grid pad `i` on the current page.  A loading
+    /// guard makes repeated triggers harmless; the load is awaited in the
+    /// action path and ticks resume afterwards.
+    async fn setlist_pad_press(&mut self, i: usize) {
+        if self.setlist_busy {
+            return;
+        }
+        self.refresh_setlist_cache();
+        let Some(index) = setlist_slot_index(self.settings.setlist_page, i) else {
+            return;
+        };
+        let Some(item) = self.setlist.items.get(index).cloned() else {
+            return;
+        };
+        let Some(state) = self.app_state() else {
+            eprintln!(
+                "launchpad: setlist recall '{}' unavailable: app state not attached",
+                item.id
+            );
+            return;
+        };
+        self.setlist_pressed[i] = true;
+        self.sync_leds();
+        self.setlist_busy = true;
+        let result = setlist_api::load_item(&state, &item.id).await;
+        self.setlist_busy = false;
+        match result {
+            Ok(outcome) => {
+                self.apply_setlist_outcome(outcome);
+                self.refresh_after_setlist_load().await;
+            }
+            Err(e) => eprintln!("launchpad: setlist recall '{}' failed: {e:?}", item.id),
+        }
+        self.sync_leds();
+    }
+
+    /// Step the shared setlist prev/next path; error-safe for the task loop.
+    async fn setlist_step(&mut self, forward: bool) {
+        if self.setlist_busy {
+            return;
+        }
+        let Some(state) = self.app_state() else {
+            eprintln!("launchpad: setlist step unavailable: app state not attached");
+            return;
+        };
+        self.setlist_busy = true;
+        let result = setlist_api::step_item(&state, forward).await;
+        self.setlist_busy = false;
+        match result {
+            Ok(outcome) => {
+                let changed = outcome.changed;
+                self.apply_setlist_outcome(outcome);
+                if changed {
+                    self.refresh_after_setlist_load().await;
+                }
+            }
+            Err(e) => eprintln!("launchpad: setlist step failed: {e:?}"),
+        }
+    }
+
     // ---- button handlers --------------------------------------------------
 
     fn press_right(&mut self, q: usize) {
+        // Right-column mixer functions are ignored in setlist mode.
+        if self.settings.pad_mode == "setlist" {
+            return;
+        }
         let f = RIGHT_FN[q];
         if f == "sendA" || f == "sendB" {
             return;
@@ -1099,6 +1470,28 @@ impl LpInner {
     }
 
     async fn press_top(&mut self, t: usize) {
+        self.session_pressed_at = None;
+        if self.settings.pad_mode == "setlist" {
+            if let Some(nav) = setlist_nav(t) {
+                if t != 7 {
+                    self.release_held();
+                }
+                match nav {
+                    SetlistNav::PageUp => {
+                        self.settings.setlist_page =
+                            setlist_page_step(self.settings.setlist_page, 1)
+                    }
+                    SetlistNav::PageDown => {
+                        self.settings.setlist_page =
+                            setlist_page_step(self.settings.setlist_page, -1)
+                    }
+                    SetlistNav::Prev => self.setlist_step(false).await,
+                    SetlistNav::Next => self.setlist_step(true).await,
+                }
+                self.settings_changed();
+                return;
+            }
+        }
         if t != 7 {
             self.release_held();
         }
@@ -1172,6 +1565,10 @@ impl LpInner {
     }
 
     async fn pad_press(&mut self, i: usize, vel: u8, source: Source) {
+        if self.settings.pad_mode == "setlist" {
+            self.setlist_pad_press(i).await;
+            return;
+        }
         if self.settings.mix_fn != "none" {
             self.mix_press(i).await;
             self.sync_leds();
@@ -1203,6 +1600,14 @@ impl LpInner {
     }
 
     fn pad_release(&mut self, i: usize, source: Source) {
+        if self.settings.pad_mode == "setlist" {
+            // Release only clears feedback state; it never reloads the item.
+            if self.setlist_pressed[i] {
+                self.setlist_pressed[i] = false;
+                self.sync_leds();
+            }
+            return;
+        }
         if self.settings.pad_mode != "notes" || self.settings.mix_fn != "none" {
             return;
         }
@@ -1228,6 +1633,38 @@ impl LpInner {
             .unwrap_or(DeviceKind::None)
     }
 
+    /// Hardware top-row press/release: Session press/release detects the
+    /// >=500 ms hold that enters setlist mode; short Session = stepper.
+    async fn handle_hw_top(&mut self, t: usize, on: bool) {
+        if !on {
+            if t != 4 {
+                return;
+            }
+            let decision = match self.session_pressed_at.take() {
+                Some(at) => top_release_action(t, at.elapsed().as_millis() as u64),
+                None => TopReleaseAction::Ignore,
+            };
+            match decision {
+                TopReleaseAction::Ignore => {}
+                TopReleaseAction::Stepper => self.press_top(4).await,
+                TopReleaseAction::Setlist => self.enter_setlist(),
+            }
+            return;
+        }
+        match top_press_action(t) {
+            TopPressAction::HoldPending => {
+                // Session is deferred to release for hold detection; held
+                // notes still release immediately like the old mode press.
+                self.release_held();
+                self.session_pressed_at = Some(Instant::now());
+            }
+            TopPressAction::Immediate => {
+                self.session_pressed_at = None;
+                self.press_top(t).await;
+            }
+        }
+    }
+
     async fn handle_tap(&mut self, ev: TapEvent) {
         let kind = self.device_kind_of(ev.dev);
         if kind == DeviceKind::None {
@@ -1250,12 +1687,13 @@ impl LpInner {
             kindn == 0x90 && val > 0
         };
         if let Some(border) = hw_border(num, status, kind) {
-            if !on {
-                return;
-            }
             match border {
-                Border::Top(t) => self.press_top(t).await,
-                Border::Right(q) => self.press_right(q),
+                Border::Top(t) => self.handle_hw_top(t, on).await,
+                Border::Right(q) => {
+                    if on {
+                        self.press_right(q);
+                    }
+                }
             }
             return;
         }
@@ -1274,7 +1712,13 @@ impl LpInner {
             "top" => {
                 if let Some(t) = action.get("t").and_then(Value::as_u64) {
                     if (t as usize) < 8 {
-                        self.press_top(t as usize).await;
+                        let hold = action.get("hold").and_then(Value::as_bool).unwrap_or(false);
+                        if is_session_hold_action(t as usize, hold) {
+                            self.session_pressed_at = None;
+                            self.enter_setlist();
+                        } else {
+                            self.press_top(t as usize).await;
+                        }
                     }
                 }
             }
@@ -1303,52 +1747,13 @@ impl LpInner {
             }
             "set" => {
                 self.release_held();
-                let mut changed = false;
-                let mut mode_changed = false;
-                if let Some(v) = action.get("padMode").and_then(Value::as_str) {
-                    self.settings.pad_mode = v.to_string();
-                    changed = true;
-                    mode_changed = true;
-                }
-                if let Some(v) = action.get("mixFn").and_then(Value::as_str) {
-                    self.settings.mix_fn = v.to_string();
-                    changed = true;
-                }
-                if let Some(v) = action.get("armedChan").and_then(Value::as_i64) {
-                    self.settings.armed_chan = u8::try_from(v).ok().filter(|c| *c <= 15);
-                    changed = true;
-                }
-                if let Some(id) = action.get("armedDeck").and_then(Value::as_i64) {
-                    self.settings.armed_chan = self
-                        .decks
-                        .iter()
-                        .find(|d| d.id == id)
-                        .and_then(|d| d.chan);
-                    changed = true;
-                }
-                if let Some(v) = action.get("root").and_then(Value::as_i64) {
-                    self.settings.root = v as i32;
-                    changed = true;
-                }
-                if let Some(v) = action.get("scale").and_then(Value::as_str) {
-                    self.settings.scale = v.to_string();
-                    changed = true;
-                }
-                if let Some(v) = action.get("octave").and_then(Value::as_i64) {
-                    self.settings.octave = v as i32;
-                    changed = true;
-                }
-                if let Some(v) = action.get("padPage").and_then(Value::as_i64) {
-                    self.settings.pad_page = v as i32;
-                    changed = true;
-                }
-                if let Some(v) = action.get("rollBase").and_then(Value::as_i64) {
-                    self.settings.roll_base = v as i32;
-                    changed = true;
-                }
+                let (changed, mode_changed) =
+                    apply_set_action(&mut self.settings, &action, &self.decks);
                 if changed {
-                    self.settings.sanitize();
                     if mode_changed {
+                        if self.settings.pad_mode == "setlist" {
+                            self.refresh_setlist_cache();
+                        }
                         self.refresh_engine().await;
                     }
                     self.settings_changed();
@@ -1419,6 +1824,10 @@ impl LpInner {
         if dev_changed || decks_changed {
             self.publish_transform();
         }
+        // Pick up browser edits / external changes to the setlist file; the
+        // unconditional sync_leds below repaints the setlist page from the
+        // refreshed cache.
+        self.refresh_setlist_cache();
         self.send_lp_own();
         // The Zynthian UI can restart (or a device can be replugged) and its
         // built-in LPX driver resets the device to Live mode; re-assert
@@ -1541,9 +1950,18 @@ enum LpMsg {
 pub struct LpHandle {
     tx: mpsc::UnboundedSender<LpMsg>,
     view: Arc<Mutex<Value>>,
+    /// Late-attached shared state; weak so `AppState -> LpHandle` stays acyclic.
+    state: Arc<OnceLock<Weak<crate::AppState>>>,
 }
 
 impl LpHandle {
+    /// Attach the shared [`crate::AppState`] once it exists (called from
+    /// `main` right after construction).  Only a `Weak` reference is kept, so
+    /// no ownership cycle is created and the task never outlives the state.
+    pub fn attach(&self, state: &Arc<crate::AppState>) {
+        let _ = self.state.set(Arc::downgrade(state));
+    }
+
     /// Current `/api/lp/state` snapshot.
     pub fn view(&self) -> Value {
         self.view
@@ -1587,17 +2005,23 @@ pub fn spawn(
     cmd_seq: Arc<AtomicUsize>,
 ) -> Arc<LpHandle> {
     let view = Arc::new(Mutex::new(json!({"ok": false})));
+    let state = Arc::new(OnceLock::new());
     let mut inner = LpInner {
         bridge,
         seq,
         cmd_seq,
         view: view.clone(),
+        state: state.clone(),
         settings: load_settings(),
         decks: read_decks(),
         engine: Vec::new(),
         devices: Vec::new(),
         tap_captures: [0u8; MAX_TAPS],
         pressed: [false; 64],
+        session_pressed_at: None,
+        setlist: setlist_api::read_status(),
+        setlist_pressed: [false; 64],
+        setlist_busy: false,
         playing: false,
         step: 0,
         play_steps: Vec::new(),
@@ -1612,6 +2036,7 @@ pub fn spawn(
     let handle = Arc::new(LpHandle {
         tx,
         view: view.clone(),
+        state,
     });
 
     tokio::spawn(async move {
@@ -1750,6 +2175,7 @@ mod tests {
             octave: 200,
             pad_page: 99,
             roll_base: -5,
+            setlist_page: 99,
         };
         s.sanitize();
         assert_eq!(s.pad_mode, "stepper");
@@ -1760,6 +2186,268 @@ mod tests {
         assert_eq!(s.octave, 96);
         assert_eq!(s.pad_page, 7);
         assert_eq!(s.roll_base, 0);
+        assert_eq!(s.setlist_page, 1);
+    }
+
+    fn setlist_item(id: &str, title: &str) -> setlist_api::SetlistItem {
+        setlist_api::SetlistItem {
+            id: id.to_string(),
+            kind: setlist_api::SetlistKind::Snapshot,
+            snapshot: format!("{title}.zss"),
+            zs3_id: None,
+            title: title.to_string(),
+        }
+    }
+
+    fn setlist_status(ids: &[(&str, &str)], active: Option<&str>) -> SetlistStatus {
+        SetlistStatus {
+            items: ids
+                .iter()
+                .map(|(id, title)| setlist_item(id, title))
+                .collect(),
+            active_id: active.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn settings_accept_setlist_mode_and_persist_setlist_page() {
+        let mut s = LpSettings {
+            pad_mode: "setlist".into(),
+            mix_fn: "volume".into(),
+            setlist_page: -3,
+            ..LpSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.pad_mode, "setlist");
+        // Right-column mixer functions are ignored in setlist mode.
+        assert_eq!(s.mix_fn, "none");
+        assert_eq!(s.setlist_page, 0);
+        s.setlist_page = 7;
+        s.sanitize();
+        assert_eq!(s.setlist_page, 1);
+
+        let json = serde_json::to_value(&s).expect("serialize settings");
+        assert_eq!(json["padMode"], json!("setlist"));
+        assert_eq!(json["setlistPage"], json!(1));
+        let mut back: LpSettings = serde_json::from_value(json).expect("deserialize settings");
+        back.sanitize();
+        assert_eq!(back.pad_mode, "setlist");
+        assert_eq!(back.setlist_page, 1);
+    }
+
+    #[test]
+    fn session_hold_entry_and_short_press_decisions() {
+        assert_eq!(top_press_action(4), TopPressAction::HoldPending);
+        for t in [0, 1, 2, 3, 5, 6, 7] {
+            assert_eq!(top_press_action(t), TopPressAction::Immediate);
+        }
+        // Short Session press (below 500 ms) stays stepper; a >=500 ms hold
+        // enters setlist mode on release.
+        assert_eq!(top_release_action(4, 0), TopReleaseAction::Stepper);
+        assert_eq!(top_release_action(4, SESSION_HOLD_MS - 1), TopReleaseAction::Stepper);
+        assert_eq!(top_release_action(4, SESSION_HOLD_MS), TopReleaseAction::Setlist);
+        assert_eq!(top_release_action(4, SESSION_HOLD_MS + 1500), TopReleaseAction::Setlist);
+        assert_eq!(top_release_action(0, 10_000), TopReleaseAction::Ignore);
+        assert_eq!(top_release_action(5, 10_000), TopReleaseAction::Ignore);
+        assert_eq!(top_release_action(7, 10_000), TopReleaseAction::Ignore);
+        assert!(is_session_hold_action(4, true));
+        assert!(!is_session_hold_action(4, false));
+        assert!(!is_session_hold_action(5, true));
+    }
+
+    #[test]
+    fn setlist_slots_pages_and_nav_bounds() {
+        assert_eq!(setlist_slot_index(0, 0), Some(0));
+        assert_eq!(setlist_slot_index(0, 63), Some(63));
+        assert_eq!(setlist_slot_index(1, 0), Some(64));
+        assert_eq!(setlist_slot_index(1, 63), Some(127));
+        assert_eq!(setlist_slot_index(0, 64), None);
+        assert_eq!(setlist_slot_index(2, 0), None);
+        assert_eq!(setlist_slot_index(-1, 0), None);
+
+        assert_eq!(clamp_setlist_page(-5), 0);
+        assert_eq!(clamp_setlist_page(9), 1);
+        // ▲/▼ page bounds clamp at the two supported pages.
+        assert_eq!(setlist_page_step(0, -1), 0);
+        assert_eq!(setlist_page_step(0, 1), 1);
+        assert_eq!(setlist_page_step(1, 1), 1);
+        assert_eq!(setlist_page_step(1, -1), 0);
+
+        assert_eq!(setlist_nav(0), Some(SetlistNav::PageUp));
+        assert_eq!(setlist_nav(1), Some(SetlistNav::PageDown));
+        assert_eq!(setlist_nav(2), Some(SetlistNav::Prev));
+        assert_eq!(setlist_nav(3), Some(SetlistNav::Next));
+        assert_eq!(setlist_nav(4), None);
+        assert_eq!(setlist_nav(7), None);
+    }
+
+    #[test]
+    fn setlist_leds_mark_empty_available_active_and_pressed_slots() {
+        let status = setlist_status(
+            &[("sl-1", "a"), ("sl-2", "b"), ("sl-3", "c")],
+            Some("sl-2"),
+        );
+        let grid = setlist_grid_leds(&status, 0, &[false; 64]);
+        assert_eq!(grid[0], PAL_TEAL);
+        assert_eq!(grid[1], PAL_GREEN_BRIGHT);
+        assert_eq!(grid[2], PAL_TEAL);
+        assert_eq!(grid[3], PAL_OFF);
+        assert_eq!(grid[63], PAL_OFF);
+        // Page 1 is empty when the setlist has only 3 items.
+        assert_eq!(setlist_grid_leds(&status, 1, &[false; 64]), [PAL_OFF; 64]);
+
+        let mut pressed = [false; 64];
+        pressed[0] = true;
+        pressed[1] = true;
+        let grid = setlist_grid_leds(&status, 0, &pressed);
+        assert_eq!(grid[0], PAL_WHITE); // press feedback
+        assert_eq!(grid[1], PAL_GREEN_BRIGHT); // active wins over pressed
+
+        let many: Vec<(String, String)> = (0..128)
+            .map(|i| (format!("sl-{}", i + 1), format!("item {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = many
+            .iter()
+            .map(|(id, title)| (id.as_str(), title.as_str()))
+            .collect();
+        let full = setlist_status(&refs, Some("sl-128"));
+        let grid = setlist_grid_leds(&full, 1, &[false; 64]);
+        assert_eq!(grid[0], PAL_TEAL); // index 64
+        assert_eq!(grid[63], PAL_GREEN_BRIGHT); // active index 127
+        assert_eq!(setlist_cell_pal(&full, 1, 0, false), PAL_TEAL);
+        assert_eq!(setlist_cell_pal(&full, 0, 0, false), PAL_TEAL);
+    }
+
+    #[test]
+    fn setlist_refresh_picks_up_changed_file() {
+        let path = std::env::temp_dir().join(format!(
+            "webui-lp-setlist-{}-refresh.json",
+            std::process::id()
+        ));
+        let write = |items: &str, active: &str| {
+            std::fs::write(
+                &path,
+                format!(r#"{{"items":[{items}],"activeId":"{active}"}}"#),
+            )
+            .expect("write setlist");
+        };
+        let two = r#"{"id":"sl-1","kind":"snapshot","snapshot":"a.zss","title":"a"},{"id":"sl-2","kind":"snapshot","snapshot":"b.zss","title":"b"}"#;
+        write(two, "sl-1");
+        let mut cache = SetlistStatus::default();
+        assert!(update_setlist_status(
+            &mut cache,
+            setlist_api::read_status_at(&path)
+        ));
+        let page0 = setlist_grid_leds(&cache, 0, &[false; 64]);
+        assert_eq!(page0[0], PAL_GREEN_BRIGHT);
+        assert_eq!(page0[1], PAL_TEAL);
+
+        // Re-reading the unchanged file is a no-op.
+        assert!(!update_setlist_status(
+            &mut cache,
+            setlist_api::read_status_at(&path)
+        ));
+
+        // A browser load/edit moves activeId: cache + LEDs follow.
+        write(two, "sl-2");
+        assert!(update_setlist_status(
+            &mut cache,
+            setlist_api::read_status_at(&path)
+        ));
+        let page0 = setlist_grid_leds(&cache, 0, &[false; 64]);
+        assert_eq!(page0[0], PAL_TEAL);
+        assert_eq!(page0[1], PAL_GREEN_BRIGHT);
+
+        // Adding an item adds a lit slot.
+        let three = format!(
+            r#"{two},{{"id":"sl-3","kind":"snapshot","snapshot":"c.zss","title":"c"}}"#
+        );
+        write(&three, "sl-2");
+        assert!(update_setlist_status(
+            &mut cache,
+            setlist_api::read_status_at(&path)
+        ));
+        let page0 = setlist_grid_leds(&cache, 0, &[false; 64]);
+        assert_eq!(page0[2], PAL_TEAL);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_action_accepts_setlist_mode_page_and_keeps_invariants() {
+        let decks = vec![DeckInfo {
+            id: 2,
+            title: "A".into(),
+            chan: Some(1),
+            level: 0.8,
+            balance: 0.0,
+            mute: false,
+            solo: false,
+        }];
+        let mut settings = LpSettings::default();
+        let (changed, mode_changed) = apply_set_action(
+            &mut settings,
+            &json!({"action":"set","padMode":"setlist","setlistPage":9,"mixFn":"volume"}),
+            &decks,
+        );
+        assert!(changed);
+        assert!(mode_changed);
+        assert_eq!(settings.pad_mode, "setlist");
+        assert_eq!(settings.setlist_page, 1);
+        assert_eq!(settings.mix_fn, "none");
+
+        // A mixer patch while in setlist is sanitized back to none.
+        let (changed, mode_changed) =
+            apply_set_action(&mut settings, &json!({"action":"set","mixFn":"volume"}), &decks);
+        assert!(changed);
+        assert!(!mode_changed);
+        assert_eq!(settings.mix_fn, "none");
+
+        let mut invalid = LpSettings::default();
+        apply_set_action(
+            &mut invalid,
+            &json!({"action":"set","padMode":"bogus","setlistPage":-4}),
+            &decks,
+        );
+        assert_eq!(invalid.pad_mode, "stepper");
+        assert_eq!(invalid.setlist_page, 0);
+
+        let mut armed = LpSettings::default();
+        let (changed, _) = apply_set_action(
+            &mut armed,
+            &json!({"action":"set","armedDeck":2,"octave":200,"padPage":99,"rollBase":-5}),
+            &decks,
+        );
+        assert!(changed);
+        assert_eq!(armed.armed_chan, Some(1));
+        assert_eq!(armed.octave, 96);
+        assert_eq!(armed.pad_page, 7);
+        assert_eq!(armed.roll_base, 0);
+
+        let (changed, mode_changed) =
+            apply_set_action(&mut armed, &json!({"action":"set"}), &decks);
+        assert!(!changed);
+        assert!(!mode_changed);
+    }
+
+    #[test]
+    fn setlist_view_fields_publish_page_active_and_titles() {
+        let status = setlist_status(&[("sl-1", "Intro"), ("sl-2", "Verse")], Some("sl-2"));
+        let fields = setlist_view_fields(&status, 9);
+        assert_eq!(fields["setlistPage"], json!(1));
+        assert_eq!(fields["setlistActiveId"], json!("sl-2"));
+        assert_eq!(
+            fields["setlistItems"],
+            json!([
+                {"id": "sl-1", "title": "Intro"},
+                {"id": "sl-2", "title": "Verse"}
+            ])
+        );
+        assert_eq!(fields.as_object().map(|o| o.len()), Some(3));
+
+        let empty = setlist_view_fields(&SetlistStatus::default(), -3);
+        assert_eq!(empty["setlistPage"], json!(0));
+        assert_eq!(empty["setlistActiveId"], Value::Null);
+        assert_eq!(empty["setlistItems"], json!([]));
     }
 
     #[test]

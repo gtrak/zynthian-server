@@ -69,17 +69,24 @@ or served to the browser.
   per-device outputs, audio capture of the master bus, and a lock-free/fixed-table
   realtime callback. MIDI transforms (including Launchpad pad-note routing to the armed
   deck) happen here at event time.
-* **`midi.rs`** — discovers ALSA rawmidi devices via `amidi -l` and JACK ports, assigns
-  fixed tap slots (`webui:in1..in8`) densely in numeric capture order, and ensures wiring
-  is re-established after USB hotplug or service restart.
+* **`midi.rs`** — discovers JACK MIDI devices and their stable `jack_port_get_aliases`
+  labels, assigns fixed tap slots (`webui:in1..in8`) densely in numeric capture order,
+  re-resolves persisted per-device routes after replug/service restart, and releases held
+  notes through per-connection active-note tracking on `/ws/midi` close/error/panic.
 * **`launchpad.rs`** — device detection (Launchpad X / MK1), settings persistence
   (`webui-launchpad.json`), LED SysEx output, surface state machine (stepper, notes,
-  piano roll, mixer mode functions), and the `/api/lp/state` + `/api/lp/action` mirror
-  interface. Hardware input is processed directly; the browser pads view mirrors the same
-  state machine.
-* **`seq_rpc.rs` / `seq_api.rs`** — framed JSON RPC client for the addon socket
-  (`/run/zynthian-bridge/seq.sock`) and the `/api/seq/*` mapping onto `zynseq`'s
-  `scene 0 / phrase 0 / sequence = deck MIDI channel / track 0 / position 0` layout.
+  piano roll, hardware-first setlist mode entered by holding Session ≥500 ms, mixer mode
+  functions), and the `/api/lp/state` + `/api/lp/action` mirror interface. Hardware input
+  is processed directly; the browser pads view mirrors the same state machine.
+* **`seq_rpc.rs` / `seq_api.rs` / `seq_scenes.rs`** — framed JSON RPC client for the
+  addon socket (`/run/zynthian-bridge/seq.sock`), the `/api/seq/*` mapping onto `zynseq`'s
+  phrase/pattern layout (scene = phrase index in scene 0; deck lane = channel), plus scene
+  CRUD/play, ordered batches, undo/redo bookkeeping, timing and `webui-seq.json` metadata.
+* **`health_api.rs`** — bounded `/api/health` probes (JACK, bridge ping, ctrldev/driver
+  state age, decks, routes, audio, power) and `/api/panic` fail-safe note release.
+* **`setlist_api.rs`** — persistent performance setlist (`webui-setlist.json`, max 128
+  items) of snapshots and ZS3 sections, delegating loads to `snapshot_api`; shared by the
+  browser setlist view and Launchpad setlist mode via late-attached `AppState`.
 * **`snapshot_api.rs`** — orchestrates full snapshots and ZS3 through the ctrldev SysEx
   driver, with bounded timeouts and strict snapshot-name validation.
 * **`main.rs`** — topcoat HTTP/WebSocket server, state assembly (`/api/state`), ctrldev
@@ -124,6 +131,8 @@ uses a maintenance window) and provide a `--revert` path.
 | `/zynthian/zynthian-my-data/webui-decks.json` | Rust + ctrldev | deck metadata and restore records |
 | `/zynthian/zynthian-my-data/webui-launchpad.json` | Rust | Launchpad surface settings |
 | `/zynthian/zynthian-my-data/webui-routes.json` | Rust | per-device MIDI routing rules |
+| `/zynthian/zynthian-my-data/webui-setlist.json` | Rust | setlist items and last-active id (`+ .bak`) |
+| `/zynthian/zynthian-my-data/webui-seq.json` | Rust | scene names/active scene and timing settings (`+ .bak`) |
 | `/zynthian/zynthian-my-data/snapshots/` | Zynthian | full snapshots (`.zss`), including sequencer state |
 | `/tmp/zynthian-webui/` | ctrldev | live state/catalog/response files (runtime) |
 

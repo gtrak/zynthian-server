@@ -33,6 +33,7 @@ export const LPX = {
   greenBright: 21,
   greenDark: 23,
   cyan: 37,
+  teal: 39,
   sky: 41,
   blue: 45,
   violet: 49,
@@ -51,9 +52,27 @@ export const PAL_HEX: Readonly<Record<number, string>> = {
   19: "#81b361",
   21: "#61ff61",
   37: "#61eeff",
+  39: "#61a1b3",
   45: "#6161ff",
   49: "#a161ff",
   53: "#ff61ff",
+}
+
+/** Setlist grid slots per page (8×8; pages 0..1, up to 128 items). */
+export const SETLIST_PAGE_SIZE = 64
+
+export const setlistSlotIndex = (lp: LpState, i: number): number =>
+  lp.setlistPage * SETLIST_PAGE_SIZE + i
+
+export const activeSetlistIndex = (lp: LpState): number | null => {
+  if (lp.setlistActiveId === null) return null
+  const index = lp.setlistItems.findIndex((item) => item.id === lp.setlistActiveId)
+  return index < 0 ? null : index
+}
+
+export const setlistActiveTitle = (lp: LpState): string | null => {
+  const index = activeSetlistIndex(lp)
+  return index === null ? null : (lp.setlistItems[index]?.title ?? null)
 }
 
 // Top row, left → right: ▲ ▼ ◄ ► | Session | Note | Custom | ● Capture MIDI
@@ -89,7 +108,8 @@ export const isBottomOverlay = (fn: MixFn): boolean =>
 
 /** Playhead cell in the mirror (the Rust service reports engine step in `/api/lp/state`). */
 export const isPlayheadCell = (lp: LpState, i: number): boolean => {
-  if (!lp.playing || lp.mixFn !== "none" || lp.padMode === "notes") return false
+  if (!lp.playing || lp.mixFn !== "none") return false
+  if (lp.padMode !== "stepper" && lp.padMode !== "roll") return false
   const base = lp.padPage * 8
   const st = lp.step
   if (st < base || st >= base + 8) return false
@@ -100,7 +120,7 @@ export const isPlayheadCell = (lp: LpState, i: number): boolean => {
 export const lpPadNote = (lp: LpState, i: number): number => padNote(i, lp.scale, lp.root, lp.octave)
 
 export const padModeLabel = (mode: PadMode): string =>
-  mode === "stepper" ? "Stepper" : mode === "notes" ? "Notes" : "Piano roll"
+  mode === "stepper" ? "Stepper" : mode === "notes" ? "Notes" : mode === "roll" ? "Piano roll" : "Setlist"
 
 export const padTitle = (fn: MixFn, mode: PadMode): string =>
   fn === "volume" || fn === "pan"
@@ -109,7 +129,9 @@ export const padTitle = (fn: MixFn, mode: PadMode): string =>
       ? "STEPPER"
       : mode === "notes"
         ? "NOTES"
-        : "PIANO ROLL"
+        : mode === "roll"
+          ? "PIANO ROLL"
+          : "SETLIST"
 
 /** Text shown in the pads header (pure derivation from engine + lp state). */
 export const padsHeaderText = (
@@ -127,6 +149,10 @@ export const padsHeaderText = (
     detail = `steps ${lp.padPage * 8 + 1}–${lp.padPage * 8 + 8} · ${tracks} track${tracks === 1 ? "" : "s"}`
   } else if (mode === "notes") {
     detail = `${armedTitle ?? "no deck"} · ${NOTE_NAMES[lp.root % 12] ?? "C"} ${lp.scale}`
+  } else if (mode === "setlist") {
+    const count = lp.setlistItems.length
+    const active = setlistActiveTitle(lp)
+    detail = `page ${lp.setlistPage + 1}/2 · ${count} item${count === 1 ? "" : "s"}${active !== null ? ` · ${active}` : ""}`
   } else {
     const base = lp.rollBase
     const low = `${NOTE_NAMES[base % 12] ?? "C"}${Math.floor(base / 12) - 1}`
@@ -134,7 +160,16 @@ export const padsHeaderText = (
     const hi = `${NOTE_NAMES[hiNote % 12] ?? "C"}${Math.floor(hiNote / 12) - 1}`
     detail = `${low}–${hi} · steps ${lp.padPage * 8 + 1}–${lp.padPage * 8 + 8}`
   }
-  const state = playing ? (mode === "notes" && fn === "none" ? "● capture" : "● playing") : "○ stopped"
+  const state =
+    mode === "setlist"
+      ? playing
+        ? "● playing"
+        : "○ setlist"
+      : playing
+        ? mode === "notes" && fn === "none"
+          ? "● capture"
+          : "● playing"
+        : "○ stopped"
   return { title: padTitle(fn, mode), detail, state }
 }
 
@@ -145,6 +180,7 @@ export const padHint = (mode: PadMode, fn: MixFn): string => {
   if (fn === "mute") return "Mute: bottom row toggles mute per track"
   if (fn === "solo") return "Solo: bottom row toggles solo per track"
   if (fn === "arm") return "Record Arm: bottom row arms that deck for the pads"
+  if (mode === "setlist") return "tap slot = recall item · ▲▼ setlist page · ◄► prev/next"
   if (mode === "stepper") return "tap = toggle step · ▲▼ step page · ◄► track · Capture = play"
   if (mode === "notes") return "pads play the armed deck · ▲▼ octave · ◄► key · Capture = play + record"
   return "tap = toggle note (pitch × step) · ▲▼ pitch window · ◄► page"

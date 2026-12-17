@@ -3,9 +3,9 @@
 
 import { Effect } from "effect"
 import { AppMessage } from "../domain/messages.js"
-import type { CoreCmd, SeqRequest } from "../domain/commands.js"
-import type { ApiState, AudioOutputsState, BankInfo, PresetInfo, SnapshotView, ZynthianState } from "../domain/model.js"
-import { ApiError, Api, type SeqPath, type SnapPath } from "./api.js"
+import type { CoreCmd, SeqRequest, SeqTimingPatch, SetlistAddTarget } from "../domain/commands.js"
+import type { ApiState, AudioOutputsState, BankInfo, HealthReport, PresetInfo, SnapshotView, ZynthianState } from "../domain/model.js"
+import { ApiError, Api, type SeqPath, type SetlistPath, type SnapPath } from "./api.js"
 import { Platform } from "./platform.js"
 import { Midi } from "./midi.js"
 import { MonitorService } from "./monitor.js"
@@ -47,6 +47,12 @@ const stateAfterCmd = (api: Api["Service"], body: Readonly<Record<string, unknow
 
 const snapViewOf = (api: Api["Service"], view: SnapshotView | null): Effect.Effect<SnapshotView, ApiError> =>
   view !== null ? Effect.succeed(view) : api.snapList
+
+/** Body for `POST /api/setlist/add`: a snapshot name or the current ZS3. */
+const setlistAddBody = (target: SetlistAddTarget): Record<string, unknown> =>
+  target._tag === "Snapshot"
+    ? { kind: "snapshot", snapshot: target.snapshot }
+    : { kind: "zs3", zs3Id: target.zs3Id }
 
 const loadSoundPresetsEffect = (
   api: Api["Service"],
@@ -94,6 +100,7 @@ const seqEditEffect = (api: Api["Service"], request: SeqRequest): Effect.Effect<
   switch (request._tag) {
     case "NoteAdd":
       return send("/seq/note", {
+        phrase: request.phrase,
         chan: request.chan,
         step: request.step,
         note: request.note,
@@ -102,20 +109,38 @@ const seqEditEffect = (api: Api["Service"], request: SeqRequest): Effect.Effect<
       })
     case "NoteRemove":
       return send("/seq/note", {
+        phrase: request.phrase,
         chan: request.chan,
         step: request.step,
         note: request.note,
         remove: true,
       })
     case "Clear":
-      return send("/seq/clear", request.chan === null ? {} : { chan: request.chan })
+      return send(
+        "/seq/clear",
+        request.chan === null ? { phrase: request.phrase } : { phrase: request.phrase, chan: request.chan },
+      )
     case "Tempo":
       return send("/seq/tempo", { bpm: request.bpm })
     case "Length":
-      return send("/seq/length", { chan: request.chan, steps: request.steps })
+      return send("/seq/length", {
+        phrase: request.phrase,
+        chan: request.chan,
+        steps: request.steps,
+      })
     case "Transport":
       return send("/seq/transport", { action: request.action })
   }
+}
+
+const timingPatchBody = (patch: SeqTimingPatch): Record<string, number> => {
+  const body: Record<string, number> = {}
+  if (patch.metronomeMode !== null) body.metronomeMode = patch.metronomeMode
+  if (patch.metronomeVolume !== null) body.metronomeVolume = patch.metronomeVolume
+  if (patch.swingAmount !== null) body.swingAmount = patch.swingAmount
+  if (patch.swingDiv !== null) body.swingDiv = patch.swingDiv
+  if (patch.quantize !== null) body.quantize = patch.quantize
+  return body
 }
 
 export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, CoreServices> => {
@@ -150,7 +175,34 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
             onFailure: (e: ApiError) => ({ value: null, error: e.message }),
           }),
         )
+        const seqScenesR = yield* Effect.gen(function*() {
+          const view = yield* api.seqScenes
+          return { value: view, error: null as string | null }
+        }).pipe(
+          Effect.match({
+            onSuccess: (v) => v,
+            onFailure: (e: ApiError) => ({ value: null, error: e.message }),
+          }),
+        )
+        const seqTimingR = yield* Effect.gen(function*() {
+          const timing = yield* api.seqTiming
+          return { value: timing, error: null as string | null }
+        }).pipe(
+          Effect.match({
+            onSuccess: (v) => v,
+            onFailure: (e: ApiError) => ({ value: null, error: e.message }),
+          }),
+        )
         const audioOutputs: AudioOutputsState = yield* platform.listAudioOutputs
+        const healthR = yield* Effect.gen(function*() {
+          const health = yield* api.health
+          return { value: health, error: null as string | null }
+        }).pipe(
+          Effect.match({
+            onSuccess: (v) => v,
+            onFailure: (e: ApiError) => ({ value: null as HealthReport | null, error: e.message }),
+          }),
+        )
         return AppMessage.Bootstrapped({
           state: stateR.value,
           stateError: stateR.error,
@@ -158,6 +210,12 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
           lpError: lpR.error,
           seq: seqR.value,
           seqError: seqR.error,
+          seqScenes: seqScenesR.value,
+          seqScenesError: seqScenesR.error,
+          seqTiming: seqTimingR.value,
+          seqTimingError: seqTimingR.error,
+          health: healthR.value,
+          healthError: healthR.error,
           audioOutputs,
         })
       })
@@ -189,6 +247,17 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
           Effect.match({
             onSuccess: (lp) => AppMessage.LpPolled({ lp }),
             onFailure: (e) => AppMessage.LpRefreshFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "FetchHealth":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.health.pipe(
+          Effect.match({
+            onSuccess: (report) => AppMessage.HealthFetched({ report }),
+            onFailure: (e) => AppMessage.HealthFetchFailed({ message: e.message }),
           }),
         )
       })
@@ -494,6 +563,169 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
         return yield* seqEditEffect(api, cmd.request)
       })
 
+    case "FetchSeqScenes":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqScenes.pipe(
+          Effect.match({
+            onSuccess: (view) => AppMessage.SeqScenesFetched({ scenes: [...view.scenes] }),
+            onFailure: (e) => AppMessage.SeqScenesFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "FetchSeqTiming":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqTiming.pipe(
+          Effect.match({
+            onSuccess: (timing) => AppMessage.SeqTimingLoaded({ timing }),
+            onFailure: (e) => AppMessage.SeqTimingFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqSceneLoad":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqSceneState(cmd.index).pipe(
+          Effect.match({
+            onSuccess: (state) => AppMessage.SeqSceneLoaded({ state }),
+            onFailure: (e) =>
+              AppMessage.SeqSceneLoadFailed({ index: cmd.index, message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqSceneAdd":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        const body = cmd.name === null ? {} : { name: cmd.name }
+        return yield* api.seqScenePost("/seq/scene/add", body).pipe(
+          Effect.match({
+            onSuccess: (r) =>
+              r.scene !== null
+                ? AppMessage.SeqSceneAdded({ scenes: r.scenes, index: r.scene })
+                : AppMessage.SeqSceneActionFailed({ operation: "add", message: "scene index missing from reply" }),
+            onFailure: (e) =>
+              AppMessage.SeqSceneActionFailed({ operation: "add", message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqSceneDuplicate":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        const body: Record<string, unknown> = { index: cmd.index }
+        if (cmd.name !== null) body.name = cmd.name
+        return yield* api.seqScenePost("/seq/scene/duplicate", body).pipe(
+          Effect.match({
+            onSuccess: (r) =>
+              r.scene !== null
+                ? AppMessage.SeqSceneDuplicated({ scenes: r.scenes, index: r.scene })
+                : AppMessage.SeqSceneActionFailed({
+                    operation: "duplicate",
+                    message: "scene index missing from reply",
+                  }),
+            onFailure: (e) =>
+              AppMessage.SeqSceneActionFailed({ operation: "duplicate", message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqSceneRemove":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqScenePost("/seq/scene/remove", { index: cmd.index }).pipe(
+          Effect.match({
+            onSuccess: (r) =>
+              AppMessage.SeqSceneRemoved({ scenes: r.scenes, index: cmd.index }),
+            onFailure: (e) =>
+              AppMessage.SeqSceneActionFailed({ operation: "remove", message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqSceneRename":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api
+          .seqScenePost("/seq/scene/rename", { index: cmd.index, name: cmd.name })
+          .pipe(
+            Effect.match({
+              onSuccess: (r) =>
+                AppMessage.SeqSceneRenamed({ scenes: r.scenes, index: cmd.index, name: cmd.name }),
+              onFailure: (e) =>
+                AppMessage.SeqSceneActionFailed({ operation: "rename", message: e.message }),
+            }),
+          )
+      })
+
+    case "SeqScenePlay":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqScenePlay(cmd.index).pipe(
+          Effect.match({
+            onSuccess: (state) => AppMessage.SeqScenePlayed({ state }),
+            onFailure: (e) => AppMessage.SeqScenePlayFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqSceneStop":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqSceneStop.pipe(
+          Effect.match({
+            onSuccess: (state) => AppMessage.SeqSceneStopped({ state }),
+            onFailure: (e) => AppMessage.SeqScenePlayFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqUndo":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqHistory("undo", { phrase: cmd.phrase, chan: cmd.chan }).pipe(
+          Effect.match({
+            onSuccess: (r) =>
+              AppMessage.SeqHistoryCompleted({
+                kind: "undo",
+                changed: r.changed,
+                state: r.view,
+              }),
+            onFailure: (e) => AppMessage.SeqHistoryFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqRedo":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqHistory("redo", { phrase: cmd.phrase, chan: cmd.chan }).pipe(
+          Effect.match({
+            onSuccess: (r) =>
+              AppMessage.SeqHistoryCompleted({
+                kind: "redo",
+                changed: r.changed,
+                state: r.view,
+              }),
+            onFailure: (e) => AppMessage.SeqHistoryFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SeqTimingSet":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.seqSetTiming(timingPatchBody(cmd.patch)).pipe(
+          Effect.match({
+            onSuccess: (timing) => AppMessage.SeqTimingLoaded({ timing }),
+            onFailure: (e) => AppMessage.SeqTimingSetFailed({ message: e.message }),
+          }),
+        )
+      })
+
     case "FetchSnapshots":
       return Effect.gen(function*() {
         const { api } = yield* coreServices
@@ -599,6 +831,89 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
         )
       })
 
+    case "FetchSetlist":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.setlist.pipe(
+          Effect.match({
+            onSuccess: (view) => AppMessage.SetlistFetched({ view }),
+            onFailure: (e) => AppMessage.SetlistFetchFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SetlistAdd":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.setlistPost("/setlist/add", setlistAddBody(cmd.target)).pipe(
+          Effect.match({
+            onSuccess: (r) =>
+              r.item !== null
+                ? AppMessage.SetlistAdded({ view: r.view, item: r.item })
+                : AppMessage.SetlistActionFailed({ message: "the box did not return the new setlist item" }),
+            onFailure: (e: ApiError) => AppMessage.SetlistActionFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SetlistRemove":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.setlistPost("/setlist/remove", { id: cmd.id }).pipe(
+          Effect.match({
+            onSuccess: (r) => AppMessage.SetlistRemoved({ view: r.view, item: r.item }),
+            onFailure: (e: ApiError) => AppMessage.SetlistActionFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SetlistMove":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api
+          .setlistPost("/setlist/move", { id: cmd.id, delta: cmd.delta })
+          .pipe(
+            Effect.match({
+              onSuccess: (r) => AppMessage.SetlistMoved({ view: r.view, item: r.item }),
+              onFailure: (e: ApiError) => AppMessage.SetlistActionFailed({ message: e.message }),
+            }),
+          )
+      })
+
+    case "SetlistLoad":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        return yield* api.setlistPost("/setlist/load", { id: cmd.id }).pipe(
+          Effect.match({
+            onSuccess: (r) =>
+              AppMessage.SetlistLoaded({
+                view: r.view,
+                item: r.item ?? r.view.items.find((item) => item.id === cmd.id) ?? null,
+                changed: r.changed !== false,
+              }),
+            onFailure: (e: ApiError) => AppMessage.SetlistActionFailed({ message: e.message }),
+          }),
+        )
+      })
+
+    case "SetlistStep":
+      return Effect.gen(function*() {
+        const { api } = yield* coreServices
+        const path: SetlistPath = cmd.forward ? "/setlist/next" : "/setlist/prev"
+        return yield* api.setlistPost(path, {}).pipe(
+          Effect.match({
+            onSuccess: (r) =>
+              AppMessage.SetlistStepped({
+                view: r.view,
+                item: r.item,
+                changed: r.changed === true,
+                forward: cmd.forward,
+              }),
+            onFailure: (e: ApiError) => AppMessage.SetlistActionFailed({ message: e.message }),
+          }),
+        )
+      })
+
     case "LoadAudioOutputs":
       return Effect.gen(function*() {
         const { platform } = yield* coreServices
@@ -675,8 +990,12 @@ export const executeCoreCmdSilent = (cmd: CoreCmd): Effect.Effect<void, never, C
       })
     case "MidiPanic":
       return Effect.gen(function*() {
-        const { midi } = yield* coreServices
+        const { api, midi } = yield* coreServices
+        // Release tracked browser notes over the socket and all-notes/off
+        // sounds through the explicit HTTP panic endpoint (works even when
+        // the websocket is down).
         yield* midi.panic
+        yield* ignoreFailures("panic", api.panic)
       })
     case "MonitorStart":
       return Effect.gen(function*() {

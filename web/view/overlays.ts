@@ -16,6 +16,7 @@ import {
 } from "../core/decks.js"
 import { isCompactViewport } from "../core/navigation.js"
 import { lpHelpBody } from "./sheets.js"
+import { setlistPanelBody } from "./setlist.js"
 import { snapshotPanelBody } from "./snapshots.js"
 
 type H = Html.H<AppMessage>
@@ -271,7 +272,7 @@ const deviceInfoOverlay = (h: H, name: string) =>
       .div()
       .class("hint")
       .children(
-        "Owned by the Rust Launchpad surface (headless): pads play the armed deck; Session/Note/Custom switch stepper/notes/roll. Use the pads view or /api/lp/state to inspect it.",
+        "Owned by the Rust Launchpad surface (headless): pads play the armed deck; Session/Note/Custom switch stepper/notes/roll; hold Session ≥ 0.5 s for setlist. Use the pads view or /api/lp/state to inspect it.",
       ),
   )
 
@@ -411,6 +412,114 @@ export const snapshotOverlayNode = (h: H, model: AppModel) => {
             ),
             snapshotPanelBody(h, model),
           ),
+    )
+}
+
+export const setlistOverlayNode = (h: H, model: AppModel) => {
+  const hidden = !model.setlistOpen || isCompactViewport(model.viewport)
+  return h
+    .div()
+    .id("setlist-overlay")
+    .class("overlay", hidden && "hidden")
+    .children(
+      hidden
+        ? null
+        : [
+            h
+              .div()
+              .id("setlist-backdrop")
+              .class("setlist-backdrop")
+              .on("click", () => AppMessage.ClickedCloseSetlist()),
+            h.div.class("modal setlist-modal").children(
+              h.div.class("modal-head").children(
+                h.b().children("Setlist"),
+                h.span.class("spacer"),
+                h.button
+                  .id("setlist-close")
+                  .class("btn")
+                  .attrs({ type: "button", "aria-label": "Close setlist" })
+                  .on("click", () => AppMessage.ClickedCloseSetlist())
+                  .children("close"),
+              ),
+              setlistPanelBody(h, model),
+            ),
+          ],
+    )
+}
+
+/** Shared health check list + Retry/Panic actions (desktop panel and compact About page). */
+export const healthPanelBody = (h: H, model: AppModel, showPanic: boolean): unknown[] => {
+  const state = model.health
+  const actions = h.div.class("health-actions").children(
+    h.button
+      .id("health-retry")
+      .class("btn")
+      .attrs({ type: "button", title: "re-check system health" })
+      .on("click", () => AppMessage.ClickedRetryHealth())
+      .children("retry"),
+    showPanic
+      ? h.button
+          .id("health-panic")
+          .class("btn danger")
+          .attrs({ type: "button", title: "all notes off" })
+          .on("click", () => AppMessage.ClickedPanicButton())
+          .children("panic")
+      : null,
+  )
+  if (state._tag === "Idle" || state._tag === "Loading") {
+    return [h.div.class("health-loading").children("checking health…"), actions]
+  }
+  if (state._tag === "Failed") {
+    return [h.div.class("snap-msg err health-error").children(state.message), actions]
+  }
+  const report = state.report
+  return [
+    h.div.class("health-summary", report.ok ? "ok" : "fail").children(report.summary),
+    h.div.class("health-list").children(
+      report.checks.map((c) =>
+        h.div
+          .class("health-row", c.level)
+          .attrs({ "data-check": c.id, "data-level": c.level })
+          .children(
+            h.span.class("health-label").children(c.label),
+            h.span.class("health-level").children(c.level),
+            h.span.class("health-detail").children(c.detail),
+          ),
+      ),
+    ),
+    actions,
+  ]
+}
+
+export const healthOverlayNode = (h: H, model: AppModel) => {
+  const hidden = !model.healthOpen || isCompactViewport(model.viewport)
+  return h
+    .div()
+    .id("health-overlay")
+    .class("overlay", hidden && "hidden")
+    .children(
+      hidden
+        ? null
+        : [
+            h
+              .div()
+              .id("health-backdrop")
+              .class("health-backdrop")
+              .on("click", () => AppMessage.ClickedCloseHealth()),
+            h.div.class("modal health-modal").children(
+              h.div.class("modal-head").children(
+                h.b().children("System health"),
+                h.span.class("spacer"),
+                h.button
+                  .id("health-close")
+                  .class("btn")
+                  .attrs({ type: "button", "aria-label": "Close health" })
+                  .on("click", () => AppMessage.ClickedCloseHealth())
+                  .children("close"),
+              ),
+              ...(healthPanelBody(h, model, true) as never[]),
+            ),
+          ],
     )
 }
 

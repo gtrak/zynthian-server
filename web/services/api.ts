@@ -8,10 +8,14 @@ import type {
   ApiState,
   Catalog,
   EngineInfo,
+  HealthReport,
   LpState,
   RouteRule,
   SeqPlayhead,
+  SeqScenesView,
   SeqState,
+  SeqTiming,
+  SetlistView,
   SnapshotView,
   ZynthianState,
   BankInfo,
@@ -21,20 +25,36 @@ import {
   RawApiState,
   RawCatalog,
   RawCmdReply,
+  RawHealth,
   RawLpState,
   RawRoutes,
+  RawSeqHistoryReply,
   RawSeqPlayhead,
+  RawSeqSceneMutationReply,
+  RawSeqSceneStopReply,
+  RawSeqScenesReply,
   RawSeqState,
+  RawSeqTiming,
+  RawSetlistReply,
   RawSnapReply,
   normalizeApiState,
   normalizeCatalog,
+  normalizeHealth,
   normalizeLpState,
   normalizeRoutes,
+  normalizeSeqHistoryReply,
   normalizeSeqPlayhead,
+  normalizeSeqSceneMutationReply,
+  normalizeSeqSceneStopReply,
+  normalizeSeqScenesReply,
   normalizeSeqState,
+  normalizeSeqTimingReply,
+  normalizeSetlistReply,
   normalizeZynthian,
   normalizeSnapReply,
+  type NormalizedSeqSceneMutationReply,
   type NormalizedSnapReply,
+  type NormalizedSetlistReply,
 } from "../core/normalize.js"
 
 export class ApiError extends Schema.TaggedError<ApiError>()("ApiError", {
@@ -44,6 +64,11 @@ export class ApiError extends Schema.TaggedError<ApiError>()("ApiError", {
 
 
 export type SeqPath = "/seq/note" | "/seq/clear" | "/seq/tempo" | "/seq/length" | "/seq/transport"
+export type SeqScenePath =
+  | "/seq/scene/add"
+  | "/seq/scene/duplicate"
+  | "/seq/scene/remove"
+  | "/seq/scene/rename"
 export type SnapPath =
   | "/snapshots"
   | "/snapshots/save"
@@ -52,6 +77,14 @@ export type SnapPath =
   | "/zs3/load"
   | "/zs3/next"
   | "/zs3/prev"
+
+export type SetlistPath =
+  | "/setlist/add"
+  | "/setlist/remove"
+  | "/setlist/move"
+  | "/setlist/load"
+  | "/setlist/next"
+  | "/setlist/prev"
 
 export interface SetRouteBody {
   readonly dev: number
@@ -88,6 +121,7 @@ const actionToJson = (action: LpActionPayload): Record<string, unknown> => {
       if (action.octave !== null) out.octave = action.octave
       if (action.padPage !== null) out.padPage = action.padPage
       if (action.rollBase !== null) out.rollBase = action.rollBase
+      if (action.setlistPage !== null) out.setlistPage = action.setlistPage
       return out
     }
   }
@@ -104,10 +138,29 @@ export class Api extends Context.Service<
     readonly seqState: Effect.Effect<SeqState, ApiError>
     readonly seqPlayhead: Effect.Effect<SeqPlayhead, ApiError>
     readonly seqPost: (path: SeqPath, body: unknown) => Effect.Effect<SeqState, ApiError>
+    readonly seqSceneState: (index: number) => Effect.Effect<SeqState, ApiError>
+    readonly seqPlayheadAt: (phrase: number) => Effect.Effect<SeqPlayhead, ApiError>
+    readonly seqScenes: Effect.Effect<SeqScenesView, ApiError>
+    readonly seqScenePost: (
+      path: SeqScenePath,
+      body: unknown,
+    ) => Effect.Effect<NormalizedSeqSceneMutationReply, ApiError>
+    readonly seqScenePlay: (index: number) => Effect.Effect<SeqState, ApiError>
+    readonly seqSceneStop: Effect.Effect<SeqState, ApiError>
+    readonly seqHistory: (
+      kind: "undo" | "redo",
+      body: { readonly phrase: number; readonly chan: number },
+    ) => Effect.Effect<{ readonly changed: boolean; readonly view: SeqState }, ApiError>
+    readonly seqTiming: Effect.Effect<SeqTiming, ApiError>
+    readonly seqSetTiming: (body: Readonly<Record<string, number>>) => Effect.Effect<SeqTiming, ApiError>
     readonly routes: Effect.Effect<ReadonlyArray<RouteRule>, ApiError>
     readonly setRoutes: (body: SetRouteBody) => Effect.Effect<ReadonlyArray<RouteRule>, ApiError>
+    readonly health: Effect.Effect<HealthReport, ApiError>
+    readonly panic: Effect.Effect<void, ApiError>
     readonly snapList: Effect.Effect<SnapshotView, ApiError>
     readonly snapPost: (path: SnapPath, body: unknown) => Effect.Effect<NormalizedSnapReply, ApiError>
+    readonly setlist: Effect.Effect<SetlistView, ApiError>
+    readonly setlistPost: (path: SetlistPath, body: unknown) => Effect.Effect<NormalizedSetlistReply, ApiError>
   }
 >()("zynthian/Api") {
   static readonly layer = Layer.effect(
@@ -127,12 +180,18 @@ export class Api extends Context.Service<
         path: string,
         method: "GET" | "POST",
         body?: unknown,
+        params?: ReadonlyArray<readonly [string, string]>,
       ): Effect.Effect<unknown, ApiError> =>
         Effect.gen(function*() {
-          const req =
+          let req =
             method === "GET"
               ? HttpClientRequest.get(path)
               : HttpClientRequest.post(path).pipe(HttpClientRequest.bodyJsonUnsafe(body ?? {}))
+          if (params !== undefined) {
+            for (const [key, value] of params) {
+              req = HttpClientRequest.appendUrlParam(req, key, value)
+            }
+          }
           const response = yield* client.execute(req).pipe(
             Effect.mapError((cause) => new ApiError({ message: cause.message, status: null })),
           )
@@ -148,8 +207,12 @@ export class Api extends Context.Service<
           return json
         })
 
-      const jsonOrDie = (path: string, method: "GET" | "POST", body?: unknown) =>
-        requestRaw(path, method, body)
+      const jsonOrDie = (
+        path: string,
+        method: "GET" | "POST",
+        body?: unknown,
+        params?: ReadonlyArray<readonly [string, string]>,
+      ) => requestRaw(path, method, body, params)
 
       const state: Effect.Effect<ApiState, ApiError> = Effect.gen(function*() {
         const raw = yield* decode(RawApiState, yield* jsonOrDie("/state", "GET"))
@@ -194,6 +257,90 @@ export class Api extends Context.Service<
         return normalizeSeqPlayhead(raw)
       })
 
+      const seqSceneState = Effect.fnUntraced(function*(index: number) {
+        return yield* seqRaw(jsonOrDie(`/seq/scene/${index}`, "GET"))
+      })
+
+      const seqPlayheadAt = Effect.fnUntraced(function*(phrase: number) {
+        const params = phrase > 0 ? ([['phrase', String(phrase)]] as const) : undefined
+        return yield* playheadRaw(jsonOrDie("/seq/playhead", "GET", undefined, params))
+      })
+
+      const seqScenes: Effect.Effect<SeqScenesView, ApiError> = Effect.gen(function*() {
+        const raw = normalizeSeqScenesReply(
+          yield* decode(RawSeqScenesReply, yield* jsonOrDie("/seq/scenes", "GET")),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "scenes unavailable", status: null })
+        }
+        return { scenes: raw.scenes, active: raw.active }
+      })
+
+      const seqScenePost = Effect.fnUntraced(function*(path: SeqScenePath, body: unknown) {
+        const raw = normalizeSeqSceneMutationReply(
+          yield* decode(RawSeqSceneMutationReply, yield* jsonOrDie(path, "POST", body)),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "scene request failed", status: null })
+        }
+        return raw
+      })
+
+      const seqScenePlay = Effect.fnUntraced(function*(index: number) {
+        return yield* seqRaw(jsonOrDie("/seq/scene/play", "POST", { index }))
+      })
+
+      const seqSceneStop: Effect.Effect<SeqState, ApiError> = Effect.gen(function*() {
+        const raw = normalizeSeqSceneStopReply(
+          yield* decode(RawSeqSceneStopReply, yield* jsonOrDie("/seq/scene/stop", "POST", {})),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? "scene stop failed", status: null })
+        }
+        if (raw.view === null) {
+          return yield* new ApiError({ message: "invalid scene stop response", status: null })
+        }
+        return raw.view
+      })
+
+      const seqHistory = Effect.fnUntraced(function*(
+        kind: "undo" | "redo",
+        body: { readonly phrase: number; readonly chan: number },
+      ) {
+        const path = kind === "undo" ? "/seq/undo" : "/seq/redo"
+        const raw = normalizeSeqHistoryReply(
+          yield* decode(RawSeqHistoryReply, yield* jsonOrDie(path, "POST", body)),
+        )
+        if (!raw.ok) {
+          return yield* new ApiError({ message: raw.error ?? `${kind} failed`, status: null })
+        }
+        const view = raw.view
+        if (view === null) {
+          return yield* new ApiError({ message: `invalid ${kind} response`, status: null })
+        }
+        return { changed: raw.changed, view }
+      })
+
+      const decodeTiming = (value: unknown): Effect.Effect<SeqTiming, ApiError> =>
+        decode(RawSeqTiming, value).pipe(
+          Effect.flatMap((raw) => {
+            const normalized = normalizeSeqTimingReply(raw)
+            return normalized.ok
+              ? Effect.succeed(normalized.timing)
+              : Effect.fail(
+                  new ApiError({ message: normalized.error ?? "timing unavailable", status: null }),
+                )
+          }),
+        )
+
+      const seqTiming: Effect.Effect<SeqTiming, ApiError> = Effect.gen(function*() {
+        return yield* decodeTiming(yield* jsonOrDie("/seq/timing", "GET"))
+      })
+
+      const seqSetTiming = Effect.fnUntraced(function*(body: Readonly<Record<string, number>>) {
+        return yield* decodeTiming(yield* jsonOrDie("/seq/timing", "POST", body))
+      })
+
       const routes: Effect.Effect<ReadonlyArray<RouteRule>, ApiError> = Effect.gen(function*() {
         const raw = yield* decode(RawRoutes, yield* jsonOrDie("/routes", "GET"))
         return normalizeRoutes(raw)
@@ -203,6 +350,13 @@ export class Api extends Context.Service<
         const raw = yield* decode(RawRoutes, yield* jsonOrDie("/routes", "POST", body))
         return normalizeRoutes(raw)
       })
+
+      const health: Effect.Effect<HealthReport, ApiError> = Effect.gen(function*() {
+        const raw = yield* decode(RawHealth, yield* jsonOrDie("/health", "GET"))
+        return normalizeHealth(raw)
+      })
+
+      const panic: Effect.Effect<void, ApiError> = jsonOrDie("/panic", "POST", {}).pipe(Effect.asVoid)
 
       const snapDecode = (value: unknown): Effect.Effect<NormalizedSnapReply, ApiError> =>
         decode(RawSnapReply, value).pipe(Effect.map(normalizeSnapReply))
@@ -220,6 +374,21 @@ export class Api extends Context.Service<
         return raw
       })
 
+      const setlistDecode = (value: unknown): Effect.Effect<NormalizedSetlistReply, ApiError> =>
+        decode(RawSetlistReply, value).pipe(Effect.map(normalizeSetlistReply))
+
+      const setlist: Effect.Effect<SetlistView, ApiError> = Effect.gen(function*() {
+        const raw = yield* setlistDecode(yield* jsonOrDie("/setlist", "GET"))
+        if (!raw.ok) return yield* new ApiError({ message: raw.error ?? "setlist unavailable", status: null })
+        return raw.view
+      })
+
+      const setlistPost = Effect.fnUntraced(function*(path: SetlistPath, body: unknown) {
+        const raw = yield* setlistDecode(yield* jsonOrDie(path, "POST", body))
+        if (!raw.ok) return yield* new ApiError({ message: raw.error ?? "setlist request failed", status: null })
+        return raw
+      })
+
       return Api.of({
         state,
         cmd,
@@ -233,10 +402,23 @@ export class Api extends Context.Service<
         seqPost: Effect.fnUntraced(function*(path: SeqPath, body: unknown) {
           return yield* seqRaw(jsonOrDie(path, "POST", body))
         }),
+        seqSceneState,
+        seqPlayheadAt,
+        seqScenes,
+        seqScenePost,
+        seqScenePlay,
+        seqSceneStop,
+        seqHistory,
+        seqTiming,
+        seqSetTiming,
         routes,
         setRoutes,
+        health,
+        panic,
         snapList,
         snapPost,
+        setlist,
+        setlistPost,
       })
     }),
   )

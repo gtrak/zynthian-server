@@ -261,6 +261,42 @@ html, body {
   background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
   border-radius: 5px; padding: 3px 5px; font: inherit; width: 62px;
 }
+.seq-scenes { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.seq-scene-chips {
+  display: flex; gap: 4px; flex: 0 1 auto; min-width: 0; overflow-x: auto; padding-bottom: 2px;
+}
+.seq-scene {
+  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+  background: var(--panel-2); color: var(--dim); border: 1px solid var(--line);
+  border-radius: 999px; padding: 3px 9px; font: inherit; font-size: 12px; cursor: pointer;
+}
+.seq-scene:hover { color: var(--text); }
+.seq-scene.on { color: var(--accent); border-color: var(--accent); background: #1d3b38; }
+.seq-scene.playing { box-shadow: 0 0 0 1px rgba(95, 208, 199, 0.15) inset; }
+.seq-scene-play-ind { color: var(--accent-2); font-size: 10px; line-height: 1; }
+.seq-scene-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.seq-scene-actions .btn { min-height: 26px; }
+.seq-scene-dialog { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; flex: 1 1 100%; }
+.seq-scene-dialog input {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 5px; padding: 3px 6px; font: inherit; font-size: 12px; width: 180px;
+}
+.seq-scene-status { font-size: 11px; color: var(--dim); }
+.seq-scene-status.err, .seq-scene-error { color: var(--danger); }
+.seq-scene-error { font-size: 11px; }
+.seq-scene-confirm { font-size: 12px; color: var(--accent-2); }
+.seq-timing {
+  display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-top: 6px;
+  padding: 6px 8px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+}
+.seq-timing .seq-field {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--dim);
+  white-space: nowrap;
+}
+.seq-timing input, .seq-timing select {
+  background: var(--bg); color: var(--text); border: 1px solid var(--line);
+  border-radius: 5px; padding: 2px 4px; font: inherit; font-size: 12px; width: 64px;
+}
 .seq-grid { display: grid; gap: 3px; margin-top: 6px; align-items: center; }
 .seq-row-head { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--dim); }
 .seq-deck { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -337,6 +373,77 @@ html, body {
 .snap-msg.ok { border-color: var(--accent); color: var(--accent); }
 .btn:disabled { opacity: 0.45; cursor: default; }
 .btn:disabled:hover { border-color: var(--line); }
+
+/* ----------------------------------------------------------- setlist panel */
+.setlist-modal { position: relative; z-index: 1; width: min(640px, 94vw); }
+.setlist-backdrop { position: absolute; inset: 0; }
+.setlist-body { overflow-y: auto; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.setlist-section {
+  border-top: 1px solid var(--line); padding-top: 8px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.setlist-section:first-of-type { border-top: 0; padding-top: 0; }
+.setlist-sec-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.setlist-sec-head .hint { padding: 0; }
+.setlist-transport { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.setlist-current { font-size: 12px; color: var(--accent); overflow-wrap: anywhere; }
+.setlist-list { display: flex; flex-direction: column; gap: 4px; }
+.setlist-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+}
+.setlist-row.current { border-color: var(--accent); }
+.setlist-badge {
+  flex: 0 0 auto; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em;
+  border: 1px solid var(--line); border-radius: 999px; padding: 0 6px;
+}
+.setlist-badge.snapshot { color: var(--accent); border-color: var(--accent); }
+.setlist-badge.zs3 { color: var(--accent-2); border-color: var(--accent-2); }
+.setlist-title { flex: 1 1 150px; font-size: 12px; overflow-wrap: anywhere; }
+.setlist-sub { color: var(--dim); font-size: 10px; margin-left: 6px; }
+.setlist-actions { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.setlist-add-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.setlist-add-row select {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 7px; font: inherit; flex: 1 1 160px; min-width: 0;
+}
+.setlist-msg {
+  font-size: 12px; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel-2); overflow-wrap: anywhere;
+}
+.setlist-msg.err { border-color: var(--danger); color: var(--danger); }
+.setlist-msg.ok { border-color: var(--accent); color: var(--accent); }
+
+/* ------------------------------------------------------------ health panel */
+#health-btn { white-space: nowrap; }
+.btn.health-ok { border-color: var(--accent); color: var(--accent); }
+.btn.health-warn { border-color: var(--accent-2); color: var(--accent-2); }
+.btn.health-fail { border-color: var(--danger); color: var(--danger); }
+.health-backdrop { position: absolute; inset: 0; }
+.health-modal { position: relative; z-index: 1; width: min(640px, 94vw); }
+.health-summary {
+  font-size: 12px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel-2); overflow-wrap: anywhere;
+}
+.health-summary.ok { border-color: var(--accent); color: var(--accent); }
+.health-summary.fail { border-color: var(--danger); color: var(--danger); }
+.health-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; min-height: 0; }
+.health-row {
+  display: grid; grid-template-columns: 110px 46px 1fr; gap: 4px 8px; align-items: baseline;
+  padding: 6px 8px; background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 6px; font-size: 12px;
+}
+.health-row.ok { border-left: 3px solid var(--accent); }
+.health-row.warn { border-left: 3px solid var(--accent-2); }
+.health-row.fail { border-left: 3px solid var(--danger); }
+.health-label { font-weight: 600; }
+.health-level { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+.health-row.ok .health-level { color: var(--accent); }
+.health-row.warn .health-level { color: var(--accent-2); }
+.health-row.fail .health-level { color: var(--danger); }
+.health-detail { color: var(--dim); overflow-wrap: anywhere; }
+.health-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.health-loading { color: var(--dim); font-size: 12px; padding: 8px; }
 
 /* ------------------------------------------------- compact / mobile shell */
 /* Desktop hides the compact shell; compact (portrait <900px, or phone landscape
@@ -443,6 +550,22 @@ html, body {
   }
   body[data-mtab="seq"] .seq-head { flex: 0 0 auto; gap: 6px; flex-wrap: wrap; }
   .seq-head .btn, .seq-head .tab, .seq-head input, .seq-head select { min-height: 44px; }
+  body[data-mtab="seq"] .seq-scenes { flex: 0 0 auto; gap: 4px; margin-top: 4px; }
+  body[data-mtab="seq"] .seq-scene-chips {
+    flex: 1 1 100%; min-width: 0; overflow-x: auto; flex-wrap: nowrap;
+    -webkit-overflow-scrolling: touch;
+  }
+  body[data-mtab="seq"] .seq-scene { min-height: 38px; padding: 4px 10px; font-size: 13px; }
+  body[data-mtab="seq"] .seq-scene-actions { flex: 1 1 100%; flex-wrap: wrap; gap: 4px; }
+  body[data-mtab="seq"] .seq-scene-actions .btn { min-height: 38px; padding: 4px 9px; }
+  body[data-mtab="seq"] .seq-scene-dialog input { min-height: 38px; width: min(180px, 46vw); }
+  body[data-mtab="seq"] .seq-timing {
+    flex: 0 0 auto; flex-wrap: nowrap; overflow-x: auto; gap: 8px; padding: 4px 6px;
+    -webkit-overflow-scrolling: touch;
+  }
+  body[data-mtab="seq"] .seq-timing input, body[data-mtab="seq"] .seq-timing select {
+    min-height: 38px; font-size: 13px;
+  }
   body[data-mtab="seq"] #seq-grid {
     flex: 1 1 auto; overflow: auto; align-content: start; margin-top: 8px;
     padding-bottom: calc(8px + env(safe-area-inset-bottom));
@@ -514,9 +637,18 @@ html, body {
   .m-more-body .snap-name { font-size: 13px; }
   .m-more-body .btn, .m-more-body .snap-save-row input, .m-more-body .snap-zs3-row input { min-height: 44px; }
   .m-more-body .snap-save-row input, .m-more-body .snap-zs3-row input { font-size: 15px; }
+  .m-more-body .setlist-body { overflow: visible; }
+  .m-more-body .setlist-row { padding: 9px 10px; }
+  .m-more-body .setlist-title { font-size: 13px; }
+  .m-more-body .setlist-add-row select, .m-more-body .setlist-add-row .btn { min-height: 44px; }
+  .m-more-body .setlist-add-row select { font-size: 15px; }
   .m-more-body .dev-row { padding: 9px 10px; }
   .m-more-body .dev-row select, .m-more-body .dev-row input { min-height: 38px; }
   .m-more-body .dev-row .bi-name { flex: 1 1 100%; font-size: 14px; }
+  .m-health-card .health-row { grid-template-columns: 1fr auto; }
+  .m-health-card .health-level { text-align: right; }
+  .m-health-card .health-detail { grid-column: 1 / -1; }
+  .m-health-card .health-actions { margin-top: 2px; }
 
   /* --- Mix --- */
   .m-mix-body { padding: 0; }
@@ -611,6 +743,13 @@ html, body {
 }
 
 
+/* narrow phones stack the setlist row actions under the title (landscape
+   keeps them inline so a short screen shows more rows) */
+@media (max-width: 520px) {
+  .m-more-body .setlist-actions { flex: 1 1 100%; }
+  .m-more-body .setlist-add-row select { flex: 1 1 100%; }
+}
+
 /* ------------------------------------------- compact phone landscape polish */
 /* Keeps the single-screen shell on a rotated phone (wide but short viewport)
    while staying out of desktop windows (width > 1099px). */
@@ -631,6 +770,12 @@ html, body {
   body[data-mtab="seq"] #seq { padding: 6px 8px; }
   .seq-head .btn, .seq-head .tab, .seq-head input, .seq-head select { min-height: 38px; }
   .seq-head { gap: 5px; }
+  body[data-mtab="seq"] .seq-scene { min-height: 34px; }
+  body[data-mtab="seq"] .seq-scene-actions .btn { min-height: 34px; }
+  body[data-mtab="seq"] .seq-scene-dialog input { min-height: 34px; }
+  body[data-mtab="seq"] .seq-timing input, body[data-mtab="seq"] .seq-timing select {
+    min-height: 34px;
+  }
   .m-subtabs { padding: 4px 8px; }
   .m-subtabs button { min-height: 38px; }
   .m-pane { padding: 8px; padding-bottom: calc(8px + env(safe-area-inset-bottom)); gap: 8px; }

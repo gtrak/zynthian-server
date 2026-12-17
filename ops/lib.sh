@@ -33,18 +33,29 @@ zhave_key() {
 	[ "$_ZHAVE_KEY" = 1 ]
 }
 
+# Run a command, optionally bounded by ZRUN_TIMEOUT seconds (for long remote
+# scripts or a possibly wedged box).  Unset/empty keeps the historical
+# unbounded behaviour.
+_zrun_bounded() {
+	if [ -n "${ZRUN_TIMEOUT:-}" ]; then
+		timeout "$ZRUN_TIMEOUT" "$@"
+	else
+		"$@"
+	fi
+}
+
 # Run the script on stdin on the box.  Exit status is the remote one.
 zrun() {
 	if zhave_key; then
-		ssh "${_SSH_OPTS[@]}" -o BatchMode=yes "${ZUSER}@${ZHOST}" 'bash -s'
+		_zrun_bounded ssh "${_SSH_OPTS[@]}" -o BatchMode=yes "${ZUSER}@${ZHOST}" 'bash -s'
 	else
-		python3 "${OPS_DIR}/zssh.py" bash -s
+		_zrun_bounded python3 "${OPS_DIR}/zssh.py" bash -s
 	fi
 }
 
 # Always use the password hop (bootstrap / key install).
 zrun_password() {
-	python3 "${OPS_DIR}/zssh.py" bash -s
+	_zrun_bounded python3 "${OPS_DIR}/zssh.py" bash -s
 }
 
 # ---------------------------------------------------------------------------

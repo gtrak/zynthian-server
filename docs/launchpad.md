@@ -238,8 +238,8 @@ and match what the buttons do:
    Pan  │   Session = stepper:  rows = steps, columns = tracks        │  Pan
   SndA  │   Note    = play:     scale pads for the armed deck        │  Send A
   SndB  │   Custom  = roll:     rows = pitches, columns = steps      │  Send B
-  Stop  │                                                            │  Stop Clip
-  Mute  │   mixer fader overlays replace the grid                    │  Mute
+  Stop  │   Session (hold ≥0.5 s) = setlist: 64 slots per page        │  Stop Clip
+  Mute  │   mixer fader overlays replace the grid (not in setlist)    │  Mute
   Solo  │                                                            │  Solo
    Arm  └────────────────────────────────────────────────────────────┘  Record Arm
 ```
@@ -256,12 +256,43 @@ and API/UI focus changes.
 
 | button | action |
 |---|---|
-| **▲ / ▼** | vertical navigation: stepper = step page ±1 · note = octave ±1 · roll = pitch window ±8 |
-| **◄ / ►** | horizontal navigation: stepper = previous/next **deck (armed)** · note = root key ∓1 · roll = step page ±1 |
-| **Session** | **STEPPER** — the step sequencer: **columns = tracks (decks)**, **rows = 8 steps** of the current page. A pad toggles that deck's step; cells use the deck's track colour; step numbers on the left; playhead row = amber outline. (Session LED pale green; orange while a mixer function is active.) |
-| **Note** | **NOTES** — play the **armed deck** in the current scale (bottom-left lowest, scale degrees across the grid); lit pads show their note name. |
-| **Custom** | **PIANO ROLL** — 8 pitches × 8 steps of the **armed deck**; tap toggles that pitch at that step. |
+| **▲ / ▼** | vertical navigation: stepper = step page ±1 · note = octave ±1 · roll = pitch window ±8 · setlist = setlist page ±1 (clamped 0..1) |
+| **◄ / ►** | horizontal navigation: stepper = previous/next **deck (armed)** · note = root key ∓1 · roll = step page ±1 · setlist = previous/next setlist item (no wrap) |
+| **Session** | **STEPPER** on a short press/release: the step sequencer (**columns = tracks (decks)**, **rows = 8 steps** of the current page; pad toggles that deck's step; cells use the deck's track colour; step numbers on the left; playhead row = amber outline; Session LED green, orange while a mixer function is active). **Hold Session ≥ 500 ms and release → SETLIST mode.** |
+| **Note** | **NOTES** — play the **armed deck** in the current scale (bottom-left lowest, scale degrees across the grid); lit pads show their note name. Leaves setlist mode. |
+| **Custom** | **PIANO ROLL** — 8 pitches × 8 steps of the **armed deck**; tap toggles that pitch at that step. Leaves setlist mode. |
 | **Capture MIDI** | transport + record: starts/stops the sequencer (LED red while running); while running in **Note** mode, notes you play are **captured into the armed deck's pattern** at the current step. |
+
+### Setlist mode (hold Session ≥ 500 ms, release)
+
+A hardware-first performance surface for the persistent server setlist
+(`/zynthian/zynthian-my-data/webui-setlist.json`, managed by the browser's
+Setlist page or `/api/setlist/*`).  No browser is needed on stage:
+
+* **Entry**: hold the **Session** button (top `t=4`) for at least 500 ms (5
+  task ticks) and release → `padMode = "setlist"` (Session LED amber).  A
+  short Session press still selects stepper, and **Note** / **Custom** leave
+  setlist for notes / roll.  The server action endpoint mirrors this as
+  `{"action":"set","padMode":"setlist"}` or
+  `{"action":"top","t":4,"hold":true}`; a plain `top` is still a short
+  click (stepper).
+* **Grid**: the 8×8 pads are setlist slots `setlistPage * 64 + pad` (pages 0
+  and 1, up to 128 items).  Tapping a lit slot recalls that snapshot/ZS3
+  through the shared `setlist_api` load path; releasing a pad only clears its
+  feedback state and never reloads.  Empty slots are dark, available items
+  teal (palette 39), the active item bright green (palette 21), and a held
+  slot white (palette 3).
+* **Page / prev / next**: `▲` (t=0) / `▼` (t=1) move `setlistPage` ±1 clamped
+  to 0..1; `◄` (t=2) / `►` (t=3) run the shared setlist previous/next
+  operations (bounded at the ends: no wrap, no box I/O).  Load errors are
+  logged and never crash the task; repeated triggers while a load runs are
+  ignored, and ticks resume after the awaited load.
+* **Right column**: mixer functions (Volume/Pan/Stop/Mute/Solo/Record Arm) are
+  ignored in setlist mode (no fader/overlay changes; `mixFn` stays `none`, the
+  right column shows its normal available/dim + Send A/B off LEDs).
+* **Live refresh**: `refresh_periodic` re-reads the setlist file so browser
+  edits (add/remove/reorder/load) update the pad LEDs and `/api/lp/state`
+  (`setlistPage`, `setlistActiveId`, `setlistItems: [{id,title}]`) within ~2 s.
 
 ### Right column (the hardware's printed mixer functions)
 
@@ -294,6 +325,11 @@ JACK client), so linking it into the addon cannot control the live mix — see
 | running / Capture | 5 red |
 | tracks (stepper + faders + overlays) | track colours 13, 5, 45, 53, 37, 21, 9, 49 (yellow, red, blue, magenta, cyan, green, orange, purple — same as Session clip columns) |
 | notes (Note/Custom modes) | 21 |
+| setlist: empty slot | 0 |
+| setlist: available item | 39 (teal) |
+| setlist: active item | 21 (bright green) |
+| setlist: held/pressed slot | 3 (white) |
+| setlist mode indicator (Session) | 9 (amber) |
 | playhead | pulsing white 3 (channel 3) on active cells |
 | mute / solo states | 5 red / 13 yellow |
 
@@ -305,7 +341,7 @@ individually addressable there).
 
 No text-scroll SysEx is sent (the scrolling "NOTES" marquee was removed).
 
-### Notes / gotchas
+### Notes / gotchas### Notes / gotchas
 
 * On the X the **DAW port** and the **MIDI port** both carry pad traffic
   depending on the device's own layout (Session vs Note/Custom).  The bridge
@@ -319,8 +355,8 @@ No text-scroll SysEx is sent (the scrolling "NOTES" marquee was removed).
   raw Launchpad input is unrouted from the chain router so pads cannot
   double-trigger; the Rust RT transform emits the intended notes.
 * Persisted settings live in `/zynthian/zynthian-my-data/webui-launchpad.json`
-  (`padMode`, `mixFn`, `armedChan`, `root`, `scale`, `octave`, `padPage`,
-  `rollBase`), independent of browser localStorage.
+  (`padMode` incl. `setlist`, `mixFn`, `armedChan`, `root`, `scale`, `octave`,
+  `padPage`, `rollBase`, `setlistPage`), independent of browser localStorage.
 * Programmer mode via SysEx disables the device's Setup menu while active;
   that is expected and reverts on Live mode.
 * Unknown/unverified: drum-rack mapping mode 2, channel-3 rapid LED update,

@@ -53,11 +53,17 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 * **Mixer** controls every deck's level, balance, mute and solo.
 * **Snapshots and ZS3** list, save, load and step through set-list states without
   leaving the UI. Full snapshots include the sequencer state.
+* **Persistent setlist** of snapshots and ZS3 sections (server-side `webui-setlist.json`,
+  with add/remove/reorder/load/next/prev and a compact mobile page) — the same setlist
+  drives hardware Launchpad setlist mode.
 
 ### Write and arrange
 
 * **Step sequencer** (one row per deck) and **piano roll** for chromatic editing, backed
   by Zynthian's own `zynseq` engine and persisted on the box.
+* **Scenes** (engine phrase rows in scene 0): add, duplicate, rename, remove, select and
+  play/stop, with per-scene grid/roll editing, undo/redo and timing controls
+  (metronome mode/volume, swing, quantise).
 * Tempo, transport, pattern length, note add/remove, two-step clear and playhead polling.
 * Step/roll edits made in the browser are visible in the native Zynthian UI and vice
   versa, because both drive the same engine through the `zynseq` shim.
@@ -71,6 +77,11 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   and keyboard input — an escape hatch for Zynthian screens this app doesn't wrap.
 * **Fullscreen**, **mobile layout** (one function per screen, top tabs, hash routing,
   bottom sheets, landscape support), and **desktop workspace** for at-a-glance control.
+* **Health panel** (`/api/health`): bounded checks for JACK, bridge, controller driver,
+  decks, routes, audio listeners and Pi power throttling, with retry and panic actions.
+* **Box stability ops**: an idempotent XRUN-logging guard + ZynAddSubFX pty drain patch
+  and a bounded safe recovery script (`ops/upsert-zynthian-xrun-guard.sh`,
+  `ops/recover-box.sh`) keep the box responsive during XRUN bursts.
 * **Launchpad help** in-app: connection state, current mode/armed deck, and the complete
   button reference.
 

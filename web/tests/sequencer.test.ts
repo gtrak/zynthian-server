@@ -39,13 +39,13 @@ describe("sequencer pure core", () => {
   test("toggle adds default note and emits NoteAdd, then removes with NoteRemove", () => {
     const { decks, seq } = setup()
     const added = seqToggle(seq, decks, 2, 0)
-    expect(added.requests).toEqual([{ _tag: "NoteAdd", chan: 0, step: 0, note: 60, velocity: 100, duration: 1 }])
+    expect(added.requests).toEqual([{ _tag: "NoteAdd", phrase: 0, chan: 0, step: 0, note: 60, velocity: 100, duration: 1 }])
     expect(added.seq.pending).toBe(1)
     expect(notesAt(laneOr(added.seq, decks, 0), 0)).toEqual([60])
     expect(stepsFor(added.seq, decks, 2)).toBe(DEFAULT_STEPS)
 
     const removed = seqToggle(added.seq, decks, 2, 0)
-    expect(removed.requests).toEqual([{ _tag: "NoteRemove", chan: 0, step: 0, note: 60 }])
+    expect(removed.requests).toEqual([{ _tag: "NoteRemove", phrase: 0, chan: 0, step: 0, note: 60 }])
     expect(removed.seq.pending).toBe(2)
     expect(notesAt(laneOr(removed.seq, decks, 0), 0)).toEqual([])
   })
@@ -58,8 +58,8 @@ describe("sequencer pure core", () => {
     expect(s.pending).toBe(2)
     const tr = seqToggle(s, decks, 2, 3)
     expect(tr.requests).toEqual([
-      { _tag: "NoteRemove", chan: 0, step: 3, note: 64 },
-      { _tag: "NoteRemove", chan: 0, step: 3, note: 67 },
+      { _tag: "NoteRemove", phrase: 0, chan: 0, step: 3, note: 64 },
+      { _tag: "NoteRemove", phrase: 0, chan: 0, step: 3, note: 67 },
     ])
     expect(tr.seq.pending).toBe(4)
     expect(notesAt(laneOr(tr.seq, decks, 0), 3)).toEqual([])
@@ -68,11 +68,11 @@ describe("sequencer pure core", () => {
   test("roll toggles one pitch and keeps sorted unique notes", () => {
     const { decks, seq } = setup()
     let r = seqToggleRoll(seq, decks, 2, 4, 70)
-    expect(r.requests).toEqual([{ _tag: "NoteAdd", chan: 0, step: 4, note: 70, velocity: 100, duration: 1 }])
+    expect(r.requests).toEqual([{ _tag: "NoteAdd", phrase: 0, chan: 0, step: 4, note: 70, velocity: 100, duration: 1 }])
     r = seqToggleRoll(r.seq, decks, 2, 4, 62)
     expect(notesAt(laneOr(r.seq, decks, 0), 4)).toEqual([62, 70])
     r = seqToggleRoll(r.seq, decks, 2, 4, 70)
-    expect(r.requests).toEqual([{ _tag: "NoteRemove", chan: 0, step: 4, note: 70 }])
+    expect(r.requests).toEqual([{ _tag: "NoteRemove", phrase: 0, chan: 0, step: 4, note: 70 }])
     expect(notesAt(laneOr(r.seq, decks, 0), 4)).toEqual([62])
   })
 
@@ -80,7 +80,7 @@ describe("sequencer pure core", () => {
     const { decks, seq } = setup()
     const idle = seqCapture(seq, decks, 2, 64)
     // idle capture still works at step 0 in old API when transport stopped (playStep returns 0)
-    expect(idle.requests).toEqual([{ _tag: "NoteAdd", chan: 0, step: 0, note: 64, velocity: 100, duration: 1 }])
+    expect(idle.requests).toEqual([{ _tag: "NoteAdd", phrase: 0, chan: 0, step: 0, note: 64, velocity: 100, duration: 1 }])
     const playing = {
       ...seq,
       playing: true,
@@ -89,7 +89,7 @@ describe("sequencer pure core", () => {
     }
     expect(playStepFor(playing, 0)).toBe(5)
     const cap = seqCapture(playing, decks, 2, 64)
-    expect(cap.requests).toEqual([{ _tag: "NoteAdd", chan: 0, step: 5, note: 64, velocity: 100, duration: 1 }])
+    expect(cap.requests).toEqual([{ _tag: "NoteAdd", phrase: 0, chan: 0, step: 5, note: 64, velocity: 100, duration: 1 }])
     expect(seqCapture(cap.seq, decks, 2, 64).requests).toEqual([])
   })
 
@@ -97,7 +97,7 @@ describe("sequencer pure core", () => {
     const { decks, seq } = setup()
     const withNotes = seqToggle(seqToggleRoll(seq, decks, 2, 1, 60).seq, decks, 3, 2).seq
     const cl = seqClearAll(withNotes)
-    expect(cl.requests).toEqual([{ _tag: "Clear", chan: null }])
+    expect(cl.requests).toEqual([{ _tag: "Clear", phrase: 0, chan: null }])
     expect(cl.seq.pending).toBe(withNotes.pending + 1)
     expect(laneOr(cl.seq, decks, 0).notes).toEqual([])
     expect(laneOr(cl.seq, decks, 1).notes).toEqual([])
@@ -119,7 +119,7 @@ describe("sequencer pure core", () => {
     let s = seqToggle(seq, decks, 2, 0).seq
     s = seqToggle(s, decks, 2, 15).seq
     const tr = seqSetLength(s, decks, 2, 8)
-    expect(tr.requests).toEqual([{ _tag: "Length", chan: 0, steps: 8 }])
+    expect(tr.requests).toEqual([{ _tag: "Length", phrase: 0, chan: 0, steps: 8 }])
     const lane = laneOr(tr.seq, decks, 0)
     expect(lane.steps).toBe(8)
     expect(notesAt(lane, 15)).toEqual([])

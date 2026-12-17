@@ -24,7 +24,7 @@ import {
   monitorTitle,
 } from "../core/monitor.js"
 import { isCompactViewport, routeOfHash, routeTab } from "../core/navigation.js"
-import { vncVisible } from "../core/selectors.js"
+import { healthButtonOf, vncVisible } from "../core/selectors.js"
 import { surfaceScene } from "../core/surface.js"
 import { SurfaceCanvasMount, canvasEventToMessage } from "../mounts/surface.js"
 import { VncCanvasMount } from "../mounts/vnc.js"
@@ -124,6 +124,7 @@ export const topbarNode = (h: H, model: AppModel) => {
   const devices = physicalDevices(model)
   const state = model.monitorState
   const visibleStatusClass = model.status.tone === "ok" ? "ok" : model.status.tone === "err" ? "err" : ""
+  const healthButton = healthButtonOf(model.health)
   const outputs = model.audioOutputs
   const outOptions =
     outputs._tag === "Ready"
@@ -137,6 +138,12 @@ export const topbarNode = (h: H, model: AppModel) => {
   return h.header.id("topbar").children(
     h.span.class("brand").children("zynthian"),
     h.span.id("status").class("status", visibleStatusClass).children(model.status.text),
+    h.button
+      .id("health-btn")
+      .class("btn", healthButton.tone !== "neutral" && `health-${healthButton.tone}`)
+      .attrs({ type: "button", title: healthButton.title, "aria-label": "System health" })
+      .on("click", () => AppMessage.ClickedHealthButton())
+      .children(healthButton.text),
     h.span.id("inputs").class("inputs").children(
       devices.map((d) => {
         const follows = d.zmips.some((z) => model.devFollow.includes(z))
@@ -200,6 +207,12 @@ export const topbarNode = (h: H, model: AppModel) => {
       .on("click", () => AppMessage.ClickedSnapshotsButton())
       .children("snapshots"),
     h.button
+      .id("setlist-btn")
+      .class("btn", model.setlistOpen && "on")
+      .attrs({ type: "button", title: "performance setlist" })
+      .on("click", () => AppMessage.ClickedSetlistButton())
+      .children("setlist"),
+    h.button
       .id("screen-btn")
       .class("btn", model.desktopVncOpen && "on")
       .attrs({ type: "button", title: "zynthian UI over VNC" })
@@ -259,6 +272,7 @@ const padOptsNode = (h: H, model: AppModel): unknown[] => {
         h.option.attrs({ value: "stepper" }).selected(mode === "stepper").children("stepper"),
         h.option.attrs({ value: "notes" }).selected(mode === "notes").children("notes"),
         h.option.attrs({ value: "roll" }).selected(mode === "roll").children("piano roll"),
+        h.option.attrs({ value: "setlist" }).selected(mode === "setlist").children("setlist"),
       ),
   ]
   if (mode === "stepper") {
@@ -305,6 +319,30 @@ const padOptsNode = (h: H, model: AppModel): unknown[] => {
         .on("click", () => AppMessage.ClickedPadNav({ top: 3 }))
         .children("›"),
     )
+  } else if (mode === "setlist") {
+    nodes.push(
+      h.button
+        .class("tab")
+        .attrs({ type: "button", title: "previous setlist page" })
+        .on("click", () => AppMessage.ClickedPadNav({ top: 1 }))
+        .children("▼"),
+      h.span.class("hint").children(`page ${lp.setlistPage + 1}/2`),
+      h.button
+        .class("tab")
+        .attrs({ type: "button", title: "next setlist page" })
+        .on("click", () => AppMessage.ClickedPadNav({ top: 0 }))
+        .children("▲"),
+      h.button
+        .class("tab")
+        .attrs({ type: "button", title: "previous setlist item" })
+        .on("click", () => AppMessage.ClickedPadNav({ top: 2 }))
+        .children("‹"),
+      h.button
+        .class("tab")
+        .attrs({ type: "button", title: "next setlist item" })
+        .on("click", () => AppMessage.ClickedPadNav({ top: 3 }))
+        .children("›"),
+    )
   } else {
     nodes.push(
       h.select
@@ -330,20 +368,24 @@ const padOptsNode = (h: H, model: AppModel): unknown[] => {
     )
   }
   const mixOptions: ReadonlyArray<MixFn> = ["none", "volume", "pan", "stop", "mute", "solo", "arm"]
-  nodes.push(
-    h.select
-      .class("btn")
-      .attrs({ title: "mixer function (the Launchpad's right column)" })
-      .value(lp.mixFn)
-      .on("change", ({ value }) => AppMessage.SelectedPadMixFn({ mixFn: value as MixFn }))
-      .children(
-        mixOptions.map((f) =>
-          h.option
-            .attrs({ value: f })
-            .selected(lp.mixFn === f)
-            .children(f === "none" ? "mixer: off" : `mixer: ${f}`),
+  if (mode !== "setlist") {
+    nodes.push(
+      h.select
+        .class("btn")
+        .attrs({ title: "mixer function (the Launchpad's right column)" })
+        .value(lp.mixFn)
+        .on("change", ({ value }) => AppMessage.SelectedPadMixFn({ mixFn: value as MixFn }))
+        .children(
+          mixOptions.map((f) =>
+            h.option
+              .attrs({ value: f })
+              .selected(lp.mixFn === f)
+              .children(f === "none" ? "mixer: off" : `mixer: ${f}`),
+          ),
         ),
-      ),
+    )
+  }
+  nodes.push(
     h.button
       .class("tab")
       .attrs({ type: "button", title: "How to use the Launchpad", "aria-label": "Launchpad help" })
@@ -416,6 +458,13 @@ const deckRail = (h: H, model: AppModel) => {
 const lpArmedText = (model: AppModel): string => {
   if (model.surface !== "pads") return ""
   const connected = model.lp.devices.length > 0
+  if (model.lp.padMode === "setlist") {
+    const count = model.lp.setlistItems.length
+    const page = `setlist page ${model.lp.setlistPage + 1}/2 (${count} item${count === 1 ? "" : "s"})`
+    return connected
+      ? `Launchpad connected · ${page}`
+      : `No Launchpad detected on USB — plug it in · touch mirror ${page}`
+  }
   const armed = decksOf(model).find((d) => d.id === model.lp.armedDeck)
   const title = model.lp.armedTitle || armed?.title || (model.lp.armedDeck !== null ? `Deck ${model.lp.armedDeck}` : "—")
   return connected

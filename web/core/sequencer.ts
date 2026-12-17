@@ -2,8 +2,20 @@
 // pending-command reconciliation, row derivation and playhead application are
 // all pure transitions returning [nextSeq, requests].
 
-import type { Deck, SeqLane, SeqModel, SeqPlayhead, SeqState, SeqStepNotes, SeqNote } from "../domain/model.js"
-import type { SeqRequest } from "../domain/commands.js"
+import type {
+  Deck,
+  SeqLane,
+  SeqModel,
+  SeqPlayhead,
+  SeqSceneSummary,
+  SeqState,
+  SeqStepNotes,
+  SeqNote,
+  SeqTiming,
+  SeqTimingField,
+} from "../domain/model.js"
+import type { SeqHistoryKind } from "../domain/messages.js"
+import type { SeqRequest, SeqTimingPatch } from "../domain/commands.js"
 import {
   DEFAULT_NOTE_DURATION,
   DEFAULT_NOTE_VELOCITY,
@@ -102,6 +114,7 @@ export const seqToggle = (
   decks: ReadonlyArray<Deck>,
   deckId: number,
   step: number,
+  phrase = 0,
 ): SeqTransition => {
   const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
   if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
@@ -110,14 +123,14 @@ export const seqToggle = (
     const nextLane = withNotes(lane, step, [])
     return {
       seq: addPending(upsertLane(seq, nextLane), existing.length),
-      requests: existing.map((note) => ({ _tag: "NoteRemove", chan, step, note })),
+      requests: existing.map((note) => ({ _tag: "NoteRemove", phrase, chan, step, note })),
     }
   }
   const note = lane.note
   return {
     seq: addPending(upsertLane(seq, withNotes(lane, step, [note])), 1),
     requests: [
-      { _tag: "NoteAdd", chan, step, note, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION },
+      { _tag: "NoteAdd", phrase, chan, step, note, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION },
     ],
   }
 }
@@ -128,6 +141,7 @@ export const seqToggleRoll = (
   deckId: number,
   step: number,
   note: number,
+  phrase = 0,
 ): SeqTransition => {
   const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
   const pitch = clampNote(note)
@@ -137,13 +151,13 @@ export const seqToggleRoll = (
     const next = cur.filter((n) => n !== pitch)
     return {
       seq: addPending(upsertLane(seq, withNotes(lane, step, next)), 1),
-      requests: [{ _tag: "NoteRemove", chan, step, note: pitch }],
+      requests: [{ _tag: "NoteRemove", phrase, chan, step, note: pitch }],
     }
   }
   return {
     seq: addPending(upsertLane(seq, withNotes(lane, step, [...cur, pitch])), 1),
     requests: [
-      { _tag: "NoteAdd", chan, step, note: pitch, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION },
+      { _tag: "NoteAdd", phrase, chan, step, note: pitch, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION },
     ],
   }
 }
@@ -154,6 +168,7 @@ export const seqCapture = (
   decks: ReadonlyArray<Deck>,
   deckId: number,
   note: number,
+  phrase = 0,
 ): SeqTransition => {
   const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
   const pitch = clampNote(note)
@@ -165,17 +180,17 @@ export const seqCapture = (
   return {
     seq: addPending(upsertLane(seq, withNotes(lane, step, [...cur, pitch])), 1),
     requests: [
-      { _tag: "NoteAdd", chan, step, note: pitch, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION },
+      { _tag: "NoteAdd", phrase, chan, step, note: pitch, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION },
     ],
   }
 }
 
 /** Clear all deck patterns (the clear button clears every lane). */
-export const seqClearAll = (seq: SeqModel): SeqTransition => {
+export const seqClearAll = (seq: SeqModel, phrase = 0): SeqTransition => {
   const lanes = seq.lanes.map((l) => ({ ...l, notes: [] }))
   return {
     seq: addPending({ ...seq, lanes }, 1),
-    requests: [{ _tag: "Clear", chan: null }],
+    requests: [{ _tag: "Clear", phrase, chan: null }],
   }
 }
 
@@ -211,6 +226,7 @@ export const seqSetLength = (
   decks: ReadonlyArray<Deck>,
   deckId: number,
   raw: number,
+  phrase = 0,
 ): SeqTransition => {
   if (!Number.isFinite(raw)) return { seq, requests: [] }
   const deck = decks.find((d) => d.id === deckId) ?? null
@@ -224,7 +240,7 @@ export const seqSetLength = (
     notes: lane.notes.filter((n) => n.step < steps),
   }
   const next = addPending(upsertLane(seq, pruned), 1)
-  return { seq: next, requests: [{ _tag: "Length", chan, steps }] }
+  return { seq: next, requests: [{ _tag: "Length", phrase, chan, steps }] }
 }
 
 export const seqStart = (seq: SeqModel): SeqTransition => {
@@ -279,6 +295,7 @@ export const applySeqState = (
   return {
     ...seq,
     loaded: true,
+    phrase: state.phrase,
     error: null,
     tempo: state.tempo,
     bpb: state.bpb,
@@ -307,13 +324,16 @@ export const applySeqPlayhead = (seq: SeqModel, playhead: SeqPlayhead): SeqModel
   }
 }
 
-/** Apply a polled full state only when no local edit is in flight. */
+/** Apply a polled full state only when no local edit is in flight and the
+ * response is for the selected scene (a poll for an old scene must never
+ * overwrite the current one). */
 export const seqPollState = (
   seq: SeqModel,
   state: SeqState,
   decks: ReadonlyArray<Deck>,
+  scene = state.phrase,
 ): SeqModel => {
-  if (seq.pending !== 0 || !state.ok) return seq
+  if (seq.pending !== 0 || !state.ok || state.phrase !== scene) return seq
   return applySeqState(seq, state, decks)
 }
 
@@ -324,17 +344,24 @@ export const seqPollPlayhead = (seq: SeqModel, playhead: SeqPlayhead): SeqModel 
 
 export const seqPollFailed = (seq: SeqModel, message: string): SeqModel => ({ ...seq, error: message })
 
-/** Apply the result of a queued mutation: only the last pending edit reconciles rows. */
+/** Apply the result of a queued mutation: only the last pending edit reconciles
+ * rows. A response carrying another phrase (tempo is global and answers for
+ * phrase 0) merges only global fields and never overwrites the selected scene. */
 export const seqEditSucceeded = (
   seq: SeqModel,
   state: SeqState,
   decks: ReadonlyArray<Deck>,
+  scene = state.phrase,
 ): SeqModel => {
   const before = seq.pending
   if (before <= 0) return seq
   const nextPending = before - 1
   if (before === 1) {
-    return { ...applySeqState(seq, state, decks), pending: 0 }
+    const reconciled =
+      state.ok && state.phrase === scene
+        ? applySeqState(seq, state, decks)
+        : { ...seq, loaded: true, error: null, tempo: state.tempo }
+    return { ...reconciled, pending: 0 }
   }
   return { ...seq, pending: nextPending, error: null }
 }
@@ -356,3 +383,226 @@ export const seqLaneNotes = (lane: SeqLane): ReadonlyArray<SeqNote> =>
   lane.notes.flatMap((n) =>
     n.notes.map((note) => ({ step: n.step, note, velocity: lane.vel, duration: DEFAULT_NOTE_DURATION })),
   )
+
+// ---------------------------------------------------------------------------
+// Scenes (phrase rows)
+
+/** Resolve a requested scene index against the known scene list (fallback 0). */
+export const seqSceneIndex = (
+  scenes: ReadonlyArray<SeqSceneSummary>,
+  requested: number,
+): number => {
+  if (!Number.isInteger(requested) || requested < 0) return 0
+  return scenes.some((s) => s.index === requested) ? requested : 0
+}
+
+/** Selected scene after a row was removed: follow content shifts, fallback 0. */
+export const seqSceneAfterRemove = (
+  selected: number,
+  removed: number,
+  remainingCount: number,
+): number => {
+  let next = selected
+  if (next === removed) next = 0
+  else if (next > removed) next = Math.max(0, next - 1)
+  const maxIndex = Math.max(0, remainingCount - 1)
+  if (next < 0 || next > maxIndex) return 0
+  return next
+}
+
+/** Replace the scene list from a backend reply (always marks it loaded). */
+export const applySeqScenes = (
+  seq: SeqModel,
+  scenes: ReadonlyArray<SeqSceneSummary>,
+): SeqModel => ({
+  ...seq,
+  scenes,
+  scenesLoaded: true,
+  sceneError: null,
+})
+
+/** Optimistically mark the selected scene playing (queued scene launch). */
+export const seqSceneStart = (seq: SeqModel): SeqModel =>
+  seq.playing ? seq : { ...seq, playing: true, step: 0, pending: seq.pending + 1 }
+
+/** Optimistically mark the selected scene stopped (queued scene stop). */
+export const seqSceneStop = (seq: SeqModel): SeqModel =>
+  seq.playing ? { ...seq, playing: false, step: 0, pending: seq.pending + 1 } : seq
+
+/** Reconcile a queued scene launch reply. */
+export const seqScenePlaySucceeded = (
+  seq: SeqModel,
+  state: SeqState,
+  decks: ReadonlyArray<Deck>,
+  scene: number,
+): SeqModel => {
+  const before = seq.pending
+  if (before <= 0) return seq
+  const nextPending = before - 1
+  if (before === 1) {
+    const applied =
+      state.ok && state.phrase === scene
+        ? applySeqState(seq, state, decks)
+        : { ...seq, playing: state.playing, step: state.step, error: null }
+    return { ...applied, pending: 0, sceneError: null }
+  }
+  return { ...seq, pending: nextPending, error: null }
+}
+
+/** Reconcile a queued scene stop reply (the server answers for the active scene,
+ * which can differ from the selected one; stop always clears playback). */
+export const seqSceneStopSucceeded = (
+  seq: SeqModel,
+  state: SeqState,
+  decks: ReadonlyArray<Deck>,
+  scene: number,
+): SeqModel => {
+  const before = seq.pending
+  if (before <= 0) return seq
+  const nextPending = before - 1
+  if (before === 1) {
+    const applied =
+      state.ok && state.phrase === scene
+        ? applySeqState(seq, state, decks)
+        : { ...seq, playing: false, step: 0, playSteps: [], error: null }
+    return { ...applied, pending: 0, sceneError: null }
+  }
+  return { ...seq, pending: nextPending, error: null }
+}
+
+/** Reconcile a queued undo/redo reply with the focused deck's scene view. */
+export const seqHistorySucceeded = (
+  seq: SeqModel,
+  state: SeqState,
+  decks: ReadonlyArray<Deck>,
+  scene: number,
+  kind: SeqHistoryKind,
+  changed: boolean,
+): SeqModel => {
+  const before = seq.pending
+  if (before <= 0) return seq
+  const nextPending = before - 1
+  const notice = changed
+    ? kind === "undo"
+      ? "undone"
+      : "redone"
+    : kind === "undo"
+      ? "nothing to undo"
+      : "nothing to redo"
+  if (before === 1) {
+    const applied =
+      state.ok && state.phrase === scene ? applySeqState(seq, state, decks) : { ...seq, error: null }
+    return { ...applied, pending: 0, sceneError: null, sceneNotice: notice }
+  }
+  return { ...seq, pending: nextPending, sceneError: null, sceneNotice: notice }
+}
+
+/** Failure of a queued scene/history command: release its pending slot. */
+export const seqQueueFailed = (seq: SeqModel, message: string): SeqModel => ({
+  ...seq,
+  pending: Math.max(0, seq.pending - 1),
+  sceneError: message,
+})
+
+// ---------------------------------------------------------------------------
+// Timing controls
+
+export const seqTimingPatchFor = (field: SeqTimingField, value: number): SeqTimingPatch => {
+  const patch: SeqTimingPatch = {
+    metronomeMode: null,
+    metronomeVolume: null,
+    swingAmount: null,
+    swingDiv: null,
+    quantize: null,
+  }
+  switch (field) {
+    case "metronomeMode":
+      return { ...patch, metronomeMode: Math.round(value) }
+    case "metronomeVolume":
+      return { ...patch, metronomeVolume: value }
+    case "swingAmount":
+      return { ...patch, swingAmount: value }
+    case "swingDiv":
+      return { ...patch, swingDiv: Math.round(value) }
+    case "quantize":
+      return { ...patch, quantize: Math.round(value) }
+  }
+}
+
+/** Validate a timing input string against the backend ranges (null = invalid). */
+export const parseSeqTimingInput = (field: SeqTimingField, raw: string): number | null => {
+  const text = raw.trim()
+  if (text === "") return null
+  const value = Number(text)
+  if (!Number.isFinite(value)) return null
+  switch (field) {
+    case "metronomeMode":
+      return Number.isInteger(value) && value >= 0 && value <= 5 ? value : null
+    case "metronomeVolume":
+      return value >= 0 && value <= 1 ? value : null
+    case "swingAmount":
+      return value >= 0 && value <= 1 ? value : null
+    case "swingDiv":
+      return Number.isInteger(value) && value >= 1 && value <= 1024 ? value : null
+    case "quantize":
+      return Number.isInteger(value) && value >= 0 && value <= 16 ? value : null
+  }
+}
+
+const withTimingValue = (timing: SeqTiming, field: SeqTimingField, value: number): SeqTiming => {
+  switch (field) {
+    case "metronomeMode":
+      return { ...timing, metronomeMode: Math.round(value) }
+    case "metronomeVolume":
+      return { ...timing, metronomeVolume: value }
+    case "swingAmount":
+      return { ...timing, swingAmount: value }
+    case "swingDiv":
+      return { ...timing, swingDiv: Math.round(value) }
+    case "quantize":
+      return { ...timing, quantize: Math.round(value) }
+  }
+}
+
+/** Sync committed timing values from the engine; in-progress drafts survive. */
+export const applySeqTiming = (seq: SeqModel, timing: SeqTiming): SeqModel => ({
+  ...seq,
+  timing,
+  timingLoaded: true,
+})
+
+export const seqTimingDraftUpdated = (
+  seq: SeqModel,
+  field: SeqTimingField,
+  value: string,
+): SeqModel => ({
+  ...seq,
+  timingDrafts: { ...seq.timingDrafts, [field]: value.slice(0, 12) },
+})
+
+export const seqTimingDraftCleared = (seq: SeqModel, field: SeqTimingField): SeqModel => ({
+  ...seq,
+  timingDrafts: { ...seq.timingDrafts, [field]: null },
+})
+
+export const seqTimingCommitted = (
+  seq: SeqModel,
+  field: SeqTimingField,
+  value: number,
+): SeqModel => ({
+  ...seq,
+  timing: withTimingValue(seq.timing, field, value),
+  timingDrafts: { ...seq.timingDrafts, [field]: null },
+  timingLoaded: true,
+  sceneError: null,
+  sceneNotice: null,
+})
+
+const formatTimingNumber = (value: number): string =>
+  Number.isInteger(value) ? String(value) : String(Number(value.toFixed(3)))
+
+/** Text shown by a timing control: an uncommitted draft wins over engine values. */
+export const seqTimingFieldText = (seq: SeqModel, field: SeqTimingField): string => {
+  const draft = seq.timingDrafts[field]
+  return draft !== null ? draft : formatTimingNumber(seq.timing[field])
+}

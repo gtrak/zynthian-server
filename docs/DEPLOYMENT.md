@@ -87,6 +87,12 @@ bash ops/check.sh                # health report
   starts the bridge before the Zynthian UI, and restarts the UI. `--revert` restores
   `zynseq.py.orig`, removes the drop-in, disables the bridge and starts the UI with the
   local library. A backup of the original `zynseq.py` is kept as `zynseq.py.orig`.
+* **`upsert-zynthian-xrun-guard.sh`** — idempotently patches the box's `cb_jack_xrun`
+  callback (bounded logging under XRUN bursts) and adds the ZynAddSubFX pty drain;
+  `--revert` restores both files, `--restart` applies with the safe warm restart order.
+* **`recover-box.sh`** — bounded emergency/maintenance recovery (quiesce, stale X lock
+  cleanup, `last_state.zss` validation, safe bring-up order, verification). `--status`
+  is read-only; `--no-kill` avoids hard kills.
 * **`deploy-webui.sh`** — builds the frontend (`tsc` strict type-check + `esbuild`
   bundle), cross-compiles the Rust server with `cargo zigbuild --release
   --target aarch64-unknown-linux-gnu.2.28`, ships
@@ -130,7 +136,8 @@ secure-context features such as AudioWorklet and output-device selection.
 ## Health checks and verification
 
 `bash ops/check.sh` reports service states, JACK ports, bridge socket, shim marker,
-required modules and local state files. Useful individual checks on the box:
+required modules, local state files, and whether the XRUN guard and ZynAddSubFX pty
+drain are installed. Useful individual checks on the box:
 
 ```bash
 timeout 5 systemctl is-active jack2 zynthian-bridge zynthian zynthian-webui
@@ -147,13 +154,129 @@ vcgencmd get_throttled        # expect 0x0
 journalctl -b | grep -c XRUN  # expect 0 after a clean boot
 ```
 
+## Safe warm restart order (critical)
+
+Starting `zynthian.service` while `zynthian-webui.service` is active has
+repeatedly produced an XRUN flood and wedged jackd.  For any restart that
+reloads Zynthian UI code or drivers (including the xrun guard below), use the
+verified warm order:
+
+1. stop `zynthian-webui.service` first and wait until it is inactive;
+2. stop/kill `zynthian.service` (JACK unblocks once Zynthian's clients are
+   gone); clean stale `/tmp/.X*-lock` + `/tmp/.X11-unix/X*` only if the owning
+   Xorg is dead;
+3. start `zynthian.service` **without webui running**;
+4. wait ~12 s for the UI/driver;
+5. start `zynthian-webui.service`, wait for HTTP `http://127.0.0.1:8088/api/state`;
+6. verify `timeout 5 jack_lsp` responds.
+
+`zynthian-webui` has a 600 ms shutdown watchdog, but systemd stops can still be
+slow if JACK is wedged: use `systemctl stop --no-block` + a short wait, then
+`systemctl kill -s SIGKILL <unit>` if needed.  Never `shutdown` or `reboot` the
+box from ops scripts; never change audio or network configuration during
+recovery.
+
+## JACK XRUN guard and ZynAddSubFX pty drain
+
+`ops/upsert-zynthian-xrun-guard.sh` idempotently patches both box files that
+close the recurring XRUN wedge chain:
+
+- **XRUN guard** — `/zynthian/zynthian-ui/zynautoconnect/zynthian_autoconnect.py`:
+  `cb_jack_xrun(delayed_usecs)` stays cheap under an XRUN burst;
+  - keeps the existing `xruns` counter and `state_manager.status_xrun` values
+    (`1` for a zero-delay XRUN, `2` otherwise);
+  - logs the first XRUN with the original `Jack Audio XRUN!` message, then at
+    most one aggregated warning every ~2 s containing the suppressed count —
+    no f-string or logger call on suppressed callbacks;
+  - is wrapped in stable marker lines (`# >>> webui-xrun-guard: begin >>>` /
+    `# <<< webui-xrun-guard <<<`).
+- **ZynAddSubFX pty drain** —
+  `/zynthian/zynthian-ui/zyngine/zynthian_engine_zynaddsubfx.py`: right after
+  `self.start()` in `__init__` (before `self.reset()`), a daemon thread named
+  `webui-zynaddsubfx-pty-drain` duplicates `self.proc.child_fd`, reads and
+  discards output in 64 KiB chunks until EOF/OSError, and closes the duplicate
+  fd in `finally`.  Only ZynAddSubFX is drained (other engines use pexpect
+  prompts for IPC).  The inserted block is wrapped in stable marker lines
+  (`# >>> webui-zynaddsubfx-pty-drain: begin >>>` /
+  `# <<< webui-zynaddsubfx-pty-drain <<<`).
+
+Usage:
+
+```bash
+# Patch both files only (idempotent; prints how to activate them)
+bash ops/upsert-zynthian-xrun-guard.sh
+
+# Patch/re-apply both and activate with the safe warm restart order
+bash ops/upsert-zynthian-xrun-guard.sh --restart
+
+# Restore both original files byte-for-byte (backups are kept for re-apply)
+bash ops/upsert-zynthian-xrun-guard.sh --revert
+```
+
+The first edit backs up each pristine file once and never overwrites the
+backups:
+
+- `zynautoconnect/zynthian_autoconnect.py.orig` and
+  `/root/backups/zynthian_autoconnect.py.orig`
+- `zyngine/zynthian_engine_zynaddsubfx.py.orig` and
+  `/root/backups/zynthian_engine_zynaddsubfx.py.orig`
+
+`--revert` restores both target files byte-for-byte from those backups and
+keeps the backups.  The script checks both target files with the box's Python
+(`/zynthian/venv/bin/python3 -m py_compile`) and does not restart anything
+unless `--restart` is passed (or changes are activated via
+`ops/recover-box.sh`).  `ops/check.sh` reports both markers as
+`xrun guard: installed` / `absent` and `pty drain: installed` / `absent`;
+absence is informational and does not change `check.sh`'s exit semantics.
+
+## Emergency / maintenance recovery
+
+`ops/recover-box.sh` is the bounded recovery path for a wedged or half-up box:
+
+```bash
+bash ops/recover-box.sh            # full quiesce + clean + safe bring-up + verify
+bash ops/recover-box.sh --status   # read-only status; exit 0 only if healthy
+bash ops/recover-box.sh --no-kill  # graceful systemctl stops only (no SIGKILL/pkill)
+```
+
+What a real run does (all steps time-bounded; no reboot, no audio/network
+changes):
+
+1. **Quiesce** — stops `zynthian-webui` -> `zynthian` -> `zynthian-bridge` ->
+   `vncserver0` (if it was active) -> `jack2` using `systemctl stop --no-block`
+   with a short wait, then SIGKILL for stragglers; kills leftover
+   `zynthian_main.py`, `zynthian.sh`, `zynaddsubfx`, `jalv`, `jackd`, `Xorg`,
+   `xinit`, `startx`, `x11vnc` without touching ssh or systemd.
+2. **Clean stale X state** — removes `/tmp/.X*-lock` and
+   `/tmp/.X11-unix/X*` whose PID is not a live `Xorg`.
+3. **State check** — validates `snapshots/last_state.zss`; a corrupt file
+   (invalid JSON or malformed chain/slot shape) is moved to
+   `/root/backups/last_state.zss.corrupt-<timestamp>`.  A valid file is kept;
+   `webui-decks.json`, `webui-routes.json`, `zynseq/`, snapshots and setlists
+   are never modified.
+4. **Safe bring-up** — resets failed units, then starts in the verified order:
+   `jack2` -> verify `timeout 5 jack_lsp` -> `zynthian-bridge` (wait for
+   `/run/zynthian-bridge/seq.sock`) -> `zynthian` with webui stopped -> wait
+   ~12 s for the UI/driver -> `zynthian-webui` -> wait for HTTP `/api/state`
+   (and a bounded wait for saved decks to reappear) -> restart `vncserver0` if
+   it was previously active.
+5. **Verify** — all services active, `timeout 5 jack_lsp`, bridge socket,
+   `zynthian_main.py`, `/api/state`, then `bash ops/check.sh`; exits non-zero
+   if anything is still unhealthy.
+
+The script is idempotent (it can be re-run on a healthy box) and logs each
+step.  Do not use it as a substitute for a planned deploy; for an XRUN
+guard/drain reload use `ops/upsert-zynthian-xrun-guard.sh --restart` unless the
+box is already wedged.
+
 ## Rollback and recovery
 
 * **Bridge/shim rollback:** `bash ops/upsert-zynseq-shim.sh --revert` restores the local
   `libseq` path (then restart/redeploy as needed). The original `zynseq.py` remains at
   `zynseq.py.orig`.
 * **Backups:** scripts write timestamped backups under `/root/backups/` (set by
-  `ops/remote/lib.sh`) before editing box files.
+  `ops/remote/lib.sh`) before editing box files. The XRUN guard / pty drain keep their
+  pristine backups as `<file>.orig` and also mirror them under `/root/backups/`.
 * **JACK wedge after maintenance:** if `jack_lsp` hangs or fails, terminate and restart
   JACK with `systemctl kill -s SIGKILL jack2.service`, reset failed units, then start
   `jack2`, `zynthian-bridge`, `zynthian`, `zynthian-webui` in that order. Always bound

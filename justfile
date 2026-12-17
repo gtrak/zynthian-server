@@ -48,3 +48,16 @@ snap:
 # Restart the zynthian UI (it does not start until jackd is up)
 restart-ui:
 	ssh ${ZUSER:-root}@${ZHOST:-zynthian.local} 'systemctl restart zynthian.service'
+
+# Apply the Zynthian XRUN callback guard + ZynAddSubFX pty drain (idempotent;
+# --restart activates, --revert restores both target files from backups)
+xrun-guard:
+	bash ops/upsert-zynthian-xrun-guard.sh
+
+# Bounded emergency/maintenance recovery in the safe order + verification
+recover:
+	bash ops/recover-box.sh
+
+# Read-only recovery status report (exit 0 only if healthy)
+recover-status:
+	bash ops/recover-box.sh --status

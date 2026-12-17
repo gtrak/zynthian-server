@@ -113,8 +113,10 @@ impl RtRouteTable {
     }
 
     /// Rewrite the channel of a channel-voice message for a routed capture.
-    /// Returns the bytes (padded to 3, with the true length) or `None` when
-    /// the capture has no rule / the note is outside its split range.
+    /// Note-On with velocity 0 is normalized to Note-Off (same pitch/channel),
+    /// matching the Launchpad transform path.  Returns the bytes (padded to 3,
+    /// with the true length) or `None` when the capture has no rule / the note
+    /// is outside its split range.
     pub fn transform(&self, capture: u8, bytes: &[u8]) -> Option<([u8; 3], u8)> {
         let r = self.by_capture[capture as usize];
         if !r.enabled || bytes.is_empty() {
@@ -137,7 +139,11 @@ impl RtRouteTable {
         }
         let mut out = [0u8; 3];
         out[..len].copy_from_slice(&bytes[..len]);
-        out[0] = kind | r.chan;
+        out[0] = if kind == 0x90 && (bytes[2] & 0x7F) == 0 {
+            0x80 | r.chan
+        } else {
+            kind | r.chan
+        };
         Some((out, len as u8))
     }
 }
@@ -1106,7 +1112,9 @@ mod route_tests {
         let mut table = RtRouteTable::default();
         table.set(3, 0, 48, 60);
         assert_eq!(table.transform(3, &[0x90, 60, 100]), Some(([0x90, 60, 100], 3)));
-        assert_eq!(table.transform(3, &[0x91, 61, 0]), Some(([0x80, 61, 0], 3)));
+        assert_eq!(table.transform(3, &[0x91, 59, 0]), Some(([0x80, 59, 0], 3)));
+        assert_eq!(table.transform(3, &[0x90, 61, 100]), None);
+        assert_eq!(table.transform(3, &[0x91, 61, 0]), None);
         assert_eq!(table.transform(3, &[0x80, 48, 0]), Some(([0x80, 48, 0], 3)));
         assert_eq!(table.transform(3, &[0x90, 47, 100]), None);
         assert_eq!(table.transform(3, &[0xB0, 7, 100]), Some(([0xB0, 7, 100], 3)));
