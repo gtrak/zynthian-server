@@ -510,13 +510,17 @@ describe("drag piano roll pure core", () => {
       len: 16,
     })
 
-    expect(quantizeRecordNote(2.4, 6.2, 4, 16)).toEqual({ step: 4, duration: 4 })
-    expect(quantizeRecordNote(1.0, 7.0, 4, 16)).toEqual({ step: 0, duration: 8 })
-    expect(quantizeRecordNote(2.0, 2.1, 4, 16)).toEqual({ step: 4, duration: 4 })
-    expect(quantizeRecordNote(0.4, 1.8, 1, 16)).toEqual({ step: 0, duration: 2 })
-    expect(quantizeRecordNote(15.5, 16.2, 1, 16)).toEqual({ step: 0, duration: 1 })
-    expect(quantizeRecordNote(0.0, 100.0, 4, 16)).toEqual({ step: 0, duration: 16 })
-    expect(quantizeRecordNote(31.0, 34.0, 4, 32)).toEqual({ step: 0, duration: 4 })
+    expect(quantizeRecordNote(2.4, 6.2, 4, 16)).toEqual({ step: 4, offset: 0, duration: 4 })
+    expect(quantizeRecordNote(1.0, 7.0, 4, 16)).toEqual({ step: 0, offset: 0, duration: 8 })
+    expect(quantizeRecordNote(2.0, 2.1, 4, 16)).toEqual({ step: 4, offset: 0, duration: 4 })
+    expect(quantizeRecordNote(0.4, 1.8, 1, 16)).toEqual({ step: 0, offset: 0, duration: 2 })
+    expect(quantizeRecordNote(15.5, 16.2, 1, 16)).toEqual({ step: 0, offset: 0, duration: 1 })
+    expect(quantizeRecordNote(0.0, 100.0, 4, 16)).toEqual({ step: 0, offset: 0, duration: 16 })
+    expect(quantizeRecordNote(31.0, 34.0, 4, 32)).toEqual({ step: 0, offset: 0, duration: 4 })
+    // Sub-step grids: half-step and quarter-step quantization keep offset + span.
+    expect(quantizeRecordNote(0.3, 1.8, 0.5, 16)).toEqual({ step: 0, offset: 0.5, duration: 1.5 })
+    expect(quantizeRecordNote(1.1, 1.3, 0.25, 16)).toEqual({ step: 1, offset: 0, duration: 0.25 })
+    expect(quantizeRecordNote(15.8, 16.3, 0.5, 16)).toEqual({ step: 0, offset: 0, duration: 0.5 })
   })
 
   test("playhead poll jitter does not yank the free-running clock", () => {
@@ -562,6 +566,34 @@ describe("drag piano roll pure core", () => {
       400,
     )
     expect(fresh.clock.anchors[0]?.step).toBeCloseTo(4.32, 6)
+  })
+
+  test("sub-step offset notes keep offsets through coverage and edit diffs", () => {
+    const note = { step: 2, note: 60, velocity: 100, duration: 0.5, offset: 0.75 }
+    expect(noteSpan(note)).toBe(2)
+    const lane: SeqLane = {
+      chan: 0,
+      note: 60,
+      vel: 100,
+      steps: 16,
+      notes: [{ step: 2, notes: [60] }],
+      meta: [note],
+    }
+    expect(noteCovering(lane, 2, 60)?.offset).toBe(0.75)
+    expect(noteCovering(lane, 3, 60)?.step).toBe(2)
+    expect(noteEditOpsBetween([], [note])).toEqual([
+      { step: 2, note: 60, velocity: 100, duration: 0.5, offset: 0.75 },
+    ])
+    expect(noteEditOpsBetween([note], [{ ...note, step: 4 }])).toEqual([
+      { step: 2, note: 60, remove: true },
+      { step: 4, note: 60, velocity: 100, duration: 0.5, offset: 0.75 },
+    ])
+    const copied: SeqModel = { ...EMPTY_SEQ, rollClipboard: [note], rollTimeRange: { start: 4, end: 4 } }
+    const pasted = seqRollPaste(copied, decksOf(baseModel()), 2)
+    expect(pasted.requests[0]).toMatchObject({
+      _tag: "Notes",
+      notes: [{ step: 4, note: 60, velocity: 100, duration: 0.5, offset: 0.75 }],
+    })
   })
 
   test("move drag previews locally then commits one atomic Notes batch", () => {

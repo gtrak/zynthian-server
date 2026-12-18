@@ -965,6 +965,47 @@ browserTest("piano roll records keyboard notes quantized to the selected grid", 
       (s) => laneNotes(s, chan).length >= 2,
       temp.index,
     )
+    const beforeFine = laneNotes(await H.getJson<any>(`/api/seq/scene/${temp.index}`), chan).length
+
+    // Finer sub-step grid (1/32 note = half a step): Space saves the take
+    // while recording and notes carry fractional offsets/durations.
+    await page.locator("#seq-record-quantize").selectOption("0.5")
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press("r")
+    await H.waitFor(
+      "record button active for fine grid",
+      async () => (await page.locator("#seq-record").getAttribute("aria-pressed")) === "true",
+    )
+    await page.waitForTimeout(180)
+    await page.keyboard.down("d")
+    await page.waitForTimeout(360)
+    await page.keyboard.up("d")
+    await page.waitForTimeout(160)
+    await page.keyboard.press("Space")
+    await H.waitFor(
+      "Space saved the take",
+      async () => (await page.locator("#seq-record").getAttribute("aria-pressed")) === "false",
+    )
+    await H.waitSeq(
+      "fine-grid note landed via Space save",
+      (s) => laneNotes(s, chan).length > beforeFine,
+      temp.index,
+    )
+    const fineNotes = laneNotes(await H.getJson<any>(`/api/seq/scene/${temp.index}`), chan)
+    const fineTake = fineNotes.filter((n: any) => {
+      const offset = Number(n.offset ?? 0)
+      return Math.abs(offset * 2 - Math.round(offset * 2)) < 0.01
+    })
+    expect(fineTake.length).toBeGreaterThanOrEqual(beforeFine)
+    for (const note of fineNotes) {
+      const offset = Number(note.offset ?? 0)
+      expect(offset, `offset ${offset} is a half-step multiple`).toBeGreaterThanOrEqual(0)
+      expect(Math.abs(offset * 2 - Math.round(offset * 2))).toBeLessThan(0.01)
+      expect(Number(note.duration)).toBeGreaterThanOrEqual(0.5)
+      expect(Math.abs(Number(note.duration) * 2 - Math.round(Number(note.duration) * 2))).toBeLessThan(0.01)
+    }
     expect(desktop.errors).toEqual([])
   } finally {
     if (desktop) await desktop.close()

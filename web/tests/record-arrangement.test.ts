@@ -4,6 +4,7 @@ import { DEFAULT_PROPS, EMPTY_MODEL, type AppModel } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import type { CoreCmd } from "../domain/commands.js"
 import { update } from "../core/update.js"
+import { keyDownMessage } from "../core/shortcuts.js"
 import {
   RawSeqArrangementReply,
   RawSeqRecordReply,
@@ -199,6 +200,16 @@ describe("record normalizers", () => {
       { chan: 1, step: 4, note: 60, velocity: 100, duration: 4 },
       { chan: 15, step: 0, note: 127, velocity: 1, duration: 0.25 },
     ])
+    const fine = normalizeSeqRecordReply({
+      recording: true,
+      phrase: 2,
+      quantize: 0.5,
+      notes: [{ chan: 0, step: 2, note: 60, velocity: 100, duration: 0.5, offset: 0.5 }],
+    })
+    expect(fine.status.quantize).toBe(0.5)
+    expect(fine.status.notes).toEqual([
+      { chan: 0, step: 2, note: 60, velocity: 100, duration: 0.5, offset: 0.5 },
+    ])
   })
 
   test("stop replies normalize channels and the returned scene view", () => {
@@ -280,6 +291,8 @@ describe("record pure transitions", () => {
     expect(seqRecordCountInUpdated(base, "2").countIn).toBe(2)
     expect(seqRecordCountInUpdated(base, "9").error).toContain("count-in")
     expect(seqRecordQuantizeUpdated(base, "8").quantize).toBe(8)
+    expect(seqRecordQuantizeUpdated(base, "0.5").quantize).toBe(0.5)
+    expect(seqRecordQuantizeUpdated(base, "0.25").quantize).toBe(0.25)
     expect(seqRecordQuantizeUpdated(base, "7").error).toContain("quantize")
   })
 
@@ -675,6 +688,10 @@ describe("record update transitions", () => {
       { chan: 0, step: 4, note: 48, velocity: 100, duration: 8 },
     ])
 
+    // Space saves the recorded take while recording (same as ■ stop).
+    expect(keyDownMessage(up, { key: " ", code: "Space", editable: false, repeat: false })).toEqual(
+      AppMessage.ClickedSeqRecord(),
+    )
     // Stopping sends the client notes with the stop command.
     const [stopping, stopCmds] = step(up, AppMessage.ClickedSeqRecord())
     expect(stopCmds).toEqual([
@@ -709,6 +726,70 @@ describe("record update transitions", () => {
     expect(stopped.seq.record.clientCapture).toBe(false)
     expect(stopped.seq.record.clientNotes).toEqual([])
     expect(stopped.seq.record.held).toEqual([])
+  })
+
+  test("sub-step record quantization stores half/quarter-step offsets", () => {
+    const base = loadedModel()
+    const decks = decksOf(base)
+    const playing = applySeqPlayhead(
+      applySeqState(base.seq, seqStateFixture(), decks),
+      {
+        ok: true,
+        beat: 0,
+        playing: true,
+        playingSequences: 1,
+        step: 0,
+        position: 0,
+        tempo: 120,
+        bpb: 4,
+        stepsPerBeat: 4,
+        decks: [{ chan: 0, playState: 1, playStep: 0, position: 0 }],
+      },
+      1000,
+      0,
+    )
+    const recording: AppModel = {
+      ...base,
+      seqView: "roll",
+      location: { hash: "#/seq", historySheet: null, from: null },
+      seq: {
+        ...playing,
+        record: {
+          ...playing.record,
+          recording: true,
+          phrase: 0,
+          quantize: 0.5,
+          clientCapture: true,
+          takeStartedAtMs: 1000,
+        },
+      },
+    }
+    // +300 ms = raw 2.4 steps; grid 0.5 snaps start to 2.5 (step 2, offset .5),
+    // release +1000 ms = raw 10.4 snaps end to 10.5 -> duration 8.
+    const [down] = step(
+      recording,
+      AppMessage.ShortcutKeyDown({ key: "a", semitone: 0, atMs: 1300 }),
+    )
+    expect(down.seq.record.held[0]).toMatchObject({
+      step: 2,
+      offset: 0.5,
+      duration: 0.5,
+    })
+    expect(seqRecordClientPreview(down.seq.record)).toEqual([
+      { chan: 0, step: 2, note: 48, velocity: 100, duration: 0.5, offset: 0.5 },
+    ])
+    const [up] = step(down, AppMessage.ShortcutKeyUp({ key: "a", atMs: 2300 }))
+    expect(up.seq.record.clientNotes).toEqual([
+      { chan: 0, step: 2, note: 48, velocity: 100, duration: 8, offset: 0.5 },
+    ])
+    const [stopping, stopCmds] = step(up, AppMessage.ClickedSeqRecord())
+    expect(stopping.seq.record.pending).toBe(1)
+    expect(stopCmds).toEqual([
+      {
+        _tag: "SeqRecordStop",
+        notes: [{ chan: 0, step: 2, note: 48, velocity: 100, duration: 8, offset: 0.5 }],
+      },
+    ])
   })
 
   test("monitor output latency shifts client-recorded key timestamps back to the heard beat", () => {

@@ -437,8 +437,8 @@ describe("view accessibility names and rename focus", () => {
             {},
           )
           const rec = attrsOf(recScene.query(Locator.attr("id", "seq-record")))
-          expect(rec.title).toBe("stop recording (playback continues)")
-          expect(rec["aria-label"]).toBe("stop recording (playback continues)")
+          expect(rec.title).toBe("save recorded notes and stop recording (Space; playback continues)")
+          expect(rec["aria-label"]).toBe("save recorded notes and stop recording (Space; playback continues)")
           const idleScene = yield* HtmlScene.make(
             harness(idle, (h, m) => seqNode(h, m)),
             {},
@@ -877,6 +877,14 @@ describe("roll editor controls and cells (issue 024)", () => {
       )
       expect(Locator.textOf(s.get(Locator.attr("id", "seq-roll-zoom")))).toBe("100%")
 
+      const quantize = s.get(Locator.attr("id", "seq-record-quantize"))
+      expect(
+        s
+          .all(Locator.inside(Locator.attr("id", "seq-record-quantize"), Locator.tag("option")))
+          .map((n) => Locator.textOf(n)),
+      ).toEqual(["¼ step", "½ step", "step", "2 steps", "3 steps", "beat", "6 steps", "2 beats", "bar"])
+      expect(attrsOf(quantize)["aria-label"] ?? "").not.toBe("unexpected")
+
       const vel = s.get(Locator.attr("id", "seq-roll-velocity"))
       expect(attrsOf(vel)["aria-label"]).toBe("note velocity")
       expect(attrsOf(vel).min).toBe("1")
@@ -970,6 +978,47 @@ describe("roll editor controls and cells (issue 024)", () => {
         }),
       ),
     )
+  })
+
+  test("roll cells render sub-step note offsets as fractional fills", () => {
+    const base = rollModel()
+    const fixture = seqStateFixture()
+    const state = {
+      ...fixture,
+      decks: fixture.decks.map((d) =>
+        d.chan === 0
+          ? {
+              ...d,
+              notes: [
+                { step: 0, note: 60, velocity: 90, duration: 0.5, offset: 0.5 },
+                { step: 4, note: 64, velocity: 100, duration: 0.5, offset: 0.75 },
+              ],
+            }
+          : d,
+      ),
+    }
+    const model: AppModel = {
+      ...base,
+      seq: applySeqState(base.seq, state, decksOf(base)),
+    }
+    const s = HtmlScene.start(recordHarness(model, (h, m) => seqNode(h, m), []), {})
+    const cell = (step: number, note: number) =>
+      s.get(
+        Locator.and(
+          Locator.attr("data-step", String(step)),
+          Locator.attr("data-note", String(note)),
+        ),
+      )
+    const start = cell(0, 60)
+    expect((attrsOf(start).class ?? "").split(/\s+/)).toContain("fractional")
+    expect(attrsOf(start)["data-offset"]).toBe("0.5")
+    expect(attrsOf(start)["aria-label"]).toContain("offset 50%")
+    const partial = cell(4, 64)
+    expect((attrsOf(partial).class ?? "").split(/\s+/)).toContain("fractional")
+    expect(attrsOf(partial)["data-offset"]).toBe("0.75")
+    const partialTail = cell(5, 64)
+    expect((attrsOf(partialTail).class ?? "").split(/\s+/)).toContain("tail")
+    expect((attrsOf(partialTail).class ?? "").split(/\s+/)).toContain("fractional")
   })
 
   test("roll playhead mount receives the monitor output-latency compensation", () => {

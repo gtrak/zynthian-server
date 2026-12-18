@@ -47,8 +47,23 @@ export const DEFAULT_STEPS = 16
 export const notesAt = (lane: SeqLane, step: number): ReadonlyArray<number> =>
   lane.notes.find((n) => n.step === step)?.notes ?? []
 
+/** Sub-step start offset in engine steps, clamped to [0, 1). */
+export const noteOffset = (n: { readonly offset?: number | undefined }): number => {
+  const raw = n.offset
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 0
+  return clamp(raw, 0, 0.999)
+}
+
+const sameNoteOffset = (
+  a: { readonly offset?: number | undefined },
+  b: { readonly offset?: number | undefined },
+): boolean =>
+  Math.abs(noteOffset(a) - noteOffset(b)) < 1e-6
+
 const sortMeta = (meta: ReadonlyArray<SeqNote>): ReadonlyArray<SeqNote> =>
-  [...meta].sort((a, b) => a.step - b.step || a.note - b.note)
+  [...meta].sort(
+    (a, b) => a.step - b.step || noteOffset(a) - noteOffset(b) || a.note - b.note,
+  )
 
 const groupStepNotes = (meta: ReadonlyArray<SeqNote>): ReadonlyArray<SeqStepNotes> => {
   const byStep = new Map<number, number[]>()
@@ -78,7 +93,7 @@ export const seqLaneNotes = (lane: SeqLane): ReadonlyArray<SeqNote> =>
       )
 
 export const noteSpan = (n: SeqNote): number =>
-  Math.max(1, Number.isFinite(n.duration) ? Math.ceil(n.duration) : 1)
+  Math.max(1, Number.isFinite(n.duration) ? Math.ceil(noteOffset(n) + n.duration) : 1)
 
 /** The note whose start/pitch matches the cell and whose duration covers `step`.
  * When same-pitch notes overlap, a start on this exact step wins, otherwise the
@@ -90,7 +105,9 @@ export const noteCovering = (lane: SeqLane, step: number, note: number): SeqNote
   if (covering.length === 0) return null
   return (
     covering.find((n) => n.step === step) ??
-    covering.reduce((latest, n) => (n.step > latest.step ? n : latest))
+    covering.reduce((latest, n) =>
+      n.step + noteOffset(n) > latest.step + noteOffset(latest) ? n : latest,
+    )
   )
 }
 
@@ -136,18 +153,30 @@ export const noteEditOpsBetween = (
   const ops: SeqNoteEdit[] = []
   for (const prev of beforeMap.values()) {
     const next = afterMap.get(noteKeyOf(prev))
-    if (next === undefined || next.velocity !== prev.velocity || next.duration !== prev.duration) {
+    if (
+      next === undefined ||
+      next.velocity !== prev.velocity ||
+      next.duration !== prev.duration ||
+      !sameNoteOffset(next, prev)
+    ) {
       ops.push({ step: prev.step, note: prev.note, remove: true })
     }
   }
   for (const next of afterMap.values()) {
     const prev = beforeMap.get(noteKeyOf(next))
-    if (prev === undefined || next.velocity !== prev.velocity || next.duration !== prev.duration) {
+    if (
+      prev === undefined ||
+      next.velocity !== prev.velocity ||
+      next.duration !== prev.duration ||
+      !sameNoteOffset(next, prev)
+    ) {
+      const offset = noteOffset(next)
       ops.push({
         step: next.step,
         note: next.note,
         velocity: next.velocity,
         duration: next.duration,
+        ...(offset > 0 ? { offset } : {}),
       })
     }
   }
@@ -360,25 +389,35 @@ export const seqClockPosition = (
 }
 
 /** Quantize a recorded note start/end to the grid, matching seq_record.rs:
- * both boundaries round to the grid, start wraps into the lane, duration is a
- * multiple of the grid unit (minimum one unit, clamped to the lane). */
+ * both boundaries round to the grid, start wraps into the lane (splitting
+ * into integer step + sub-step offset), duration is a grid multiple clamped
+ * to the lane.  Fractional grids below one step allow finer quantization. */
 export const quantizeRecordNote = (
   rawStartStep: number,
   rawEndStep: number,
   quantize: number,
   laneSteps: number,
-): { readonly step: number; readonly duration: number } => {
+): { readonly step: number; readonly offset: number; readonly duration: number } => {
   const lane = Math.max(1, Math.floor(Number.isFinite(laneSteps) ? laneSteps : DEFAULT_STEPS))
-  const grid = Math.max(1, Math.floor(Number.isFinite(quantize) ? quantize : 1))
+  const grid =
+    Number.isFinite(quantize) && quantize > 0 ? Math.min(quantize, lane) : Math.min(1, lane)
   const startRaw = Number.isFinite(rawStartStep) && rawStartStep > 0 ? rawStartStep : 0
   const endRaw = Number.isFinite(rawEndStep) && rawEndStep > startRaw ? rawEndStep : startRaw
   const startUnits = Math.round(startRaw / grid)
   let endUnits = Math.round(endRaw / grid)
   if (endUnits <= startUnits) endUnits = startUnits + 1
-  const step = positiveMod(startUnits * grid, lane)
+  const wrapped = positiveMod(startUnits * grid, lane)
+  let step = Math.floor(wrapped)
+  let offset = Math.round((wrapped - step) * 1e6) / 1e6
+  if (offset < 1e-4) {
+    offset = 0
+  } else if (offset > 0.9999) {
+    step = (step + 1) % lane
+    offset = 0
+  }
   const unit = Math.min(grid, lane)
   const span = Math.max(Math.min((endUnits - startUnits) * grid, lane), unit)
-  return { step, duration: span }
+  return { step, offset, duration: Math.round(span * 1e6) / 1e6 }
 }
 
 const stepInRange = (lane: SeqLane, step: number): boolean =>
@@ -764,10 +803,12 @@ export const seqRollResizeEnter = (
   const nextNotes = sortMeta(
     drag.base.map((n) => {
       if (!selected.has(noteKeyOf(n)) || delta === 0) return n
-      const span = Math.max(1, Math.ceil(n.duration))
+      const span = noteSpan(n)
       const maxSpan = Math.max(1, steps - n.step)
       const nextSpan = clamp(span + delta, 1, maxSpan)
-      return nextSpan === span ? n : { ...n, duration: nextSpan }
+      return nextSpan === span
+        ? n
+        : { ...n, duration: Math.max(0.001, nextSpan - noteOffset(n)) }
     }),
   )
   return {
@@ -1114,11 +1155,12 @@ export const seqRollPaste = (
   const steps = laneStepsFor(lane)
   const minStart = Math.min(...seq.rollClipboard.map((n) => n.step))
   const anchor = seq.rollTimeRange !== null ? seq.rollTimeRange.start : seq.step
-  const offset = anchor - minStart
+  const shift = anchor - minStart
   const pasted = seq.rollClipboard.flatMap((n): SeqNote[] => {
-    const step = n.step + offset
+    const step = n.step + shift
     if (step < 0 || step >= steps) return []
-    const duration = Math.max(1, Math.min(n.duration, steps - step))
+    const room = Math.max(0.001, steps - step - noteOffset(n))
+    const duration = Math.max(0.001, Math.min(n.duration, room))
     return [{ ...n, step, duration }]
   })
   if (pasted.length === 0) return { seq, requests: [] }
@@ -1159,7 +1201,8 @@ export const seqRollDuplicate = (
   const duplicated = source.flatMap((n): SeqNote[] => {
     const step = n.step + interval
     if (step < 0 || step >= steps) return []
-    const duration = Math.max(1, Math.min(n.duration, steps - step))
+    const room = Math.max(0.001, steps - step - noteOffset(n))
+    const duration = Math.max(0.001, Math.min(n.duration, room))
     return [{ ...n, step, duration }]
   })
   if (duplicated.length === 0) return { seq, requests: [] }
@@ -1794,8 +1837,12 @@ export const seqTimingFieldText = (seq: SeqModel, field: SeqTimingField): string
 // Recording controls (server-side MIDI capture)
 
 export const SEQ_RECORD_COUNTIN_CHOICES: ReadonlyArray<number> = [0, 1, 2, 4]
-export const SEQ_RECORD_QUANTIZE_CHOICES: ReadonlyArray<number> = [1, 2, 4, 8, 16]
-export const SEQ_RECORD_QUANTIZE_ALLOWED: ReadonlyArray<number> = [1, 2, 3, 4, 6, 8, 16]
+export const SEQ_RECORD_QUANTIZE_CHOICES: ReadonlyArray<number> = [
+  0.25, 0.5, 1, 2, 3, 4, 6, 8, 16,
+]
+export const SEQ_RECORD_QUANTIZE_ALLOWED: ReadonlyArray<number> = [
+  0.25, 0.5, 1, 2, 3, 4, 6, 8, 16,
+]
 
 export const parseSeqRecordCountIn = (raw: string): number | null => {
   const text = raw.trim()
@@ -1808,7 +1855,9 @@ export const parseSeqRecordQuantize = (raw: string): number | null => {
   const text = raw.trim()
   if (text === "") return null
   const n = Number(text)
-  return Number.isInteger(n) && SEQ_RECORD_QUANTIZE_ALLOWED.includes(n) ? n : null
+  return Number.isFinite(n) && SEQ_RECORD_QUANTIZE_ALLOWED.some((v) => Math.abs(v - n) < 1e-9)
+    ? n
+    : null
 }
 
 export const applySeqRecordStatus = (
@@ -1898,6 +1947,7 @@ export const seqRecordClientPreview = (
       note: h.note,
       velocity: h.velocity,
       duration: h.duration,
+      ...(h.offset > 0 ? { offset: h.offset } : {}),
     })
   }
   return [...map.values()].sort((a, b) => a.chan - b.chan || a.step - b.step || a.note - b.note)
@@ -1939,6 +1989,7 @@ export const seqRecordClientNoteOn = (
     velocity: clamp(Math.round(velocity), 1, 127),
     rawStart,
     step: q.step,
+    offset: q.offset,
     duration: q.duration,
     startedAtMs: at,
   }
@@ -1975,6 +2026,7 @@ export const seqRecordClientNoteOff = (
     note: held.note,
     velocity: held.velocity,
     duration: q.duration,
+    ...(q.offset > 0 ? { offset: q.offset } : {}),
   }
   return {
     ...seq,
@@ -1996,6 +2048,7 @@ export const seqRecordClientFinalizeHeld = (seq: SeqModel): SeqModel => {
     note: h.note,
     velocity: h.velocity,
     duration: h.duration,
+    ...(h.offset > 0 ? { offset: h.offset } : {}),
   }))
   return {
     ...seq,

@@ -34,8 +34,13 @@ const DRAIN_INTERVAL: Duration = Duration::from_millis(5);
 /// Default pattern shape when the engine view has no usable lane shape.
 const DEFAULT_STEPS: u32 = 16;
 const DEFAULT_STEPS_PER_BEAT: u32 = 4;
-/// Quantize values accepted by `POST /api/seq/record` (grid in engine steps).
-const QUANTIZE_CHOICES: [u8; 7] = [1, 2, 3, 4, 6, 8, 16];
+/// Quantize values accepted by `POST /api/seq/record` (grid in engine steps;
+/// fractional values below 1 allow sub-step 1/32 and 1/64 quantization).
+const QUANTIZE_CHOICES: [f64; 9] = [0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 16.0];
+
+fn matches_quantize_choice(value: f64) -> bool {
+    value.is_finite() && QUANTIZE_CHOICES.iter().any(|v| (v - value).abs() < 1e-9)
+}
 
 // ---------------------------------------------------------------------------
 // Status
@@ -46,7 +51,7 @@ pub struct RecordStatus {
     pub phrase: u8,
     pub chan: Option<u8>,
     pub count_in: u8,
-    pub quantize: u8,
+    pub quantize: f64,
     pub replace: bool,
     pub recorded: u16,
     pub elapsed_secs: f32,
@@ -59,7 +64,7 @@ impl Default for RecordStatus {
             phrase: 0,
             chan: None,
             count_in: 0,
-            quantize: 1,
+            quantize: 1.0,
             replace: false,
             recorded: 0,
             elapsed_secs: 0.0,
@@ -75,7 +80,7 @@ struct RecordStatusView {
     phrase: u8,
     chan: Option<u8>,
     count_in: u8,
-    quantize: u8,
+    quantize: f64,
     replace: bool,
     recorded: u16,
     elapsed_secs: f32,
@@ -165,34 +170,55 @@ pub fn parse_midi_event(bytes: &[u8]) -> Option<NoteEvent> {
     }
 }
 
-/// Quantize `raw_step` to the grid and wrap it into the lane length:
-/// `round(raw_step / quantize) * quantize mod lane_steps`.
-pub fn quantize_step(raw_step: f64, quantize: u8, lane_steps: u32) -> u32 {
-    let lane_steps = lane_steps.max(1);
-    let grid = u32::from(quantize.max(1));
+/// Quantize `raw_step` to the grid and wrap it into the lane length, splitting
+/// the wrapped result into an integer step and a fractional sub-step offset.
+pub fn quantize_start(raw_step: f64, quantize: f64, lane_steps: u32) -> (u32, f32) {
+    let lane = lane_steps.max(1);
+    let grid = if quantize.is_finite() && quantize > 0.0 {
+        quantize
+    } else {
+        1.0
+    };
     let raw = if raw_step.is_finite() && raw_step > 0.0 {
         raw_step
     } else {
         0.0
     };
-    let quantized = (raw / f64::from(grid)).round() * f64::from(grid);
-    let wrapped = (quantized.round() as i64).rem_euclid(i64::from(lane_steps));
-    wrapped as u32
+    let quantized = (raw / grid).round() * grid;
+    let wrapped = quantized.rem_euclid(f64::from(lane));
+    let mut step = wrapped.floor() as u32;
+    let mut offset = (wrapped - f64::from(step)) as f32;
+    if offset < 1e-4 {
+        offset = 0.0;
+    } else if offset > 0.9999 {
+        step = (step + 1) % lane;
+        offset = 0.0;
+    }
+    (step.min(lane - 1), offset.clamp(0.0, 0.999))
+}
+
+/// Quantize `raw_step` to the grid and wrap it into the lane length (integer
+/// step only; used by tests that do not need the sub-step offset).
+pub fn quantize_step(raw_step: f64, quantize: f64, lane_steps: u32) -> u32 {
+    quantize_start(raw_step, quantize, lane_steps).0
 }
 
 /// Quantize a note's start and end to the grid: both boundaries round to the
-/// nearest `quantize`-step line, the start wraps into the lane, and the span
-/// is at least one grid unit (clamped to the lane length).  The returned
-/// duration is therefore always a grid multiple, so recorded notes line up in
-/// the piano roll.
+/// nearest grid line, the start wraps into the lane (integer step + sub-step
+/// offset), and the span is at least one grid unit (clamped to the lane).
+/// The returned duration is therefore always a grid multiple.
 pub fn quantize_note(
     raw_start_step: f64,
     raw_end_step: f64,
-    quantize: u8,
+    quantize: f64,
     lane_steps: u32,
-) -> (u32, f32) {
-    let lane = i64::from(lane_steps.max(1));
-    let grid = i64::from(quantize.max(1));
+) -> (u32, f32, f32) {
+    let lane = f64::from(lane_steps.max(1));
+    let grid = if quantize.is_finite() && quantize > 0.0 {
+        quantize.min(lane)
+    } else {
+        1.0_f64.min(lane)
+    };
     let start_raw = if raw_start_step.is_finite() && raw_start_step > 0.0 {
         raw_start_step
     } else {
@@ -203,15 +229,28 @@ pub fn quantize_note(
     } else {
         start_raw
     };
-    let start_units = (start_raw / grid as f64).round() as i64;
-    let mut end_units = (end_raw / grid as f64).round() as i64;
+    let start_units = (start_raw / grid).round();
+    let mut end_units = (end_raw / grid).round();
     if end_units <= start_units {
-        end_units = start_units + 1;
+        end_units = start_units + 1.0;
     }
-    let start_step = (start_units * grid).rem_euclid(lane) as u32;
+    let start_q = start_units * grid;
+    let wrapped = start_q.rem_euclid(lane);
+    let mut step = wrapped.floor() as u32;
+    let mut offset = (wrapped - f64::from(step)) as f32;
+    if offset < 1e-4 {
+        offset = 0.0;
+    } else if offset > 0.9999 {
+        step = (step + 1) % (lane as u32);
+        offset = 0.0;
+    }
     let unit = grid.min(lane);
     let span = ((end_units - start_units) * grid).min(lane).max(unit);
-    (start_step, span as f32)
+    (
+        step.min(lane as u32 - 1),
+        offset.clamp(0.0, 0.999),
+        (span * 1e6).round() as f32 / 1e6,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -248,13 +287,15 @@ pub struct TakeNote {
     pub note: u8,
     pub velocity: u8,
     pub duration: f32,
+    /// Sub-step start offset (fraction of one engine step).
+    pub offset: f32,
 }
 
 struct ActiveTake {
     phrase: u8,
     chan: Option<u8>,
     count_in: u8,
-    quantize: u8,
+    quantize: f64,
     replace: bool,
     started_at: Instant,
     tempo: f64,
@@ -326,13 +367,15 @@ impl ActiveTake {
         // steps stay aligned with the audible playhead.
         let raw_start = held.started_secs / step_secs;
         let raw_end = elapsed.max(held.started_secs) / step_secs;
-        let (step, duration) = quantize_note(raw_start, raw_end, self.quantize, shape.steps);
+        let (step, offset, duration) =
+            quantize_note(raw_start, raw_end, self.quantize, shape.steps);
         self.notes.push(TakeNote {
             chan,
             step,
             note,
             velocity: held.velocity,
             duration,
+            offset,
         });
     }
 
@@ -366,7 +409,7 @@ impl ActiveTake {
             }
             let shape = self.shape_for(*chan);
             let step_secs = self.step_secs(*chan);
-            let (step, duration) = quantize_note(
+            let (step, offset, duration) = quantize_note(
                 held.started_secs / step_secs,
                 elapsed.max(held.started_secs) / step_secs,
                 self.quantize,
@@ -378,6 +421,7 @@ impl ActiveTake {
                 note: *note,
                 velocity: held.velocity,
                 duration,
+                offset,
             });
         }
         normalize_take_notes(&notes)
@@ -475,7 +519,12 @@ fn merge_client_notes(take: &ActiveTake, client_notes: Vec<TakeNote>) -> Vec<Tak
         let shape = take.shape_for(note.chan);
         let lane = shape.steps.max(1);
         note.step %= lane;
-        note.duration = note.duration.clamp(1.0, lane as f32);
+        note.duration = note.duration.clamp(0.001, lane as f32);
+        note.offset = if note.offset.is_finite() {
+            note.offset.clamp(0.0, 0.999)
+        } else {
+            0.0
+        };
         combined.push(note);
     }
     normalize_take_notes(&combined)
@@ -510,7 +559,7 @@ pub fn batch_calls_for_channel(
     for note in notes {
         calls.push((
             "addNote",
-            json!([note.step, note.note, note.velocity, note.duration, 0.0]),
+            json!([note.step, note.note, note.velocity, note.duration, note.offset]),
         ));
     }
     calls.push(("savePatternSnapshot", json!([])));
@@ -552,12 +601,12 @@ pub fn verify_add_replies(
 // ---------------------------------------------------------------------------
 // Request parsing
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct StartConfig {
     phrase: u8,
     chan: Option<u8>,
     count_in: u8,
-    quantize: u8,
+    quantize: f64,
     replace: bool,
     /// Browser records its own keyboard notes client-side and submits them
     /// on stop; RT capture still records hardware/routed MIDI but skips
@@ -610,18 +659,20 @@ fn parse_start_config(obj: &Value) -> Result<StartConfig, SeqApiError> {
             value
         }
     };
-    let quantize = match optional_u64(obj, "quantize")? {
-        None => 1,
-        Some(n) => {
-            let value = u8::try_from(n)
-                .map_err(|_| bad_request(format!("quantize {n} out of range 1..16")))?;
-            if !QUANTIZE_CHOICES.contains(&value) {
+    let quantize = match obj.get("quantize") {
+        None | Some(Value::Null) => 1.0,
+        Some(Value::Number(n)) => {
+            let value = n
+                .as_f64()
+                .ok_or_else(|| bad_request("quantize must be a number"))?;
+            if !matches_quantize_choice(value) {
                 return Err(bad_request(format!(
-                    "quantize {value} must be one of 1, 2, 3, 4, 6, 8, 16"
+                    "quantize {value} must be one of 0.25, 0.5, 1, 2, 3, 4, 6, 8, 16"
                 )));
             }
             value
         }
+        Some(_) => return Err(bad_request("quantize must be a number")),
     };
     let replace = match obj.get("replace") {
         None | Some(Value::Null) => false,
@@ -700,12 +751,25 @@ fn parse_client_notes(obj: &Value) -> Result<Vec<TakeNote>, SeqApiError> {
                 "note duration {duration_raw} out of range (0, 1024]"
             )));
         }
+        let offset_raw = match entry.get("offset") {
+            None | Some(Value::Null) => 0.0,
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .ok_or_else(|| bad_request("note offset must be a number"))?,
+            Some(_) => return Err(bad_request("note offset must be a number")),
+        };
+        if !offset_raw.is_finite() || !(0.0..1.0).contains(&offset_raw) {
+            return Err(bad_request(format!(
+                "note offset {offset_raw} out of range [0, 1)"
+            )));
+        }
         out.push(TakeNote {
             chan,
             step,
             note,
             velocity,
             duration: duration_raw as f32,
+            offset: offset_raw as f32,
         });
     }
     Ok(out)
@@ -1067,7 +1131,7 @@ mod tests {
         start + Duration::from_secs_f64(secs)
     }
 
-    fn take(start: Instant, count_in: u8, quantize: u8) -> ActiveTake {
+    fn take(start: Instant, count_in: u8, quantize: f64) -> ActiveTake {
         ActiveTake {
             phrase: 1,
             chan: None,
@@ -1144,42 +1208,49 @@ mod tests {
 
     #[test]
     fn quantization_wraps_into_the_lane_and_rounds_to_the_grid() {
-        assert_eq!(quantize_step(0.0, 1, 16), 0);
-        assert_eq!(quantize_step(0.4, 1, 16), 0);
-        assert_eq!(quantize_step(0.6, 1, 16), 1);
-        assert_eq!(quantize_step(2.4, 4, 16), 4);
-        assert_eq!(quantize_step(2.6, 4, 16), 4);
-        assert_eq!(quantize_step(5.0, 4, 16), 4);
-        assert_eq!(quantize_step(6.0, 4, 16), 8);
-        assert_eq!(quantize_step(15.0, 4, 16), 0);
-        assert_eq!(quantize_step(17.0, 4, 16), 0);
-        assert_eq!(quantize_step(19.0, 2, 16), 4);
+        assert_eq!(quantize_step(0.0, 1.0, 16), 0);
+        assert_eq!(quantize_step(0.4, 1.0, 16), 0);
+        assert_eq!(quantize_step(0.6, 1.0, 16), 1);
+        assert_eq!(quantize_step(2.4, 4.0, 16), 4);
+        assert_eq!(quantize_step(2.6, 4.0, 16), 4);
+        assert_eq!(quantize_step(5.0, 4.0, 16), 4);
+        assert_eq!(quantize_step(6.0, 4.0, 16), 8);
+        assert_eq!(quantize_step(15.0, 4.0, 16), 0);
+        assert_eq!(quantize_step(17.0, 4.0, 16), 0);
+        assert_eq!(quantize_step(19.0, 2.0, 16), 4);
         // Lane length 32 (channel 1 shape): step 31 stays 31, step 33 wraps.
-        assert_eq!(quantize_step(31.0, 1, 32), 31);
-        assert_eq!(quantize_step(33.0, 1, 32), 1);
-        assert_eq!(quantize_step(f64::NAN, 1, 16), 0);
-        assert_eq!(quantize_step(-5.0, 2, 16), 0);
+        assert_eq!(quantize_step(31.0, 1.0, 32), 31);
+        assert_eq!(quantize_step(33.0, 1.0, 32), 1);
+        assert_eq!(quantize_step(f64::NAN, 1.0, 16), 0);
+        assert_eq!(quantize_step(-5.0, 2.0, 16), 0);
+        // Sub-step grid: 1/2-step and 1/4-step starts keep fractional offsets.
+        assert_eq!(quantize_start(0.4, 0.5, 16), (0, 0.5));
+        assert_eq!(quantize_start(1.3, 0.25, 16), (1, 0.25));
+        assert_eq!(quantize_start(15.8, 0.5, 16), (0, 0.0));
     }
 
     #[test]
     fn note_quantization_aligns_start_and_duration_to_the_grid() {
-        assert_eq!(quantize_note(0.4, 1.8, 1, 16), (0, 2.0));
-        assert_eq!(quantize_note(0.6, 1.1, 1, 16), (1, 1.0));
-        assert_eq!(quantize_note(2.4, 6.2, 4, 16), (4, 4.0));
-        assert_eq!(quantize_note(1.0, 7.0, 4, 16), (0, 8.0));
+        assert_eq!(quantize_note(0.4, 1.8, 1.0, 16), (0, 0.0, 2.0));
+        assert_eq!(quantize_note(0.6, 1.1, 1.0, 16), (1, 0.0, 1.0));
+        assert_eq!(quantize_note(2.4, 6.2, 4.0, 16), (4, 0.0, 4.0));
+        assert_eq!(quantize_note(1.0, 7.0, 4.0, 16), (0, 0.0, 8.0));
         // A staccato tap still occupies at least one full grid unit.
-        assert_eq!(quantize_note(2.0, 2.1, 4, 16), (4, 4.0));
+        assert_eq!(quantize_note(2.0, 2.1, 4.0, 16), (4, 0.0, 4.0));
         // Start wraps into the lane; duration clamps to the lane length.
-        assert_eq!(quantize_note(15.5, 16.2, 1, 16), (0, 1.0));
-        assert_eq!(quantize_note(0.0, 100.0, 4, 16), (0, 16.0));
-        assert_eq!(quantize_note(31.0, 34.0, 4, 32), (0, 4.0));
-        assert_eq!(quantize_note(f64::NAN, f64::NAN, 1, 16), (0, 1.0));
+        assert_eq!(quantize_note(15.5, 16.2, 1.0, 16), (0, 0.0, 1.0));
+        assert_eq!(quantize_note(0.0, 100.0, 4.0, 16), (0, 0.0, 16.0));
+        assert_eq!(quantize_note(31.0, 34.0, 4.0, 32), (0, 0.0, 4.0));
+        assert_eq!(quantize_note(f64::NAN, f64::NAN, 1.0, 16), (0, 0.0, 1.0));
+        // Finer grids encode sub-step starts via offsets and fractional spans.
+        assert_eq!(quantize_note(0.3, 1.8, 0.5, 16), (0, 0.5, 1.5));
+        assert_eq!(quantize_note(1.1, 1.3, 0.25, 16), (1, 0.0, 0.25));
     }
 
     #[test]
     fn take_tracks_held_notes_across_count_in_and_clears_on_cc() {
         let start = Instant::now();
-        let mut active = take(start, 1, 1);
+        let mut active = take(start, 1, 1.0);
         // count-in = 1 bar at 120 bpm 4/4 = 2.0 s
         assert!((active.count_in_secs() - 2.0).abs() < 1e-9);
 
@@ -1214,6 +1285,7 @@ mod tests {
                 note: 64,
                 velocity: 100,
                 duration: 2.0,
+                offset: 0.0,
             }
         );
 
@@ -1237,6 +1309,7 @@ mod tests {
                 note: 70,
                 velocity: 80,
                 duration: 1.0,
+                offset: 0.0,
             }
         );
 
@@ -1256,7 +1329,7 @@ mod tests {
     #[test]
     fn count_in_gates_input_without_shifting_transport_alignment() {
         let start = Instant::now();
-        let mut active = take(start, 1, 1);
+        let mut active = take(start, 1, 1.0);
         // Channel 1 lane is 32 steps (2 bars); count-in is 1 bar (16 steps).
         // A note played at transport step 17 must stay on step 17, aligned
         // with the audible playhead, rather than shifting to step 1.
@@ -1277,7 +1350,7 @@ mod tests {
     #[test]
     fn held_notes_have_a_quantized_preview_and_finalize_at_stop() {
         let start = Instant::now();
-        let mut active = take(start, 0, 4);
+        let mut active = take(start, 0, 4.0);
         active.apply(
             NoteEvent::On {
                 chan: 0,
@@ -1295,6 +1368,7 @@ mod tests {
                 note: 60,
                 velocity: 99,
                 duration: 4.0,
+                offset: 0.0,
             }]
         );
         assert!(active.notes.is_empty());
@@ -1307,6 +1381,7 @@ mod tests {
                 note: 60,
                 velocity: 99,
                 duration: 12.0,
+                offset: 0.0,
             }]
         );
         assert!(active.preview_notes(at(start, 2.0)) == active.notes);
@@ -1315,7 +1390,7 @@ mod tests {
     #[test]
     fn take_uses_per_channel_lane_length_and_optional_channel_filter() {
         let start = Instant::now();
-        let mut active = take(start, 0, 1);
+        let mut active = take(start, 0, 1.0);
         active.chan = Some(1);
         active.apply(
             NoteEvent::On {
@@ -1347,13 +1422,14 @@ mod tests {
     #[test]
     fn client_notes_merge_after_hardware_and_clamp_to_lane() {
         let start = Instant::now();
-        let mut active = take(start, 0, 1);
+        let mut active = take(start, 0, 1.0);
         active.notes.push(TakeNote {
             chan: 0,
             step: 2,
             note: 60,
             velocity: 80,
             duration: 1.0,
+            offset: 0.0,
         });
         let merged = merge_client_notes(
             &active,
@@ -1364,6 +1440,7 @@ mod tests {
                     note: 60,
                     velocity: 100,
                     duration: 4.0,
+                    offset: 0.0,
                 },
                 TakeNote {
                     chan: 0,
@@ -1371,6 +1448,7 @@ mod tests {
                     note: 62,
                     velocity: 90,
                     duration: 99.0,
+                    offset: 0.0,
                 },
                 TakeNote {
                     chan: 9,
@@ -1378,6 +1456,7 @@ mod tests {
                     note: 60,
                     velocity: 90,
                     duration: 1.0,
+                    offset: 0.0,
                 },
             ],
         );
@@ -1390,6 +1469,7 @@ mod tests {
                     note: 60,
                     velocity: 100,
                     duration: 4.0,
+                    offset: 0.0,
                 },
                 TakeNote {
                     chan: 0,
@@ -1397,6 +1477,7 @@ mod tests {
                     note: 62,
                     velocity: 90,
                     duration: 16.0,
+                    offset: 0.0,
                 },
             ]
         );
@@ -1411,6 +1492,7 @@ mod tests {
                 note: 60,
                 velocity: 100,
                 duration: 1.0,
+                offset: 0.0,
             },
             TakeNote {
                 chan: 0,
@@ -1418,6 +1500,7 @@ mod tests {
                 note: 62,
                 velocity: 80,
                 duration: 2.0,
+                offset: 0.0,
             },
             TakeNote {
                 chan: 0,
@@ -1425,6 +1508,7 @@ mod tests {
                 note: 60,
                 velocity: 90,
                 duration: 1.0,
+                offset: 0.0,
             },
             TakeNote {
                 chan: 0,
@@ -1432,6 +1516,7 @@ mod tests {
                 note: 62,
                 velocity: 99,
                 duration: 4.0,
+                offset: 0.0,
             },
         ];
         let normalized = normalize_take_notes(&notes);
@@ -1457,6 +1542,7 @@ mod tests {
             note: 60,
             velocity: 100,
             duration: 1.5,
+            offset: 0.0,
         }];
         let overdub = batch_calls_for_channel(7, false, &notes);
         assert_eq!(
@@ -1480,6 +1566,23 @@ mod tests {
             ]
         );
         assert_eq!(first_add_reply_index(true), 2);
+        // Fractional note starts carry the engine offset and fractional duration.
+        let fine = vec![TakeNote {
+            chan: 0,
+            step: 2,
+            note: 60,
+            velocity: 100,
+            duration: 0.5,
+            offset: 0.5,
+        }];
+        assert_eq!(
+            batch_calls_for_channel(7, false, &fine),
+            vec![
+                ("selectPattern", json!([7])),
+                ("addNote", json!([2, 60, 100, 0.5, 0.5])),
+                ("savePatternSnapshot", json!([])),
+            ]
+        );
     }
 
     #[test]
@@ -1490,6 +1593,7 @@ mod tests {
             note: 60,
             velocity: 100,
             duration: 1.0,
+            offset: 0.0,
         }];
         let ok = vec![
             seq_reply(json!(null)),
@@ -1530,7 +1634,7 @@ mod tests {
                 phrase: 0,
                 chan: None,
                 count_in: 0,
-                quantize: 1,
+                quantize: 1.0,
                 replace: false,
                 client_capture: false,
             })
@@ -1544,8 +1648,19 @@ mod tests {
                 phrase: 3,
                 chan: Some(2),
                 count_in: 4,
-                quantize: 16,
+                quantize: 16.0,
                 replace: true,
+                client_capture: false,
+            })
+        );
+        assert_eq!(
+            parse_record_request("{\"action\":\"start\",\"quantize\":0.5}").unwrap(),
+            RecordRequest::Start(StartConfig {
+                phrase: 0,
+                chan: None,
+                count_in: 0,
+                quantize: 0.5,
+                replace: false,
                 client_capture: false,
             })
         );
@@ -1567,7 +1682,7 @@ mod tests {
                 phrase: 0,
                 chan: None,
                 count_in: 0,
-                quantize: 1,
+                quantize: 1.0,
                 replace: false,
                 client_capture: false,
             })
@@ -1593,6 +1708,24 @@ mod tests {
                     note: 60,
                     velocity: 90,
                     duration: 4.0,
+                    offset: 0.0,
+                }]
+            }
+        );
+        let offset_notes = parse_record_request(
+            "{\"action\":\"stop\",\"notes\":[{\"chan\":0,\"step\":2,\"note\":60,\"velocity\":100,\"duration\":0.5,\"offset\":0.5}]}",
+        )
+        .unwrap();
+        assert_eq!(
+            offset_notes,
+            RecordRequest::Stop {
+                notes: vec![TakeNote {
+                    chan: 0,
+                    step: 2,
+                    note: 60,
+                    velocity: 100,
+                    duration: 0.5,
+                    offset: 0.5,
                 }]
             }
         );
@@ -1614,18 +1747,20 @@ mod tests {
             "{\"action\":\"start\",\"quantize\":0}",
             "{\"action\":\"start\",\"quantize\":5}",
             "{\"action\":\"start\",\"quantize\":17}",
+            "{\"action\":\"start\",\"quantize\":2.5}",
             "{\"action\":\"start\",\"replace\":\"yes\"}",
             "{\"action\":\"start\",\"clientCapture\":\"yes\"}",
             "{\"action\":\"stop\",\"notes\":{}}",
             "{\"action\":\"stop\",\"notes\":[{\"chan\":16,\"step\":0,\"note\":60,\"duration\":1}]}",
             "{\"action\":\"stop\",\"notes\":[{\"chan\":0,\"step\":0,\"note\":60,\"duration\":0}]}",
+            "{\"action\":\"stop\",\"notes\":[{\"chan\":0,\"step\":0,\"note\":60,\"duration\":1,\"offset\":1.0}]}",
         ] {
             assert!(
                 matches!(parse_record_request(bad), Err(SeqApiError::BadRequest(_))),
                 "expected 400 for {bad}"
             );
         }
-        for good in [1, 2, 3, 4, 6, 8, 16] {
+        for good in [0.25_f64, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 16.0] {
             let body = format!("{{\"action\":\"start\",\"quantize\":{good}}}");
             assert!(parse_record_request(&body).is_ok(), "{body}");
         }
@@ -1638,7 +1773,7 @@ mod tests {
             phrase: 2,
             chan: Some(3),
             count_in: 1,
-            quantize: 4,
+            quantize: 4.0,
             replace: true,
             recorded: 5,
             elapsed_secs: 1.5,
@@ -1651,7 +1786,7 @@ mod tests {
                 "phrase": 2,
                 "chan": 3,
                 "countIn": 1,
-                "quantize": 4,
+                "quantize": 4.0,
                 "replace": true,
                 "recorded": 5,
                 "elapsedSecs": 1.5,
@@ -1667,7 +1802,7 @@ mod tests {
                 "phrase": 0,
                 "chan": null,
                 "countIn": 0,
-                "quantize": 1,
+                "quantize": 1.0,
                 "replace": false,
                 "recorded": 0,
                 "elapsedSecs": 0.0,

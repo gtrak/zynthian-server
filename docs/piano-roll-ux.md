@@ -119,8 +119,8 @@ ghost notes, slides, colour groups or velocity lanes yet):
 
 - **Space** toggles sequencer play/stop anywhere the keyboard is not in a text
   field (FL's global transport binding); repeat key-down events are ignored.
-  While the Snapshots panel/page is open, Space saves the snapshot instead
-  (blank name saves the current snapshot; press again to confirm overwrite).
+  While a take is recording, Space saves/finalizes the recorded notes and
+  leaves transport playing (the same action as `■ stop`).
 - **Ctrl+H** is panic / all-notes-off (FL's "Stop sound"); the top-bar and
   health-panel Panic buttons remain.
 - **R** toggles sequencer recording while the Seq workspace is active
@@ -134,22 +134,26 @@ ghost notes, slides, colour groups or velocity lanes yet):
 
 ### Recording from a keyboard
 
-- **Arm / stop** — click `● rec` or press **R** in `#/seq` while the roll or
-  steps view is active. The take records into the selected scene; `■ stop`
-  (or R again) finalizes it and leaves transport playing, while `cancel`
-  discards it.
+- **Arm / save** — click `● rec` or press **R** in `#/seq` while the roll or
+  steps view is active. The take records into the selected scene; `■ stop`,
+  R again, or **Space while recording** saves/finalizes the recorded notes and
+  leaves transport playing, while `cancel` discards it.
 - **Keyboard sources** — play the routed hardware MIDI keyboard (or Launchpad
   / MPK notes routed to a live deck channel), or use the computer keyboard
   (`a w s e d f t g y h u j k o l p`; `z`/`x` shift octave) while the Seq
   workspace is open. Input is captured at the engine's MIDI output, so every
   source lands on the same deck channels.
-- **Quantize grid** — the `grid` selector chooses `step`, `2 steps`, `beat`,
-  `2 beats`, or `bar` (1/2/4/8/16 engine steps). Recorded note **starts and
-  durations** snap to that grid: start rounds to the nearest grid line and
-  wraps into the lane; end also rounds to a grid line with a minimum one grid
-  unit, so every recorded note is visibly aligned to the quantize grid (and
-  its duration is a grid multiple). Count-in bars only gate input; timestamps
-  stay aligned with the running transport playhead.
+- **Quantize grid** — the `grid` selector chooses `¼ step`, `½ step`, `step`,
+  `2 steps`, `3 steps`, `beat`, `6 steps`, `2 beats`, or `bar`
+  (0.25/0.5/1/2/3/4/6/8/16 engine steps). The sub-step grids provide 1/64 and
+  1/32-note quantization via engine note offsets. Recorded note **starts and
+  durations** snap to that grid: start rounds to the nearest grid line, wraps
+  into the lane, and keeps a fractional offset when the grid is finer than one
+  step; end also rounds to a grid line with a minimum one grid unit (fractional
+  for sub-step grids), so every recorded note aligns to the quantize grid and
+  its duration is a grid multiple. Fractional notes render as partial fills
+  inside their roll cells. Count-in bars only gate input; timestamps stay
+  aligned with the running transport playhead.
 - **Client-side clock & live preview** — the roll playhead is animated
   client-side: `/api/seq/playhead` supplies a fractional step + tempo +
   steps-per-beat, which anchors a local `performance.now()` clock; a
@@ -175,7 +179,7 @@ ghost notes, slides, colour groups or velocity lanes yet):
 |---|---|---|
 | Ctrl+V pastes at leftmost visible bar | pastes at the ruler time-range start, else playhead | the grid has no horizontal viewport anchor in the model |
 | Del with nothing selected deletes all | no-op | Clear already requires a two-step confirm |
-| Free PPQ input quantize (start only, snap none/line/cell) | record grid snaps both start and duration to whole engine steps | engine is a step grid with integer note starts |
+| Free PPQ input quantize (start only, snap none/line/cell) | record grid snaps both start and duration, with sub-step (¼/½ step) grids via engine note offsets | engine events use integer step positions plus a fractional offset |
 | Free PPQ grid / zoom, slices, glue, slides, ghost notes, colour groups, mute | not implemented | engine is step-grid with note velocity/duration only |
 | Shift locks pitch / Ctrl locks timing while dragging | not implemented | step-grid movement is already discrete in both axes |
 | Ctrl+Alt resizing from the left | not implemented | keeps note starts fixed (right-edge resize only) |

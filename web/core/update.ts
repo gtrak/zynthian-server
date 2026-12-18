@@ -1274,22 +1274,6 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       return toggleSeqPlay(model)
     }
 
-    case "ShortcutSaveSnapshot": {
-      if (model.snapshot._tag !== "Open") return noCmd(model)
-      const state = model.snapshot.state
-      if (state.busy !== "idle" || state.pending._tag === "Load") return noCmd(model)
-      if (state.pending._tag === "Overwrite") {
-        return update(model, AppMessage.ClickedSnapshotOverwriteConfirm())
-      }
-      const name = state.saveName.trim() !== "" ? state.saveName : (state.view.current ?? "")
-      if (name === "") return update(model, AppMessage.ClickedSnapshotSave())
-      const named: AppModel =
-        name === state.saveName
-          ? model
-          : { ...model, snapshot: { _tag: "Open", state: { ...state, saveName: name } } }
-      return update(named, AppMessage.ClickedSnapshotSave())
-    }
-
     case "ClickedHealthButton": {
       if (model.healthOpen) return noCmd({ ...model, healthOpen: false })
       return [

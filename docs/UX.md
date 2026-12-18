@@ -183,9 +183,8 @@ bar on desktop; More → Screen on compact screens).
 
 Keyboard: `a w s e d f t g y h u j k o l p` play chromatic notes on the
 focused deck (there are no `c`/`v` velocity keys) · `z`/`x` octave down/up ·
-**`Space` play/stop** (FL Studio transport binding; ignored while typing; while the
-Snapshots panel/page is open, `Space` saves the snapshot — press twice to confirm
-overwriting the current name) ·
+**`Space` play/stop** (FL Studio transport binding; ignored while typing; while
+recording, `Space` saves/finalizes the recorded take and keeps playback running) ·
 **`Ctrl+H` panic** (all notes off) · `Escape` closes the active sheet/modal
 overlay (decks, health, setlist, Launchpad help, preset/engine/device
 browsers, mixer, snapshots, and the sequencer's scene rename/remove dialogs),
@@ -480,11 +479,15 @@ desktop and compact layouts and wrap without horizontal overflow.
 The seq toolbar records a keyboard/MIDI take into the selected scene. Play a
 routed hardware MIDI keyboard, or use the computer-keyboard piano keys
 (`a w s e d f t g y h u j k o l p`, `z`/`x` octave) while the Seq workspace is
-open; **R** or `● rec` toggles recording (FL Studio's record binding). The
-`grid` selector (`step` / `2 steps` / `beat` / `2 beats` / `bar`) sets the
-quantize grid: recorded note starts and durations snap to grid multiples and
-wrap into the lane, and count-in bars gate input without shifting timestamps
-off the transport playhead.
+open; **R** or `● rec` toggles recording (FL Studio's record binding), and
+**Space while recording saves/finalizes the take** (same as `■ stop`, playback
+continues). The `grid` selector (`¼ step`, `½ step`, `step`, `2 steps`,
+`3 steps`, `beat`, `6 steps`, `2 beats`, `bar` = 0.25/0.5/1/2/3/4/6/8/16 engine
+steps) sets the quantize grid: finer sub-step grids use engine note offsets so
+recorded note starts can land at 1/64 and 1/32-note positions; starts and
+durations snap to grid multiples and wrap into the lane, and count-in bars gate
+input without shifting timestamps off the transport playhead. Fractional
+notes render as partial fills inside their piano-roll cells.
 
 The playhead is tracked **client-side**: a sparse `/api/seq/playhead` poll
 supplies the fractional engine step plus tempo/steps-per-beat and anchors a
@@ -501,11 +504,12 @@ the existing server-captured hardware notes and finalizes them together. The
 roll preview is therefore live rather than waiting on the 250 ms recorder
 poll, and held notes are finalized on stop/blur too.
 
-**Stop recording** (`■ stop` or `R`) finalizes the take and keeps the transport
-playing — DAW-style, so you can audition the recorded pattern straight away;
-stop playback with the normal Play/Stop (or scene play/stop) button. **Cancel**
-discards the take and stops the transport. The record button's tooltip/label
-notes this while a take is active, and the finalized take is one undoable edit.
+**Save/stop recording** (`■ stop`, `R`, or **Space** while recording)
+finalizes the take and keeps the transport playing — DAW-style, so you can
+audition the recorded pattern straight away; stop playback with the normal
+Play/Stop (or scene play/stop) button. **Cancel** discards the take and stops
+the transport. The record button's tooltip/label notes this while a take is
+active, and the finalized take is one undoable edit.
 
 ### Deck sheet and cross-links
 
@@ -519,9 +523,7 @@ notes this while a take is active, and the finalized take is one undoable edit.
 ### More pages and navigation rules
 
 - **Snapshots & ZS3** — current snapshot, save with inline overwrite confirm
-  (`Space` while the panel/page is open saves the typed name, or the current
-  snapshot when the field is blank; `Enter` in the name field also saves; a
-  second `Space` confirms overwrite), snapshot list with two-step load confirm,
+  (`Enter` in the name field saves), snapshot list with two-step load confirm,
   ZS3 prev/next/save/load.
 - **Screen (VNC)** — full-bleed RFB view with a floating `← back` chip; closing
   destroys the VNC client; top nav/header are hidden while open.

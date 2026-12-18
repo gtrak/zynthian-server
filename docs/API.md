@@ -454,14 +454,16 @@ mutation cannot interleave with another webui handler.
       "clocks_per_step": 480,
       "play_state": 0,
       "play_step": 0,
-      "notes": [{"step": 0, "note": 60, "velocity": 100, "duration": 1.0}]
+      "notes": [{"step": 0, "note": 60, "velocity": 100, "duration": 1.0, "offset": 0.0}]
     }
   ]
 }
 ```
 
 `playing`/`step`/deck `play_state`/`play_step` are for the requested phrase's
-live deck sequences; `playing_sequences` is the engine-global count.
+live deck sequences; `playing_sequences` is the engine-global count.  Each note
+carries `offset` (sub-step start offset, fraction of one engine step in
+`[0, 1)`; engine events store it in the pattern's offset field).
 
 ### `SeqPlayheadView` (`/api/seq/playhead`)
 
@@ -522,7 +524,7 @@ keyboard recording quantization and live previews.
 `recorded` is the number of completed notes captured in the current/last take
 (held notes are finalized on stop); `elapsedSecs` runs while recording and is
 frozen at the stop time. While recording, `notes` is the live quantized take
-preview from server capture (`{chan,step,note,velocity,duration}` entries,
+preview from server capture (`{chan,step,note,velocity,duration,offset}` entries,
 including provisional grid-length entries for currently held notes); it is
 empty when idle/after stop. With `clientCapture: true` the server preview only
 contains hardware/routed captures — the browser merges its client-tracked
@@ -565,8 +567,8 @@ keyboard preview locally until it submits the take on stop.
 | `GET /api/seq/playhead` | optional query `phrase=<u8>` (default 0) | `SeqPlayheadView` for that phrase; invalid `phrase` → 400 |
 | `POST /api/seq/tempo` | `{"bpm": 10..<500}` | `SeqStateView` (phrase 0) |
 | `POST /api/seq/transport` | `{"action":"start"\|"stop"\|"toggle"}` | `SeqStateView` (phrase 0) |
-| `POST /api/seq/note` | `{"chan":0..15,"step":u32,"note":0..127,"velocity"?:0..127,"duration"?:(0,1024],"remove"?:bool,"phrase"?:u8}` | `SeqStateView` for `phrase` (default 0) |
-| `POST /api/seq/notes` | `{"chan":0..15,"phrase"?:u8,"notes":[{"step":u32,"note":0..127,"velocity"?:0..127,"duration"?:(0,1024],"remove"?:bool},...]}` (max 1024 edits) | `SeqStateView` for `phrase` (default 0); one undo snapshot for the whole batch |
+| `POST /api/seq/note` | `{"chan":0..15,"step":u32,"note":0..127,"velocity"?:0..127,"duration"?:(0,1024],"offset"?:0..<1,"remove"?:bool,"phrase"?:u8}` | `SeqStateView` for `phrase` (default 0) |
+| `POST /api/seq/notes` | `{"chan":0..15,"phrase"?:u8,"notes":[{"step":u32,"note":0..127,"velocity"?:0..127,"duration"?:(0,1024],"offset"?:0..<1,"remove"?:bool},...]}` (max 1024 edits) | `SeqStateView` for `phrase` (default 0); one undo snapshot for the whole batch |
 | `POST /api/seq/clear` | `{"chan"?:u8,"phrase"?:u8}` | `SeqStateView` for `phrase` (default 0) |
 | `POST /api/seq/length` | `{"chan":u8,"steps":1..4096,"phrase"?:u8}` | `SeqStateView` for `phrase` (default 0) |
 | `GET /api/seq/scenes` | — | `{"ok":true,"scenes":[SeqSceneView...],"active":u8}` |
@@ -729,7 +731,8 @@ notes:
 * `action:"start"` fields (all optional): `phrase` (u8, default 0; validated
   against the engine phrase count), `chan` (0..15, default no channel filter),
   `countIn` (0..4 bars, default 0), `quantize` (grid in engine steps; one of
-  `1, 2, 3, 4, 6, 8, 16`, default 1 = 1/16 step), `replace` (bool, default
+  `0.25, 0.5, 1, 2, 3, 4, 6, 8, 16`, default 1 = 1/16 step; fractional values
+  below one step provide 1/64 and 1/32-note grids), `replace` (bool, default
   false = overdub), `clientCapture` (bool, default false).  Invalid fields, an
   already active recording, or no live decks answer a JSON 400.  Start launches
   the selected scene from position 0 through the same logic as
@@ -757,19 +760,21 @@ notes:
   On note-off both the note **start and end** are quantized to the grid:
   `start = round(raw_start / quantize) * quantize` wrapped modulo lane steps,
   `end = round(raw_end / quantize) * quantize` with a minimum span of one grid
-  unit and a maximum of the lane length.  The committed duration is therefore
-  always a grid multiple.  CC 120/123 finalizes held notes for that channel
+  unit and a maximum of the lane length.  The wrapped start splits into integer
+  `step` + `offset` (fraction of a step) and the duration is a grid multiple
+  (possibly fractional for sub-step grids), so finer grids record micro-timed
+  starts via the engine's note offset.  CC 120/123 finalizes held notes for that channel
   at the CC instant.  Events are filtered to the live deck channels (and
   `chan` when given).  While recording, `GET /api/seq/record` includes the
   normalized `notes` preview (completed notes plus provisional held notes).
 * `action:"stop"` may include `notes` (client-captured notes, max 4096
-  `{chan,step,note,velocity,duration}` objects; validated and clamped to the
-  lane).  Held notes are finalized at the stop instant, client notes are merged
-  after server-captured notes (client timing wins on the same
+  `{chan,step,note,velocity,duration,offset?}` objects; validated and clamped
+  to the lane).  Held notes are finalized at the stop instant, client notes are
+  merged after server-captured notes (client timing wins on the same
   `(chan,step,note)`), then all notes are grouped by channel.  For each
   channel with notes it ensures the deck pattern exists, then sends one ordered
   bridge batch: `selectPattern(pattern)`, optional `clearPattern(pattern)` when
-  `replace` is true, `addNote(step, note, velocity, duration, 0.0)` for every
+  `replace` is true, `addNote(step, note, velocity, duration, offset)` for every
   note (deduplicated/sorted by channel, step, note), and
   `savePatternSnapshot()` so undo/redo sees the whole take.  `addNote` replies
   are verified.  Reply: `{"ok":true,"recorded":u16,"phrase":u8,
@@ -779,7 +784,8 @@ notes:
   answers `recorded:0`, `channels:[]`, `view:null`.  Stop leaves transport
   playing by design (DAW-style: the take ends, playback continues); stop it
   with the normal Play/Stop/scene-stop route.  The web UI mirrors this in the
-  record button hint ("stop recording (playback continues)").
+  record button hint ("save recorded notes and stop recording (Space; playback
+  continues)"); pressing Space while a take is active performs the same save.
 * `action:"cancel"` discards the take and clears recording state
   (idempotent), returning the status object.
 * `POST /api/seq/transport` with `stop`/`toggle`, and

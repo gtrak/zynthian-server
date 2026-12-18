@@ -631,6 +631,7 @@ describe("global shortcuts", () => {
     setlistOpen: false,
     seqSceneDialog: { _tag: "None" },
     seqView: "steps",
+    seq: { record: { recording: false } },
     location: { hash: "#/play", historySheet: null, from: null },
     surface: "keys",
     octave: 48,
@@ -646,21 +647,12 @@ describe("global shortcuts", () => {
     expect(keyDownMessage(model({ sheet: { _tag: "Monitor" } }), { key: "Escape", code: "Escape", editable: false, repeat: false })?._tag).toBe("ShortcutCloseSheet")
     expect(keyDownMessage(model(), { key: " ", code: "Space", editable: false, repeat: false })?._tag).toBe("ShortcutToggleSeqPlay")
     expect(keyDownMessage(model(), { key: " ", code: "Space", editable: false, repeat: true })).toBeUndefined()
-    const snapshotOpen = model({
-      snapshot: {
-        _tag: "Open",
-        state: initialSnapshotOpenState({ snapshots: ["song.zss"], current: "song.zss", zs3: [], currentZs3: null }),
-      },
+    const recording = model({
+      seq: { record: { recording: true } },
     })
-    expect(keyDownMessage(snapshotOpen, { key: " ", code: "Space", editable: false, repeat: false })?._tag).toBe("ShortcutSaveSnapshot")
-    expect(
-      keyDownMessage(model({ snapshot: { _tag: "Loading" } }), {
-        key: " ",
-        code: "Space",
-        editable: false,
-        repeat: false,
-      })?._tag,
-    ).toBe("ShortcutSaveSnapshot")
+    expect(keyDownMessage(recording, { key: " ", code: "Space", editable: false, repeat: false })).toEqual(
+      AppMessage.ClickedSeqRecord(),
+    )
     expect(
       keyDownMessage(model(), { key: "h", code: "KeyH", editable: false, repeat: false, ctrl: true })?._tag,
     ).toBe("ShortcutPanic")

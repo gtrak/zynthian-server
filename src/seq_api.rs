@@ -114,6 +114,8 @@ pub struct NoteReq {
     #[serde(default)]
     pub duration: Option<f32>,
     #[serde(default)]
+    pub offset: Option<f32>,
+    #[serde(default)]
     pub remove: bool,
     /// Scene/phrase row; 0 (the default) preserves the original API.
     #[serde(default)]
@@ -130,6 +132,8 @@ pub struct NoteEditReq {
     pub velocity: Option<u8>,
     #[serde(default)]
     pub duration: Option<f32>,
+    #[serde(default)]
+    pub offset: Option<f32>,
     #[serde(default)]
     pub remove: bool,
 }
@@ -168,6 +172,8 @@ pub struct SeqNoteView {
     pub note: u8,
     pub velocity: u8,
     pub duration: f32,
+    /// Sub-step start offset (fraction of one engine step, 0.0..0.99).
+    pub offset: f32,
 }
 
 #[derive(serde::Serialize)]
@@ -516,14 +522,24 @@ fn pattern_notes(engine_state: &Value, pattern: u32) -> Vec<SeqNoteView> {
         if command != MIDI_NOTE_ON {
             continue;
         }
+        let offset = fields[1]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0) as f32;
         notes.push(SeqNoteView {
             step: fields[0].as_u64().unwrap_or(0) as u32,
             note: fields[4].as_u64().unwrap_or(0) as u8,
             velocity: fields[6].as_u64().unwrap_or(0) as u8,
             duration: fields[2].as_f64().unwrap_or(1.0) as f32,
+            offset: offset.clamp(0.0, 0.999),
         });
     }
-    notes.sort_by_key(|n| (n.step, n.note));
+    notes.sort_by(|a, b| {
+        a.step
+            .cmp(&b.step)
+            .then(a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.note.cmp(&b.note))
+    });
     notes
 }
 
@@ -923,6 +939,7 @@ pub async fn note_view(rpc: &SeqRpc, req: &NoteReq) -> Result<SeqStateView, SeqA
             "duration {duration} out of range (0, 1024]"
         )));
     }
+    let offset = validate_note_offset(req.offset)?;
     validate_phrase(rpc, req.phrase).await?;
 
     let pattern = if req.remove {
@@ -957,7 +974,7 @@ pub async fn note_view(rpc: &SeqRpc, req: &NoteReq) -> Result<SeqStateView, SeqA
             let replies = rpc
                 .call_batch(&[
                     ("selectPattern", json!([pattern])),
-                    ("addNote", json!([req.step, req.note, velocity, duration, 0.0])),
+                    ("addNote", json!([req.step, req.note, velocity, duration, offset])),
                 ])
                 .await?;
             let added = expect_bool(&replies[1].result, "addNote")?;
@@ -980,8 +997,18 @@ pub async fn note_view(rpc: &SeqRpc, req: &NoteReq) -> Result<SeqStateView, SeqA
         .map_err(SeqApiError::Seq)
 }
 
-/// Validate one batch note edit (pitch, velocity, duration).
-fn validate_note_edit(edit: &NoteEditReq) -> Result<(u8, f32), SeqApiError> {
+fn validate_note_offset(offset: Option<f32>) -> Result<f32, SeqApiError> {
+    let offset = offset.unwrap_or(0.0);
+    if !(offset.is_finite() && (0.0..1.0).contains(&offset)) {
+        return Err(bad_request(format!(
+            "offset {offset} out of range [0, 1)"
+        )));
+    }
+    Ok(offset)
+}
+
+/// Validate one batch note edit (pitch, velocity, duration, offset).
+fn validate_note_edit(edit: &NoteEditReq) -> Result<(u8, f32, f32), SeqApiError> {
     if edit.note > 127 {
         return Err(bad_request(format!("note {} out of range 0..127", edit.note)));
     }
@@ -997,7 +1024,8 @@ fn validate_note_edit(edit: &NoteEditReq) -> Result<(u8, f32), SeqApiError> {
             "duration {duration} out of range (0, 1024]"
         )));
     }
-    Ok((velocity, duration))
+    let offset = validate_note_offset(edit.offset)?;
+    Ok((velocity, duration, offset))
 }
 
 /// `POST /api/seq/notes` `{chan, phrase?, notes:[{step, note, velocity?,
@@ -1028,7 +1056,7 @@ pub async fn notes_view(rpc: &SeqRpc, req: &NotesReq) -> Result<SeqStateView, Se
             .await
             .map_err(SeqApiError::Seq);
     }
-    let mut prepared: Vec<(u8, f32)> = Vec::with_capacity(req.notes.len());
+    let mut prepared: Vec<(u8, f32, f32)> = Vec::with_capacity(req.notes.len());
     for edit in &req.notes {
         prepared.push(validate_note_edit(edit)?);
     }
@@ -1063,14 +1091,14 @@ pub async fn notes_view(rpc: &SeqRpc, req: &NotesReq) -> Result<SeqStateView, Se
     let mut calls: Vec<(&'static str, Value)> = Vec::with_capacity(req.notes.len() + 2);
     calls.push(("selectPattern", json!([pattern])));
     let mut add_replies: Vec<(usize, u32, u8)> = Vec::new();
-    for (edit, (velocity, duration)) in req.notes.iter().zip(prepared) {
+    for (edit, (velocity, duration, offset)) in req.notes.iter().zip(prepared) {
         if edit.remove {
             calls.push(("removeNote", json!([edit.step, edit.note])));
         } else {
             let index = calls.len();
             calls.push((
                 "addNote",
-                json!([edit.step, edit.note, velocity, duration, 0.0]),
+                json!([edit.step, edit.note, velocity, duration, offset]),
             ));
             add_replies.push((index, edit.step, edit.note));
         }
@@ -1505,23 +1533,28 @@ mod tests {
             note: 64,
             velocity: Some(90),
             duration: Some(4.0),
+            offset: Some(0.5),
             remove: false,
         };
-        assert_eq!(validate_note_edit(&ok).unwrap(), (90, 4.0));
+        assert_eq!(validate_note_edit(&ok).unwrap(), (90, 4.0, 0.5));
         let defaults = NoteEditReq {
             step: 0,
             note: 60,
             velocity: None,
             duration: None,
+            offset: None,
             remove: true,
         };
-        assert_eq!(validate_note_edit(&defaults).unwrap(), (100, 1.0));
+        assert_eq!(validate_note_edit(&defaults).unwrap(), (100, 1.0, 0.0));
         for bad in [
             NoteEditReq { note: 128, ..ok },
             NoteEditReq { velocity: Some(128), ..ok },
             NoteEditReq { duration: Some(0.0), ..ok },
             NoteEditReq { duration: Some(f32::NAN), ..ok },
             NoteEditReq { duration: Some(1025.0), ..ok },
+            NoteEditReq { offset: Some(-0.1), ..ok },
+            NoteEditReq { offset: Some(1.0), ..ok },
+            NoteEditReq { offset: Some(f32::NAN), ..ok },
         ] {
             assert!(matches!(
                 validate_note_edit(&bad),

@@ -262,6 +262,7 @@ export const RawSeqNote = Schema.Struct({
   note: Opt(Schema.Number),
   velocity: Opt(Schema.Number),
   duration: Opt(Schema.Number),
+  offset: Opt(Schema.Number),
 })
 export type RawSeqNote = typeof RawSeqNote.Type
 export const RawSeqDeck = Schema.Struct({
@@ -373,6 +374,7 @@ export const RawSeqRecordNote = Schema.Struct({
   note: Opt(Schema.Number),
   velocity: Opt(Schema.Number),
   duration: Opt(Schema.Number),
+  offset: Opt(Schema.Number),
 })
 export type RawSeqRecordNote = typeof RawSeqRecordNote.Type
 
@@ -796,12 +798,22 @@ export const normalizeMpkState = (raw: RawMpkState): MpkState => {
   }
 }
 
-export const normalizeSeqNote = (raw: RawSeqNote): SeqNote => ({
-  step: Math.max(0, Math.round(raw.step ?? 0)),
-  note: clampNote(raw.note ?? 0),
-  velocity: clamp(Math.round(raw.velocity ?? 100), 0, 127),
-  duration: typeof raw.duration === "number" && Number.isFinite(raw.duration) ? raw.duration : 1,
-})
+const normalizeNoteOffset = (raw: number | undefined): number => {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 0
+  const offset = Math.round(clamp(raw, 0, 0.999) * 1e6) / 1e6
+  return offset < 1e-4 ? 0 : offset
+}
+
+export const normalizeSeqNote = (raw: RawSeqNote): SeqNote => {
+  const offset = normalizeNoteOffset(raw.offset)
+  return {
+    step: Math.max(0, Math.round(raw.step ?? 0)),
+    note: clampNote(raw.note ?? 0),
+    velocity: clamp(Math.round(raw.velocity ?? 100), 0, 127),
+    duration: typeof raw.duration === "number" && Number.isFinite(raw.duration) ? raw.duration : 1,
+    ...(offset > 0 ? { offset } : {}),
+  }
+}
 
 export const normalizeSeqDeck = (raw: RawSeqDeck): SeqDeckState => ({
   chan: clamp(Math.round(raw.chan), 0, 15),
@@ -992,7 +1004,7 @@ export const normalizeSeqTimingReply = (raw: RawSeqTiming): NormalizedSeqTimingR
   timing: normalizeSeqTiming(raw),
 })
 
-const RECORD_QUANTIZE_CHOICES: ReadonlyArray<number> = [1, 2, 3, 4, 6, 8, 16]
+const RECORD_QUANTIZE_CHOICES: ReadonlyArray<number> = [0.25, 0.5, 1, 2, 3, 4, 6, 8, 16]
 
 const normalizeSeqRecordNotes = (
   raw: ReadonlyArray<RawSeqRecordNote> | undefined,
@@ -1015,12 +1027,14 @@ const normalizeSeqRecordNotes = (
     ) {
       continue
     }
+    const offset = normalizeNoteOffset(entry.offset)
     notes.push({
       chan: clamp(Math.round(chan), 0, 15),
       step: Math.max(0, Math.round(step)),
       note: clamp(Math.round(note), 0, 127),
       velocity: clamp(Math.round(velocity), 1, 127),
       duration: Math.max(0.001, Math.min(1024, Math.round(duration * 1000) / 1000)),
+      ...(offset > 0 ? { offset } : {}),
     })
     if (notes.length >= 4096) break
   }
@@ -1032,8 +1046,8 @@ export const normalizeSeqRecordStatus = (raw: RawSeqRecordReply): SeqRecordStatu
   const quantize =
     typeof quantizeRaw === "number" &&
     Number.isFinite(quantizeRaw) &&
-    RECORD_QUANTIZE_CHOICES.includes(Math.round(quantizeRaw))
-      ? Math.round(quantizeRaw)
+    RECORD_QUANTIZE_CHOICES.some((v) => Math.abs(v - quantizeRaw) < 1e-9)
+      ? quantizeRaw
       : 1
   const elapsedRaw = raw.elapsedSecs ?? raw.elapsed_secs
   const recordedRaw = raw.recorded

@@ -14,6 +14,7 @@ import {
   SEQ_ROLL_HINT,
   laneForDeck,
   noteCovering,
+  noteOffset,
   notesAt,
   noteSpan,
   seqArrangementStatusText,
@@ -56,9 +57,13 @@ const RECORD_COUNTIN_LABELS: Readonly<Record<number, string>> = {
   4: "4 bars",
 }
 const RECORD_QUANTIZE_LABELS: Readonly<Record<number, string>> = {
+  0.25: "¼ step",
+  0.5: "½ step",
   1: "step",
   2: "2 steps",
+  3: "3 steps",
   4: "beat",
+  6: "6 steps",
   8: "2 beats",
   16: "bar",
 }
@@ -303,10 +308,10 @@ const recordControls = (h: H, model: AppModel) => {
       .attrs({
         type: "button",
         title: recording
-          ? "stop recording (playback continues)"
+          ? "save recorded notes and stop recording (Space; playback continues)"
           : "record keys or MIDI into this scene, quantized to the selected grid (R)",
         "aria-label": recording
-          ? "stop recording (playback continues)"
+          ? "save recorded notes and stop recording (Space; playback continues)"
           : "record keys or MIDI into this scene, quantized to the selected grid (R)",
         "aria-pressed": `${recording}`,
       })
@@ -341,7 +346,10 @@ const recordControls = (h: H, model: AppModel) => {
       "grid ",
       h.select
         .id("seq-record-quantize")
-        .attrs({ title: "record quantize grid" })
+        .attrs({
+          title:
+            "record quantize grid (¼/½ step = 1/64 / 1/32 note at 4 steps/beat)",
+        })
         .value(quantizeText)
         .disabled(recording || pending)
         .on("change", ({ value }) => AppMessage.UpdatedSeqRecordQuantize({ value }))
@@ -881,6 +889,30 @@ const deckCells = (h: H, deck: Deck, cols: number, lane: SeqLane) => {
   return nodes
 }
 
+interface NoteCellVisual {
+  readonly offset: number
+  readonly fractional: boolean
+  readonly startPct: string
+  readonly endPct: string
+}
+
+const noteCellVisual = (
+  n: { readonly step: number; readonly duration: number; readonly offset?: number | undefined },
+  step: number,
+): NoteCellVisual => {
+  const offset = noteOffset(n)
+  const absStart = n.step + offset
+  const absEnd = absStart + Math.max(0, Number.isFinite(n.duration) ? n.duration : 1)
+  const localStart = Math.max(0, Math.min(1, absStart - step))
+  const localEnd = Math.max(localStart, Math.min(1, absEnd - step))
+  return {
+    offset,
+    fractional: localStart > 0.0001 || localEnd < 0.9999,
+    startPct: `${Math.round(localStart * 1000) / 10}%`,
+    endPct: `${Math.round(localEnd * 1000) / 10}%`,
+  }
+}
+
 export const seqNode = (h: H, model: AppModel) => {
   const compact = isCompactViewport(model.viewport)
   const ds = decksOf(model)
@@ -985,13 +1017,17 @@ export const seqNode = (h: H, model: AppModel) => {
         const previewCovering = previewLane === null ? null : noteCovering(previewLane, step, note)
         const preview = previewCovering !== null
         const previewTail = preview && previewCovering.step < step
+        const visualSource = previewCovering ?? covering
+        const visual = visualSource === null ? null : noteCellVisual(visualSource, step)
+        const coveringOffset = covering !== null ? noteOffset(covering) : 0
+        const offsetText = coveringOffset > 0 ? ` offset ${Math.round(coveringOffset * 100)}%` : ""
         const ariaLabel =
           covering !== null
-            ? `${deckTitle(focus)} step ${step + 1} note ${noteLabel(note)} ${start ? "start on" : "tail on"} velocity ${covering.velocity} duration ${covering.duration}`
+            ? `${deckTitle(focus)} step ${step + 1} note ${noteLabel(note)} ${start ? "start on" : "tail on"} velocity ${covering.velocity} duration ${covering.duration}${offsetText}`
             : `${deckTitle(focus)} step ${step + 1} note ${noteLabel(note)} off · new note velocity ${model.seq.rollVelocity} duration ${model.seq.rollDuration}`
         const title =
           covering !== null
-            ? `${noteLabel(note)} · step ${step + 1} · ${start ? "note" : `tail of step ${covering.step + 1}`} · velocity ${covering.velocity} · duration ${covering.duration}`
+            ? `${noteLabel(note)} · step ${step + 1} · ${start ? "note" : `tail of step ${covering.step + 1}`} · velocity ${covering.velocity} · duration ${covering.duration}${offsetText}`
             : `${noteLabel(note)} · step ${step + 1} · empty · paints velocity ${model.seq.rollVelocity}, duration ${model.seq.rollDuration}`
         nodes.push(
           h.button
@@ -999,6 +1035,7 @@ export const seqNode = (h: H, model: AppModel) => {
               "roll-cell",
               start && "on",
               tail && "tail",
+              visual?.fractional && "fractional",
               black && "black",
               step % 4 === 0 && "beat",
               selected && "selected",
@@ -1006,12 +1043,22 @@ export const seqNode = (h: H, model: AppModel) => {
               previewTail && "preview-tail",
               inRange(step) && "in-range",
             )
-            .style({ gridColumn: colFor(step), gridRow: row })
+            .style({
+              gridColumn: colFor(step),
+              gridRow: row,
+              ...(visual?.fractional
+                ? {
+                    "--note-start": visual.startPct,
+                    "--note-end": visual.endPct,
+                  }
+                : {}),
+            })
             .attrs({
               type: "button",
               "data-step": String(step),
               "data-note": String(note),
               "data-start": covering !== null ? String(covering.step) : undefined,
+              "data-offset": coveringOffset > 0 ? String(coveringOffset) : undefined,
               "aria-label": ariaLabel,
               "aria-pressed": `${covered}`,
               title,

@@ -1268,28 +1268,6 @@ describe("snapshots and ZS3", () => {
     expect(cancelled.snapshot).toMatchObject({ state: { pending: { _tag: "None" } } })
     const [overwriting, oc] = step(pending, AppMessage.ClickedSnapshotOverwriteConfirm())
     expect(oc).toEqual([{ _tag: "SaveSnapshot", name: "song.zss", overwrite: true }])
-    // Space in the snapshots panel saves: an empty name falls back to the
-    // current snapshot (asking for overwrite confirmation first), a typed new
-    // name saves immediately, and a second Space confirms overwrite.
-    const [spaceCurrent, spaceCurrentCmds] = step(m, AppMessage.ShortcutSaveSnapshot())
-    expect(spaceCurrentCmds).toEqual([])
-    expect(spaceCurrent.snapshot).toMatchObject({
-      _tag: "Open",
-      state: { saveName: "a.zss", pending: { _tag: "Overwrite", name: "a.zss" } },
-    })
-    const [spaceConfirm, spaceConfirmCmds] = step(spaceCurrent, AppMessage.ShortcutSaveSnapshot())
-    expect(spaceConfirmCmds).toEqual([{ _tag: "SaveSnapshot", name: "a.zss", overwrite: true }])
-    expect(spaceConfirm.snapshot).toMatchObject({ _tag: "Open", state: { busy: "saving", pending: { _tag: "None" } } })
-    const typedNew = step(m, AppMessage.UpdatedSnapshotSaveName({ value: "newspace" }))[0]
-    const [spaceSave, spaceSaveCmds] = step(typedNew, AppMessage.ShortcutSaveSnapshot())
-    expect(spaceSaveCmds).toEqual([{ _tag: "SaveSnapshot", name: "newspace.zss", overwrite: false }])
-    expect(spaceSave.snapshot).toMatchObject({ _tag: "Open", state: { busy: "saving", saveName: "newspace.zss" } })
-    const [busyNoop, busyCmds] = step(spaceSave, AppMessage.ShortcutSaveSnapshot())
-    expect(busyNoop).toBe(spaceSave)
-    expect(busyCmds).toEqual([])
-    const closedSnap = step(baseModel(), AppMessage.ShortcutSaveSnapshot())
-    expect(closedSnap[0]).toEqual(baseModel())
-    expect(closedSnap[1]).toEqual([])
     expect(overwriting.snapshot).toMatchObject({ state: { busy: "saving", pending: { _tag: "None" } } })
     // load confirm + restore
     const [loadingPrompt] = step(m, AppMessage.ClickedSnapshotLoad({ name: "song.zss" }))

@@ -1152,7 +1152,7 @@ def seq_state_view(sim: dict, phrase: int) -> dict:
         steps = int(lane.get("steps", DEFAULT_STEPS))
         notes = sorted(
             [deep(n) for n in lane.get("notes", [])],
-            key=lambda n: (n.get("step", 0), n.get("note", 0)),
+            key=lambda n: (n.get("step", 0), n.get("offset", 0.0), n.get("note", 0)),
         )
         play_state = int(lane.get("play_state", 0))
         play_position = 0.0
@@ -1387,6 +1387,14 @@ def seq_note(sim: dict, body: dict) -> dict:
     duration = float(duration)
     if not math.isfinite(duration) or not (0 < duration <= 1024):
         raise ApiError(400, f"duration {duration} out of range (0, 1024]")
+    offset = body.get("offset", 0.0)
+    if offset is None:
+        offset = 0.0
+    if isinstance(offset, bool) or not isinstance(offset, (int, float)):
+        raise ApiError(400, "offset must be a number")
+    offset = float(offset)
+    if not math.isfinite(offset) or not (0 <= offset < 1):
+        raise ApiError(400, f"offset {offset} out of range [0, 1)")
     remove = body.get("remove", False) is True
     lane = scene_lane(sim, phrase, chan)
     steps = int(lane.get("steps", DEFAULT_STEPS))
@@ -1408,7 +1416,13 @@ def seq_note(sim: dict, body: dict) -> dict:
             n for n in lane.get("notes", []) if not (n.get("step") == step and n.get("note") == note)
         ]
         lane["notes"].append(
-            {"step": step, "note": note, "velocity": velocity, "duration": duration}
+            {
+                "step": step,
+                "note": note,
+                "velocity": velocity,
+                "duration": duration,
+                "offset": offset,
+            }
         )
     touch(sim)
     return seq_state_view(sim, phrase)
@@ -1454,21 +1468,37 @@ def seq_notes(sim: dict, body: dict) -> dict:
         duration = float(duration)
         if not math.isfinite(duration) or not (0 < duration <= 1024):
             raise ApiError(400, f"duration {duration} out of range (0, 1024]")
+        offset = edit.get("offset", 0.0)
+        if offset is None:
+            offset = 0.0
+        if isinstance(offset, bool) or not isinstance(offset, (int, float)):
+            raise ApiError(400, "offset must be a number")
+        offset = float(offset)
+        if not math.isfinite(offset) or not (0 <= offset < 1):
+            raise ApiError(400, f"offset {offset} out of range [0, 1)")
         remove = edit.get("remove", False) is True
         if not remove and step >= steps:
             raise ApiError(
                 400, f"step {step} out of range: pattern {lane.get('pattern')} has {steps} steps"
             )
-        prepared.append((step, note, velocity, duration, remove))
+        prepared.append((step, note, velocity, duration, offset, remove))
     if not prepared:
         return seq_state_view(sim, phrase)
     lane.setdefault("undo", []).append(deep(lane.get("notes", [])))
     lane["redo"] = []
     notes = lane.get("notes", [])
-    for step, note, velocity, duration, remove in prepared:
+    for step, note, velocity, duration, offset, remove in prepared:
         notes = [n for n in notes if not (n.get("step") == step and n.get("note") == note)]
         if not remove:
-            notes.append({"step": step, "note": note, "velocity": velocity, "duration": duration})
+            notes.append(
+                {
+                    "step": step,
+                    "note": note,
+                    "velocity": velocity,
+                    "duration": duration,
+                    "offset": offset,
+                }
+            )
     lane["notes"] = notes
     touch(sim)
     return seq_state_view(sim, phrase)
@@ -1591,20 +1621,29 @@ def seq_set_timing(sim: dict, body: dict) -> dict:
     return seq_timing(sim)
 
 
-def quantize_note(raw_start: float, raw_end: float, quantize: int, lane_steps: int) -> tuple[int, float]:
-    """Mirror seq_record.rs: snap start/end to the grid, wrap start, min one grid unit."""
+def quantize_note(
+    raw_start: float, raw_end: float, quantize: float, lane_steps: int
+) -> tuple[int, float, float]:
+    """Mirror seq_record.rs: snap start/end to the grid, wrap start into step+offset."""
     lane = max(1, int(lane_steps))
-    grid = max(1, int(quantize))
+    grid = min(float(quantize), float(lane)) if math.isfinite(quantize) and quantize > 0 else min(1.0, float(lane))
     start = raw_start if math.isfinite(raw_start) and raw_start > 0 else 0.0
     end = raw_end if math.isfinite(raw_end) and raw_end > start else start
     start_units = int(start / grid + 0.5)
     end_units = int(end / grid + 0.5)
     if end_units <= start_units:
         end_units = start_units + 1
-    step = (start_units * grid) % lane
-    unit = min(grid, lane)
-    span = max(min((end_units - start_units) * grid, lane), unit)
-    return step, float(span)
+    wrapped = (start_units * grid) % lane
+    step = int(math.floor(wrapped))
+    offset = wrapped - step
+    if offset < 1e-4:
+        offset = 0.0
+    elif offset > 0.9999:
+        step = (step + 1) % lane
+        offset = 0.0
+    unit = min(grid, float(lane))
+    span = max(min((end_units - start_units) * grid, float(lane)), unit)
+    return step, round(offset, 6), round(float(span), 6)
 
 
 def record_step_secs(sim: dict) -> float:
@@ -1641,8 +1680,8 @@ def record_complete_note(sim: dict, rec: dict, chan: int, note: int, held: dict,
     steps = int(lane.get("steps", DEFAULT_STEPS) or DEFAULT_STEPS)
     step_secs = record_step_secs(sim)
     start = float(held.get("started", 0.0))
-    step, duration = quantize_note(
-        start / step_secs, max(elapsed, start) / step_secs, int(rec["quantize"]), steps
+    step, offset, duration = quantize_note(
+        start / step_secs, max(elapsed, start) / step_secs, float(rec["quantize"]), steps
     )
     rec.setdefault("notes", []).append(
         {
@@ -1651,6 +1690,7 @@ def record_complete_note(sim: dict, rec: dict, chan: int, note: int, held: dict,
             "note": int(note),
             "velocity": int(max(1, min(127, int(held.get("velocity", 100))))),
             "duration": float(duration),
+            "offset": float(offset),
         }
     )
     rec["recorded"] = len(rec["notes"])
@@ -1677,10 +1717,10 @@ def record_preview_notes(sim: dict, rec: dict) -> list[dict]:
         lane = scene_lane(sim, phrase, chan)
         steps = int(lane.get("steps", DEFAULT_STEPS) or DEFAULT_STEPS)
         start = float(held.get("started", 0.0))
-        step, duration = quantize_note(
+        step, offset, duration = quantize_note(
             start / step_secs,
             max(elapsed, start) / step_secs,
-            int(rec["quantize"]),
+            float(rec["quantize"]),
             steps,
         )
         notes.append(
@@ -1690,6 +1730,7 @@ def record_preview_notes(sim: dict, rec: dict) -> list[dict]:
                 "note": int(note),
                 "velocity": int(max(1, min(127, int(held.get("velocity", 100))))),
                 "duration": float(duration),
+                "offset": float(offset),
             }
         )
     by_key = {}
@@ -1707,7 +1748,7 @@ def record_status(sim: dict) -> dict:
         "phrase": int(rec["phrase"]),
         "chan": rec["chan"],
         "countIn": int(rec["countIn"]),
-        "quantize": int(rec["quantize"]),
+        "quantize": float(rec["quantize"]),
         "replace": bool(rec["replace"]),
         "recorded": int(rec["recorded"]),
         "elapsedSecs": float(elapsed),
@@ -1797,6 +1838,14 @@ def parse_client_notes_sim(raw, default_chan: int | None = None) -> list[dict]:
         duration = float(duration)
         if not math.isfinite(duration) or not (0 < duration <= 1024):
             raise ApiError(400, f"note duration {duration} out of range (0, 1024]")
+        offset = entry.get("offset", 0.0)
+        if offset is None:
+            offset = 0.0
+        if isinstance(offset, bool) or not isinstance(offset, (int, float)):
+            raise ApiError(400, "note offset must be a number")
+        offset = float(offset)
+        if not math.isfinite(offset) or not (0 <= offset < 1):
+            raise ApiError(400, f"note offset {offset} out of range [0, 1)")
         out.append(
             {
                 "chan": int(chan),
@@ -1804,6 +1853,7 @@ def parse_client_notes_sim(raw, default_chan: int | None = None) -> list[dict]:
                 "note": int(note),
                 "velocity": velocity,
                 "duration": duration,
+                "offset": offset,
             }
         )
     return out
@@ -1827,8 +1877,16 @@ def seq_record(sim: dict, body: dict) -> dict:
         if isinstance(count_in, bool) or not isinstance(count_in, int) or not (0 <= count_in <= 4):
             raise ApiError(400, "countIn must be 0..4")
         quantize = body.get("quantize", 1)
-        if isinstance(quantize, bool) or not isinstance(quantize, int) or quantize not in (1, 2, 3, 4, 6, 8, 16):
-            raise ApiError(400, "quantize must be one of 1,2,3,4,6,8,16")
+        if quantize is None:
+            quantize = 1
+        if (
+            isinstance(quantize, bool)
+            or not isinstance(quantize, (int, float))
+            or not math.isfinite(float(quantize))
+            or not any(abs(float(quantize) - v) < 1e-9 for v in (0.25, 0.5, 1, 2, 3, 4, 6, 8, 16))
+        ):
+            raise ApiError(400, "quantize must be one of 0.25,0.5,1,2,3,4,6,8,16")
+        quantize = float(quantize)
         replace = body.get("replace", False) is True
         client_capture = body.get("clientCapture", False) is True
         play_scene(sim, phrase)
@@ -1868,7 +1926,8 @@ def seq_record(sim: dict, body: dict) -> dict:
             lane = scene_lane(sim, phrase, int(note["chan"]))
             steps = max(1, int(lane.get("steps", DEFAULT_STEPS) or DEFAULT_STEPS))
             note["step"] = int(note["step"]) % steps
-            note["duration"] = float(max(1.0, min(float(steps), float(note["duration"]))))
+            note["duration"] = float(max(0.001, min(float(steps), float(note["duration"]))))
+            note["offset"] = float(max(0.0, min(0.999, float(note.get("offset", 0.0)))))
             rec.setdefault("notes", []).append(note)
         by_key = {}
         for note in rec.get("notes", []):
@@ -1893,9 +1952,12 @@ def seq_record(sim: dict, body: dict) -> dict:
                             "note": int(note["note"]),
                             "velocity": int(note["velocity"]),
                             "duration": float(note["duration"]),
+                            "offset": float(note.get("offset", 0.0)),
                         }
                     )
-                existing.sort(key=lambda n: (n.get("step", 0), n.get("note", 0)))
+                existing.sort(
+                    key=lambda n: (n.get("step", 0), n.get("offset", 0.0), n.get("note", 0))
+                )
                 lane["notes"] = existing
             touch(sim)
         rec["recording"] = False

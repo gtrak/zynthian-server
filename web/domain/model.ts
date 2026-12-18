@@ -496,6 +496,8 @@ export const SeqNote = Schema.Struct({
   note: Schema.Int,
   velocity: Schema.Int,
   duration: Schema.Number,
+  /** Sub-step start offset in [0, 1] (fraction of an engine step). */
+  offset: Schema.optional(Schema.Number),
 })
 export type SeqNote = typeof SeqNote.Type
 
@@ -647,6 +649,7 @@ export const SeqRecordNote = Schema.Struct({
   note: Schema.Int,
   velocity: Schema.Int,
   duration: Schema.Number,
+  offset: Schema.optional(Schema.Number),
 })
 export type SeqRecordNote = typeof SeqRecordNote.Type
 
@@ -656,7 +659,7 @@ export const SeqRecordStatus = Schema.Struct({
   phrase: Schema.Int,
   chan: Schema.NullOr(Schema.Int),
   countIn: Schema.Int,
-  quantize: Schema.Int,
+  quantize: Schema.Number,
   replace: Schema.Boolean,
   recorded: Schema.Int,
   elapsedSecs: Schema.Number,
@@ -684,6 +687,7 @@ export const SeqClientHeldNote = Schema.Struct({
   velocity: Schema.Int,
   rawStart: Schema.Number,
   step: Schema.Int,
+  offset: Schema.Number,
   duration: Schema.Number,
   startedAtMs: Schema.Number,
 })
@@ -695,7 +699,7 @@ export const SeqRecordState = Schema.Struct({
   phrase: Schema.Int,
   chan: Schema.NullOr(Schema.Int),
   countIn: Schema.Int,
-  quantize: Schema.Int,
+  quantize: Schema.Number,
   replace: Schema.Boolean,
   recorded: Schema.Int,
   elapsedSecs: Schema.Number,

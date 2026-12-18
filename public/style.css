@@ -514,6 +514,27 @@ body[data-mtab="seq"] #seq {
   opacity: 1;
 }
 .roll-cell.preview-tail { background: #4a3528; }
+/* Sub-step notes: gradient starts/ends inside the cell at the fractional offset. */
+.roll-cell.on.fractional, .roll-cell.preview.fractional {
+  background: linear-gradient(
+    to right,
+    transparent 0 var(--note-start, 0%),
+    var(--note-fill, var(--accent)) var(--note-start, 0%) var(--note-end, 100%),
+    transparent var(--note-end, 100%) 100%
+  );
+}
+.roll-cell.preview.fractional { --note-fill: #33251c; }
+.roll-cell.tail.fractional, .roll-cell.preview-tail.fractional {
+  background: linear-gradient(
+    to right,
+    transparent 0 var(--note-start, 0%),
+    var(--note-fill, #234b48) var(--note-start, 0%) var(--note-end, 100%),
+    transparent var(--note-end, 100%) 100%
+  );
+}
+.roll-cell.tail.black.fractional { --note-fill: #1d403d; }
+.roll-cell.selected.tail.fractional { --note-fill: #2d6662; }
+.roll-cell.preview-tail.fractional { --note-fill: #4a3528; }
 .seq-grid.roll.select .roll-cell { cursor: default; }
 .seq-grid.roll.erase .roll-cell, .seq-grid.roll.erase .roll-resize { cursor: crosshair; }
 .roll-cell.in-range:not(.on):not(.tail) { background: #16242d; }

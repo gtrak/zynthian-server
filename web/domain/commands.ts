@@ -62,6 +62,7 @@ export const SeqNoteEdit = Schema.Struct({
   note: Schema.Int,
   velocity: Schema.optional(Schema.Int),
   duration: Schema.optional(Schema.Number),
+  offset: Schema.optional(Schema.Number),
   remove: Schema.optional(Schema.Boolean),
 })
 export type SeqNoteEdit = typeof SeqNoteEdit.Type
@@ -231,7 +232,7 @@ export const CoreCmd = UiSchema.TaggedEnum({
     phrase: Schema.Int,
     chan: Schema.NullOr(Schema.Int),
     countIn: Schema.Int,
-    quantize: Schema.Int,
+    quantize: Schema.Number,
     replace: Schema.Boolean,
     clientCapture: Schema.optional(Schema.Boolean),
   },

@@ -69,11 +69,11 @@ export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage |
     if (rollActive(model) && rollHasSelection(model)) return AppMessage.ClickedSeqRollClearSelection()
     return undefined
   }
-  // Space saves while the snapshots panel/page is open; otherwise it is the
-  // FL Studio transport binding (Ctrl+H stops sound/panic).
+  // Space saves the active take while recording; otherwise it is the FL
+  // Studio transport binding (Ctrl+H stops sound/panic).
   if (p.code === "Space") {
     if (p.repeat) return undefined
-    if (model.snapshot._tag !== "Closed") return AppMessage.ShortcutSaveSnapshot()
+    if (model.seq.record.recording) return AppMessage.ClickedSeqRecord()
     return AppMessage.ShortcutToggleSeqPlay()
   }
   if (mod && k === "h") {

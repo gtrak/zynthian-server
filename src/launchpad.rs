@@ -1194,6 +1194,7 @@ impl LpInner {
                     note,
                     velocity: None,
                     duration: None,
+                    offset: None,
                     remove: true,
                     phrase: 0,
                 };
@@ -1207,6 +1208,7 @@ impl LpInner {
                 note,
                 velocity: Some(100),
                 duration: Some(1.0),
+                offset: None,
                 remove: false,
                 phrase: 0,
             };
@@ -1233,6 +1235,7 @@ impl LpInner {
             note,
             velocity: if exists { None } else { Some(100) },
             duration: if exists { None } else { Some(1.0) },
+            offset: None,
             remove: exists,
             phrase: 0,
         };
@@ -1257,6 +1260,7 @@ impl LpInner {
             note,
             velocity: Some(100),
             duration: Some(1.0),
+            offset: None,
             remove: false,
             phrase: 0,
         };

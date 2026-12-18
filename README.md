@@ -45,7 +45,7 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 * **Hardware MIDI keyboards** play the focused deck, with per-device routing rules
   supporting multiple note **zones/layers** (split or overlap ranges onto different
   decks/channels, route changes stop old notes safely).
-* **Panic** (button or Ctrl+H) sends all-notes-off/all-sound-off on every channel (`Space` starts/stops sequencer playback; in the Snapshots panel it saves).
+* **Panic** (button or Ctrl+H) sends all-notes-off/all-sound-off on every channel (`Space` starts/stops sequencer playback; while recording, Space saves the take).
 
 ### Shape the sound
 
@@ -57,8 +57,7 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   preset `‹ ›` steppers, and two-step clear confirmation is consistent across layouts.
 * **Mixer** controls every deck's level, balance, mute and solo.
 * **Snapshots and ZS3** list, save, load and step through set-list states without
-  leaving the UI. Full snapshots include the sequencer state (Space saves while
-  the snapshots panel/page is open).
+  leaving the UI. Full snapshots include the sequencer state.
 * **Preset favourites & recents** persisted server-side (`webui-favorites.json`) with
   star toggles, a favourites filter, overlay search and quick-recall lists on desktop
   and phone, plus confirmed FX removal and bypass indicators in the rack.
@@ -100,6 +99,9 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   output-device picker where the browser supports it. When the monitor is on, the
   sequencer playhead and recorded key timestamps compensate for its stable output
   latency (jitter target + base + device latency).
+* **Finer recording quantization**: the record grid offers ¼-step (1/64) and
+  ½-step (1/32) choices alongside whole-step grids, using engine note offsets;
+  Space while recording saves the take.
 * **Built-in VNC** (`/ws/vnc`) proxies the real Zynthian UI into a canvas, with pointer
   and keyboard input — an escape hatch for Zynthian screens this app doesn't wrap.
 * **Fullscreen**, **mobile layout** (one function per screen, top tabs, hash routing,
