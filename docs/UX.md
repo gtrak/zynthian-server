@@ -183,11 +183,16 @@ bar on desktop; More → Screen on compact screens).
 
 Keyboard: `a w s e d f t g y h u j k o l p` play chromatic notes on the
 focused deck (there are no `c`/`v` velocity keys) · `z`/`x` octave down/up ·
-`Space` panic · `Escape` closes the active sheet/modal overlay (decks,
-health, setlist, Launchpad help, preset/engine/device browsers, mixer,
-snapshots, and the sequencer's scene rename/remove dialogs) · `m` toggles
-notes/piano-roll pad mode only while the pads surface is active · Enter /
-Escape save or cancel inline rename inputs. Deck focus, preset stepping,
+**`Space` play/stop** (FL Studio transport binding; ignored while typing) ·
+**`Ctrl+H` panic** (all notes off) · `Escape` closes the active sheet/modal
+overlay (decks, health, setlist, Launchpad help, preset/engine/device
+browsers, mixer, snapshots, and the sequencer's scene rename/remove dialogs),
+then clears a roll selection · `m` toggles notes/piano-roll pad mode only
+while the pads surface is active · Enter / Escape save or cancel inline
+rename inputs. In the Roll view: `Ctrl`+drag marquee, `Ctrl`+click / Shift
+add or remove notes, `Ctrl+A` select all, `Ctrl+D` deselect, `Ctrl+C`/`X`/`V`
+copy/cut/paste, `Ctrl+B` duplicate right, `Del` delete selection, arrow keys
+nudge, `Ctrl+Up/Down` transpose an octave. Deck focus, preset stepping,
 mixer, snapshots, VNC and rack pages are controlled by their buttons and
 on-screen controls (or the Launchpad); `Tab` keeps normal browser focus
 navigation and `f` is the piano key F, not an FX shortcut.
@@ -385,7 +390,7 @@ The same state and components back both presentations.
 |---|---|---|
 | **Play** | Make sound with the focused deck | Full-height canvas surface; `keys │ pads` toggle; contextual strip (pads: Launchpad mode/scale/page and an explicit "Launchpad plays: *deck*" label since the hardware armed deck is independent of web focus; keys: octave ±). No rack, deck rail, mixer or sequencer; follow-focus lives in More → Devices. |
 | **Sound** | Shape the focused deck's sound | Sub-tabs `Presets │ Params │ FX`. **Presets:** bank/search/list, one-tap load & audition, change-instrument picker, preset ‹ ›. **Params:** full-height knob grid for the selected processor with Main/Env/All pages and large values. **FX:** synth + FX slots for the focused deck (bypass state shown), add effect (searchable Audio Effect catalog), remove with confirm; tap a slot to edit its params. |
-| **Seq** | Operate and edit the pattern | Header: play/stop, BPM, length, Clear (confirm; clears the focused deck in Roll, the whole pattern in Steps). `Steps │ Roll` sub-tabs: steps grid with deck rows and playhead; piano roll for the focused deck with octave/range controls, new-note velocity and gate, and drag paint/erase. Transport persists across tabs. |
+| **Seq** | Operate and edit the pattern | Header: play/stop, BPM, length, Clear (confirm; clears the focused deck in Roll, the whole pattern in Steps). `Steps │ Roll` sub-tabs: steps grid with deck rows and playhead; FL-style piano roll for the focused deck with draw/select tools, drag-move / edge-resize notes, marquee and ruler-range selection, copy/cut/paste/duplicate/delete, octave/range controls, new-note velocity and gate. Transport persists across tabs. |
 | **Mix** | Balance the decks | One channel strip per deck in a horizontal snap-scrolling carousel (peek of next): tall fader, pan, mute, solo, level readout, name/instrument. Double-tap fader resets. |
 | **More** | Orchestration / secondary pages | Push-list of full-screen pages with a back button: **Snapshots & ZS3**, **Screen (VNC)**, **Devices & routing**, **About/status**. |
 
@@ -406,30 +411,52 @@ Switching view or scene, or leaving the Seq workspace, resets the armed state.
 ### Sequencer piano roll
 
 The Roll view edits the focused deck as a grid of pitch rows × step columns
-with playhead and beat lines:
+with a time ruler, playhead and beat lines. Its interaction model is adapted
+from FL Studio's Piano roll — see `docs/piano-roll-ux.md` for the source
+reference and the exact mapping/adaptations.
 
-- **Drag to paint / erase.** Pointer-down on an empty cell paints a note using
+- **Draw tool (default).** Pointer-down on an empty cell paints a note using
 the current velocity and gate defaults; dragging across further empty cells
-paints a run. Pointer-down on a note (or any cell covered by its duration
-tail) switches the gesture to erase and removes the owning note from its start
-step; dragging across tails erases their owners. Drag edits are idempotent (no
-duplicate notes and no overlapping tails on the same pitch) and queue in
-order, so undo/redo applies to them like any other note edit. Release,
-pointer-cancel, window blur, view change or scene change ends the gesture.
-Roll cells use `touch-action: none`, so touch drags paint rather than scroll;
-scroll the grid from its key column or edges. Cells remain buttons:
-Enter/Space toggles the cell, and pressing a tail cell erases the owning note at
-its start step.
+paints a run (idempotent, no duplicate/overlapping starts). A plain click/tap
+on an existing note (or its tail) toggles it off (drag-out-and-back still
+counts as a drag). Dragging a note body **translates** it (or the current
+selection when the dragged note is in it); dragging a note's right-edge
+**resize handle** changes its length (and the rest of the selection by the
+same delta). Moves and resizes clamp to the lane and MIDI 0–127, preview
+locally while dragging, and commit one atomic `POST /api/seq/notes` batch on
+release so undo restores the whole drag.
+- **Select tool / marquee.** Switch to `select` (touch-friendly) or hold
+Ctrl and drag in Draw to make a marquee; notes whose pitch is inside and
+whose span overlaps the rectangle are selected. A plain click on a note in
+Select mode selects it; Ctrl/Shift+click a note adds/removes it in either
+tool. Right-click a note deletes it (or the selection if it is selected);
+right-click empty space deselects. Toolbar `all` / `none` /
+`copy` / `cut` / `paste` / `dup` / `delete` mirror the keyboard shortcuts
+`Ctrl+A`, `Ctrl+D`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+B`, `Del`; arrow keys
+nudge the selection one step/semitone and `Ctrl+Up/Down` transposes an octave.
+- **Time ruler & clipboard.** Drag across the ruler to select an inclusive
+step range; notes overlapping it are selected. Paste anchors the clipboard's
+earliest step at the range start (or the playhead when no range is set);
+Duplicate shifts the selection (or whole lane) right by the range width, or
+by the selection span without a range.
+- **Transport.** `Space` starts/stops the sequencer transport (`Ctrl+H` is
+panic); roll cells keep `Enter` to toggle the cell. Release, pointer-cancel,
+window blur, view change or scene change ends/cancels a gesture and clears
+selection/time range (the clipboard survives scene changes). Roll cells use
+`touch-action: none`, so touch drags edit rather than scroll; scroll the grid
+from its key column or edges.
 - **Velocity and note length defaults.** The roll header's `vel` input
 (1–127, default 100) and `gate` select (1, 2, 4, 8, or 16 steps, default 1)
 set the velocity and duration for newly painted notes. Both values persist in
 browser prefs (`seqRollVelocity`, `seqRollDuration`); notes already on the
 engine keep their own server metadata (velocity and duration).
-- **Sustain tails.** A note start cell shows as `on`; cells covered by its
-duration render as a dimmer `tail` with the owning start step in
-`data-start`. Each cell's title/aria-label reports the note name, step,
-velocity and duration (or that it is empty and which defaults a paint would
-use).
+- **Sustain bars & selection.** A note start cell shows as `on`; cells covered
+by its duration render as `tail` with the owning start step in `data-start`;
+selected notes add `selected` and the ruler/marquee (`roll-ruler-cell`,
+`roll-marquee`) shows range and marquee state. Each cell's title/aria-label
+reports the note name, step, velocity and duration (or that it is empty and
+which defaults a paint would use). Resize handles expose
+`data-resize-step`/`data-resize-note`.
 - **Pitch window.** `− oct` / `+ oct` shift the persisted `octave` preference
 (shared with the Play keyboard), moving the visible pitch window low–high
 range (e.g. `C2–C5`, shown in `#seq-roll-range`). The same controls are present

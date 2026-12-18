@@ -382,6 +382,43 @@ test("sequencer temp scene notes, metadata, undo/redo and lane clear are live-sa
         .notes.some((n: any) => n.step === 1 && n.note === 64),
     ).toBe(true)
 
+    // Atomic batch note edits: add two notes, then move/resize them in one
+    // /api/seq/notes call that undoes as a single snapshot.
+    view = await H.postJson<any>("/api/seq/notes", {
+      phrase: temp.index,
+      chan,
+      notes: [
+        { step: 4, note: 60, velocity: 90, duration: 4 },
+        { step: 6, note: 67, velocity: 80, duration: 1 },
+      ],
+    })
+    let batchLane = view.decks.find((d: any) => d.chan === chan)
+    expect(batchLane.notes.some((n: any) => n.step === 4 && n.note === 60 && Number(n.duration) === 4)).toBe(true)
+    expect(batchLane.notes.some((n: any) => n.step === 6 && n.note === 67)).toBe(true)
+
+    view = await H.postJson<any>("/api/seq/notes", {
+      phrase: temp.index,
+      chan,
+      notes: [
+        { step: 4, note: 60, remove: true },
+        { step: 6, note: 67, remove: true },
+        { step: 5, note: 60, velocity: 90, duration: 2 },
+        { step: 8, note: 67, velocity: 80, duration: 1 },
+      ],
+    })
+    batchLane = view.decks.find((d: any) => d.chan === chan)
+    expect(batchLane.notes.some((n: any) => n.step === 5 && n.note === 60 && Number(n.duration) === 2)).toBe(true)
+    expect(batchLane.notes.some((n: any) => n.step === 8 && n.note === 67)).toBe(true)
+    expect(batchLane.notes.some((n: any) => n.step === 4 || n.step === 6)).toBe(false)
+
+    const undoBatch = await H.postJson<any>("/api/seq/undo", { phrase: temp.index, chan })
+    expect(undoBatch.ok).toBe(true)
+    expect(undoBatch.changed).toBe(true)
+    const undoneLane = undoBatch.view.decks.find((d: any) => d.chan === chan)
+    expect(undoneLane.notes.some((n: any) => n.step === 4 && n.note === 60 && Number(n.duration) === 4)).toBe(true)
+    expect(undoneLane.notes.some((n: any) => n.step === 6 && n.note === 67)).toBe(true)
+    expect(undoneLane.notes.some((n: any) => n.step === 5 || n.step === 8)).toBe(false)
+
     // Clear only the requested lane; a note on another deck's lane survives.
     if (secondChan !== null) {
       await H.postJson<any>("/api/seq/note", {

@@ -28,11 +28,31 @@ export interface KeyDownPayload {
   readonly code: string
   readonly editable: boolean
   readonly repeat: boolean
+  readonly shift?: boolean
+  readonly ctrl?: boolean
+  readonly alt?: boolean
+  readonly meta?: boolean
+}
+
+/** Route hash without assuming a complete model in unit tests. */
+const hashOf = (model: AppModel): string => {
+  const loc = (model as { readonly location?: { readonly hash?: string } }).location
+  return loc?.hash ?? ""
+}
+
+const rollActive = (model: AppModel): boolean =>
+  model.seqView === "roll" && hashOf(model).startsWith("#/seq")
+
+const rollHasSelection = (model: AppModel): boolean => {
+  const seq = (model as { readonly seq?: { readonly rollSelection?: ReadonlyArray<unknown>; readonly rollTimeRange?: unknown } }).seq
+  if (seq === undefined) return false
+  return (seq.rollSelection?.length ?? 0) > 0 || (seq.rollTimeRange ?? null) !== null
 }
 
 export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage | undefined => {
   if (p.editable) return undefined
   const k = p.key.toLowerCase()
+  const mod = p.ctrl === true || p.meta === true
   if (k === "escape") {
     if (model.sheet._tag !== "Closed") return AppMessage.ShortcutCloseSheet()
     if (model.browserOverlay._tag !== "Closed") return AppMessage.ClickedCloseBrowserOverlay()
@@ -42,18 +62,41 @@ export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage |
     if (model.setlistOpen) return AppMessage.ClickedCloseSetlist()
     if (model.seqSceneDialog._tag === "Rename") return AppMessage.ClickedSeqSceneRenameCancel()
     if (model.seqSceneDialog._tag === "ConfirmRemove") return AppMessage.ClickedSeqSceneRemoveCancel()
+    if (rollActive(model) && rollHasSelection(model)) return AppMessage.ClickedSeqRollClearSelection()
     return undefined
   }
+  // FL Studio transport: Space starts/stops playback, Ctrl+H stops sound (panic).
   if (p.code === "Space") {
-    return AppMessage.ShortcutPanic()
+    return p.repeat ? undefined : AppMessage.ShortcutToggleSeqPlay()
+  }
+  if (mod && k === "h") {
+    return p.repeat ? undefined : AppMessage.ShortcutPanic()
+  }
+  if (rollActive(model)) {
+    if (mod && k === "a") return AppMessage.ClickedSeqRollSelectAll()
+    if (mod && k === "d") return AppMessage.ClickedSeqRollClearSelection()
+    if (mod && k === "c") return AppMessage.ClickedSeqRollCopy()
+    if (mod && k === "x") return AppMessage.ClickedSeqRollCut()
+    if (mod && k === "v") return AppMessage.ClickedSeqRollPaste()
+    if (mod && k === "b") return AppMessage.ClickedSeqRollDuplicate()
+    if ((k === "delete" || k === "backspace") && rollHasSelection(model)) {
+      return AppMessage.ClickedSeqRollDelete()
+    }
+    if (rollHasSelection(model)) {
+      if (k === "arrowleft" && !mod) return AppMessage.SeqRollNudge({ dStep: -1, dNote: 0 })
+      if (k === "arrowright" && !mod) return AppMessage.SeqRollNudge({ dStep: 1, dNote: 0 })
+      if (k === "arrowup") return AppMessage.SeqRollNudge({ dStep: 0, dNote: mod ? 12 : 1 })
+      if (k === "arrowdown") return AppMessage.SeqRollNudge({ dStep: 0, dNote: mod ? -12 : -1 })
+    }
   }
   if (k === "m" && model.surface === "pads" && !p.repeat) {
     return AppMessage.ShortcutTogglePadMode()
   }
-  if (k === "z") return AppMessage.ShortcutOctaveShift({ delta: -12 })
-  if (k === "x") return AppMessage.ShortcutOctaveShift({ delta: 12 })
+  if (!mod && k === "z") return AppMessage.ShortcutOctaveShift({ delta: -12 })
+  if (!mod && k === "x") return AppMessage.ShortcutOctaveShift({ delta: 12 })
   const semitone = KEY_SEMITONES[k]
   if (semitone !== undefined) {
+    if (mod) return undefined
     if (p.repeat) return undefined
     if (model.keyboard.heldKeys.includes(k)) return undefined
     return AppMessage.ShortcutKeyDown({ key: k, semitone })

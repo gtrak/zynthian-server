@@ -1696,6 +1696,12 @@ async fn api_seq_note(cx: &Cx, Json(req): Json<seq_api::NoteReq>) -> Result<Json
     Ok(seq_api::reply(seq_api::note(&state.seq, &req).await))
 }
 
+#[route(POST "/api/seq/notes")]
+async fn api_seq_notes(cx: &Cx, Json(req): Json<seq_api::NotesReq>) -> Result<JsonReply> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(seq_api::reply(seq_api::notes(&state.seq, &req).await))
+}
+
 #[route(POST "/api/seq/clear")]
 async fn api_seq_clear(cx: &Cx, Json(req): Json<seq_api::ClearReq>) -> Result<JsonReply> {
     let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();

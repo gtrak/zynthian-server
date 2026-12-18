@@ -542,6 +542,7 @@ frozen at the stop time.
 | `POST /api/seq/tempo` | `{"bpm": 10..<500}` | `SeqStateView` (phrase 0) |
 | `POST /api/seq/transport` | `{"action":"start"\|"stop"\|"toggle"}` | `SeqStateView` (phrase 0) |
 | `POST /api/seq/note` | `{"chan":0..15,"step":u32,"note":0..127,"velocity"?:0..127,"duration"?:(0,1024],"remove"?:bool,"phrase"?:u8}` | `SeqStateView` for `phrase` (default 0) |
+| `POST /api/seq/notes` | `{"chan":0..15,"phrase"?:u8,"notes":[{"step":u32,"note":0..127,"velocity"?:0..127,"duration"?:(0,1024],"remove"?:bool},...]}` (max 1024 edits) | `SeqStateView` for `phrase` (default 0); one undo snapshot for the whole batch |
 | `POST /api/seq/clear` | `{"chan"?:u8,"phrase"?:u8}` | `SeqStateView` for `phrase` (default 0) |
 | `POST /api/seq/length` | `{"chan":u8,"steps":1..4096,"phrase"?:u8}` | `SeqStateView` for `phrase` (default 0) |
 | `GET /api/seq/scenes` | — | `{"ok":true,"scenes":[SeqSceneView...],"active":u8}` |
@@ -658,11 +659,13 @@ channels and calls `transportStop(TRANSPORT_CLIENT_WEBUI)`.  Returns
 * **Engine finding:** libzynseq's undo history is per pattern and edits
   (`addNote`/`removeNote`/`clearPattern`) do **not** snapshot automatically.
   The web API therefore calls `savePatternSnapshot()` immediately after every
-  `note` add/remove and `clear` mutation (same selected pattern, same ordered
-  batch); `/api/seq/undo` and `/redo` themselves only move the snapshot
-  position.  `length` resets the pattern's undo history
-  (`resetPatternSnapshots`) after changing beats, matching the native pattern
-  editor.
+  `note` add/remove, `notes` batch and `clear` mutation (same selected pattern,
+  same ordered batch); `/api/seq/undo` and `/redo` themselves only move the
+  snapshot position.  `/api/seq/notes` applies its ordered removals/adds over
+  one `selectPattern` batch and snapshots once at the end, so a selection
+  move/resize, paste, duplicate, cut or delete undoes atomically.  `length`
+  resets the pattern's undo history (`resetPatternSnapshots`) after changing
+  beats, matching the native pattern editor.
 * Returns `{"ok":true,"changed":<bool from engine>,"view":SeqStateView}` for
   `phrase`.
 

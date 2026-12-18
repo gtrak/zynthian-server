@@ -5,7 +5,7 @@ import { makeLpSet, type CoreCmd } from "../domain/commands.js"
 import { update } from "../core/update.js"
 import { keyDownMessage } from "../core/shortcuts.js"
 import { decksOf } from "../core/decks.js"
-import { laneOr } from "../core/sequencer.js"
+import { applySeqState, laneOr, seqLaneNotes } from "../core/sequencer.js"
 import { hitSurface, padCenter, padGeom, topCenter } from "../core/canvas.js"
 import { mtabOfModel } from "../core/selectors.js"
 import { baseModel, bootstrappedMsg, deck, seqScenesFixture, seqStateFixture } from "./fixtures.js"
@@ -744,7 +744,7 @@ describe("sequencer roll editor (issue 024)", () => {
       },
     ])
     expect(started.seq.pending).toBe(1)
-    expect(started.seq.rollDrag).toEqual({ deckId: 2, pointerId: 5, mode: "paint" })
+    expect(started.seq.rollDrag).toEqual({ _tag: "Paint", deckId: 2, pointerId: 5 })
 
     // Same cell, covered tail, wrong pointer or wrong deck: no request, no pending change.
     expect(
@@ -780,22 +780,10 @@ describe("sequencer roll editor (issue 024)", () => {
     ])
     expect(extended.seq.pending).toBe(2)
 
-    // Starting a drag on a covered tail switches to erase mode and removes the owner at its start.
-    const [erasing, eraseCmds] = step(
-      started,
-      AppMessage.SeqRollDragStart({ deckId: 2, step: 2, note: 60, pointerId: 6 }),
-    )
-    expect(erasing.seq.rollDrag).toEqual({ deckId: 2, pointerId: 6, mode: "erase" })
-    expect(eraseCmds).toEqual([
-      {
-        _tag: "SeqEdit",
-        request: { _tag: "NoteRemove", phrase: 0, chan: 0, step: 0, note: 60 },
-      },
-    ])
-    expect(erasing.seq.pending).toBe(2)
+    // Starting a paint drag on a covered cell is a no-op (notes move/resize instead).
     expect(
-      step(erasing, AppMessage.SeqRollDragEnter({ deckId: 2, step: 2, note: 60, pointerId: 6 })),
-    ).toEqual([erasing, []])
+      step(started, AppMessage.SeqRollDragStart({ deckId: 2, step: 2, note: 60, pointerId: 6 })),
+    ).toEqual([started, []])
 
     // Wrong pointer end keeps the drag; the matching pointer clears it.
     expect(step(started, AppMessage.SeqRollDragEnd({ pointerId: 99 }))).toEqual([started, []])
@@ -813,6 +801,105 @@ describe("sequencer roll editor (issue 024)", () => {
     expect(
       step(busy, AppMessage.SeqRollDragStart({ deckId: 2, step: 0, note: 60, pointerId: 5 })),
     ).toEqual([busy, []])
+  })
+
+  test("roll move/resize gestures preview then emit one Notes batch; selection actions and space transport", () => {
+    const base = baseModel()
+    const loaded: AppModel = {
+      ...base,
+      seq: applySeqState(base.seq, seqStateFixture(), decksOf(base)),
+    }
+    // Move: start -> enter -> end emits one atomic batch and clears the drag.
+    const [moveStart, moveStartCmds] = step(
+      loaded,
+      AppMessage.SeqRollMoveStart({ deckId: 2, step: 0, note: 60, pointerId: 3 }),
+    )
+    expect(moveStartCmds).toEqual([])
+    expect(moveStart.seq.rollDrag?._tag).toBe("Move")
+    const [movePreview, movePreviewCmds] = step(
+      moveStart,
+      AppMessage.SeqRollDragEnter({ deckId: 2, step: 1, note: 61, pointerId: 3 }),
+    )
+    expect(movePreviewCmds).toEqual([])
+    expect(seqLaneNotes(laneOr(movePreview.seq, decksOf(base), 0))[0]).toEqual({
+      step: 1,
+      note: 61,
+      velocity: 100,
+      duration: 1,
+    })
+    const [moved, moveCmds] = step(movePreview, AppMessage.SeqRollDragEnd({ pointerId: 3 }))
+    expect(moveCmds).toEqual([
+      {
+        _tag: "SeqEdit",
+        request: {
+          _tag: "Notes",
+          phrase: 0,
+          chan: 0,
+          notes: [
+            { step: 0, note: 60, remove: true },
+            { step: 1, note: 61, velocity: 100, duration: 1 },
+          ],
+        },
+      },
+    ])
+    expect(moved.seq.pending).toBe(loaded.seq.pending + 1)
+
+    // Resize another note: enter edits the duration preview, end commits.
+    const loaded2: AppModel = {
+      ...base,
+      seq: applySeqState(base.seq, seqStateFixture(), decksOf(base)),
+    }
+    const [resizeStart] = step(
+      loaded2,
+      AppMessage.SeqRollResizeStart({ deckId: 2, step: 2, note: 67, pointerId: 4 }),
+    )
+    const [resizePreview, resizeCmds] = step(
+      resizeStart,
+      AppMessage.SeqRollDragEnter({ deckId: 2, step: 4, note: 67, pointerId: 4 }),
+    )
+    expect(resizeCmds).toEqual([])
+    expect(seqLaneNotes(laneOr(resizePreview.seq, decksOf(base), 0))[1]?.duration).toBe(3)
+    const [, resizeEndCmds] = step(resizePreview, AppMessage.SeqRollDragEnd({ pointerId: 4 }))
+    expect(resizeEndCmds[0]).toMatchObject({
+      _tag: "SeqEdit",
+      request: {
+        _tag: "Notes",
+        notes: [
+          { step: 2, note: 67, remove: true },
+          { step: 2, note: 67, velocity: 90, duration: 3 },
+        ],
+      },
+    })
+
+    // Tool, select-all, copy, paste, delete wiring.
+    const [tool] = step(loaded, AppMessage.ClickedSeqRollTool({ tool: "select" }))
+    expect(tool.seq.rollTool).toBe("select")
+    const [all, allCmds] = step(loaded, AppMessage.ClickedSeqRollSelectAll())
+    expect(allCmds).toEqual([])
+    expect(all.seq.rollSelection).toHaveLength(2)
+    const [copy] = step(all, AppMessage.ClickedSeqRollCopy())
+    expect(copy.seq.rollClipboard).toHaveLength(2)
+    const copiedWithRange: AppModel = {
+      ...copy,
+      seq: { ...copy.seq, rollTimeRange: { start: 8, end: 8 } },
+    }
+    const [pasted, pasteCmds] = step(copiedWithRange, AppMessage.ClickedSeqRollPaste())
+    expect(pasteCmds[0]).toMatchObject({ _tag: "SeqEdit", request: { _tag: "Notes" } })
+    expect(pasted.seq.pending).toBe(loaded.seq.pending + 1)
+    const [deleted, deleteCmds] = step(all, AppMessage.ClickedSeqRollDelete())
+    expect(deleteCmds[0]).toMatchObject({
+      _tag: "SeqEdit",
+      request: { _tag: "Notes" },
+    })
+    expect(deleted.seq.rollSelection).toEqual([])
+
+    // Space toggles the sequencer transport; Ctrl+H still panics.
+    const [play, playCmds] = step(base, AppMessage.ShortcutToggleSeqPlay())
+    expect(play.seq.playing).toBe(true)
+    expect(playCmds).toEqual([{ _tag: "SeqEdit", request: { _tag: "Transport", action: "start" } }])
+    const [stop, stopCmds] = step(play, AppMessage.ShortcutToggleSeqPlay())
+    expect(stop.seq.playing).toBe(false)
+    expect(stopCmds).toEqual([{ _tag: "SeqEdit", request: { _tag: "Transport", action: "stop" } }])
   })
 
   test("roll velocity and gate messages clamp/validate, save prefs and feed new notes", () => {

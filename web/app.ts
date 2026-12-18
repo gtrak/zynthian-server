@@ -227,6 +227,10 @@ export const AppNoDeps = Html.component({
             code: payload.code,
             editable: payload.editable,
             repeat: payload.repeat,
+            shift: payload.shift,
+            ctrl: payload.ctrl,
+            alt: payload.alt,
+            meta: payload.meta,
           }),
         { preventDefault: true },
       ),
@@ -274,7 +278,7 @@ export const AppNoDeps = Html.component({
           AppMessage.SeqRollDragEnd({ pointerId }),
         ),
         HtmlSubscription.onDocument("pointercancel", ({ pointerId }) =>
-          AppMessage.SeqRollDragEnd({ pointerId }),
+          AppMessage.SeqRollDragCancel({ pointerId }),
         ),
       )
     }

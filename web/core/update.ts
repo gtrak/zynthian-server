@@ -27,7 +27,7 @@ import {
   MPK_KNOB_COUNT,
 } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
-import type { CoreCmd } from "../domain/commands.js"
+import type { CoreCmd, SeqRequest } from "../domain/commands.js"
 import { makeLpSet, makePref } from "../domain/commands.js"
 import { isCompactViewport, navTabRoute, morePageRoute, parentRoute, routeHash, routeOfHash, routeTab, soundRoute, soundTabOfRoute } from "./navigation.js"
 import { vncVisible } from "./selectors.js"
@@ -97,9 +97,29 @@ import {
   seqRecordRequested,
   seqRecordStarted,
   seqRecordStoppedApplied,
+  seqRollClearSelection,
+  seqRollCopy,
+  seqRollCut,
+  seqRollDeleteNote,
+  seqRollDeleteSelection,
+  seqRollDragCancel,
   seqRollDragEnd,
   seqRollDragEnter,
   seqRollDragStart,
+  seqRollDuplicate,
+  seqRollMarqueeEnter,
+  seqRollMarqueeStart,
+  seqRollMoveEnter,
+  seqRollMoveStart,
+  seqRollNudge,
+  seqRollPaste,
+  seqRollRangeEnter,
+  seqRollRangeStart,
+  seqRollResizeEnter,
+  seqRollResizeStart,
+  seqRollSelectAll,
+  seqRollSelectNote,
+  seqRollSetTool,
   seqSceneAfterRemove,
   seqSceneIndex,
   seqScenePlaySucceeded,
@@ -164,14 +184,18 @@ const syncVncStatus = (model: AppModel): AppModel => {
   return model
 }
 
-/** Drop transient roll/clear interaction state on view, scene or route changes. */
+/** Drop transient roll/clear interaction state on view, scene or route changes.
+ * Selection, time range and any drag preview are discarded; the clipboard and
+ * tool choice survive so notes can be moved between scenes. */
 const clearSeqTransient = (model: AppModel): AppModel => {
-  if (!model.seqClearArmed && model.seq.rollDrag === null) return model
-  return {
-    ...model,
-    seqClearArmed: false,
-    seq: model.seq.rollDrag === null ? model.seq : { ...model.seq, rollDrag: null },
-  }
+  const cancelled =
+    model.seq.rollDrag === null ? model.seq : seqRollDragCancel(model.seq, decksOf(model))
+  const seq =
+    cancelled.rollSelection.length === 0 && cancelled.rollTimeRange === null
+      ? cancelled
+      : { ...cancelled, rollSelection: [], rollTimeRange: null }
+  if (!model.seqClearArmed && seq === model.seq) return model
+  return { ...model, seqClearArmed: false, seq }
 }
 
 const sheetKindOf = (sheet: SheetState): SheetKind | null =>
@@ -261,6 +285,34 @@ const releaseAll = (model: AppModel): UpdateResult => {
 const panicAll = (model: AppModel): UpdateResult => {
   const [relModel, relCmds] = releaseAll(model)
   return [relModel, [{ _tag: "MidiPanic" }, ...relCmds]]
+}
+
+const applySeqTransition = (
+  model: AppModel,
+  tr: { readonly seq: AppModel["seq"]; readonly requests: ReadonlyArray<SeqRequest> },
+): UpdateResult => [
+  { ...model, seq: tr.seq },
+  tr.requests.map((request) => ({ _tag: "SeqEdit", request })),
+]
+
+const toggleSeqPlay = (model: AppModel): UpdateResult => {
+  if (model.seqScene === 0) {
+    const tr = model.seq.playing ? seqStop(model.seq) : seqStart(model.seq)
+    const seq = { ...tr.seq, queuedScene: null }
+    return [{ ...model, seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+  }
+  // Non-default scenes launch/stop through the phrase-aware scene routes.
+  const next = model.seq.playing ? seqSceneStop(model.seq) : seqSceneStart(model.seq)
+  if (next === model.seq) {
+    return model.seq.queuedScene === null
+      ? noCmd(model)
+      : noCmd({ ...model, seq: { ...model.seq, queuedScene: null } })
+  }
+  const seq = { ...next, queuedScene: null }
+  const cmd: CoreCmd = model.seq.playing
+    ? { _tag: "SeqSceneStop" }
+    : { _tag: "SeqScenePlay", index: model.seqScene }
+  return [{ ...model, seq }, [cmd]]
 }
 
 const focusChannel = (model: AppModel): number => deckChannel(focusDeck(model))
@@ -1197,6 +1249,10 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       return panicAll(model)
     }
 
+    case "ShortcutToggleSeqPlay": {
+      return toggleSeqPlay(model)
+    }
+
     case "ClickedHealthButton": {
       if (model.healthOpen) return noCmd({ ...model, healthOpen: false })
       return [
@@ -1514,7 +1570,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       const next =
         relModel.seq.rollDrag === null
           ? relModel
-          : { ...relModel, seq: { ...relModel.seq, rollDrag: null } }
+          : { ...relModel, seq: seqRollDragCancel(relModel.seq, decksOf(relModel)) }
       return [next, relCmds]
     }
 
@@ -2335,23 +2391,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
 
     // ---- sequencer ---------------------------------------------------------
     case "ClickedSeqPlay": {
-      if (model.seqScene === 0) {
-        const tr = model.seq.playing ? seqStop(model.seq) : seqStart(model.seq)
-        const seq = { ...tr.seq, queuedScene: null }
-        return [{ ...model, seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
-      }
-      // Non-default scenes launch/stop through the phrase-aware scene routes.
-      const next = model.seq.playing ? seqSceneStop(model.seq) : seqSceneStart(model.seq)
-      if (next === model.seq) {
-        return model.seq.queuedScene === null
-          ? noCmd(model)
-          : noCmd({ ...model, seq: { ...model.seq, queuedScene: null } })
-      }
-      const seq = { ...next, queuedScene: null }
-      const cmd: CoreCmd = model.seq.playing
-        ? { _tag: "SeqSceneStop" }
-        : { _tag: "SeqScenePlay", index: model.seqScene }
-      return [{ ...model, seq }, [cmd]]
+      return toggleSeqPlay(model)
     }
 
     case "UpdatedSeqTempoDraft": {
@@ -2413,7 +2453,147 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "ClickedSeqRollCell": {
       if (model.seq.scenesBusy) return noCmd(model)
       const tr = seqToggleRoll(model.seq, decksOf(model), msg.deckId, msg.step, msg.note, model.seqScene)
-      return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+      return applySeqTransition(model, tr)
+    }
+
+    case "ClickedSeqRollTool": {
+      return noCmd({ ...model, seq: seqRollSetTool(model.seq, msg.tool) })
+    }
+
+    case "SeqRollMoveStart": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollMoveStart(model.seq, decksOf(model), msg.deckId, msg.step, msg.note, msg.pointerId),
+      )
+    }
+
+    case "SeqRollResizeStart": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollResizeStart(model.seq, decksOf(model), msg.deckId, msg.step, msg.note, msg.pointerId),
+      )
+    }
+
+    case "SeqRollMarqueeStart": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollMarqueeStart(
+          model.seq,
+          decksOf(model),
+          msg.deckId,
+          msg.step,
+          msg.note,
+          msg.pointerId,
+          msg.additive,
+        ),
+      )
+    }
+
+    case "SeqRollRangeStart": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollRangeStart(model.seq, decksOf(model), msg.deckId, msg.step, msg.pointerId),
+      )
+    }
+
+    case "SeqRollSelectNote": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      return noCmd({
+        ...model,
+        seq: seqRollSelectNote(
+          model.seq,
+          decksOf(model),
+          msg.deckId,
+          msg.step,
+          msg.note,
+          msg.additive,
+        ),
+      })
+    }
+
+    case "SeqRollNudge": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollNudge(model.seq, decksOf(model), deck.id, msg.dStep, msg.dNote, model.seqScene),
+      )
+    }
+
+    case "SeqRollNoteDelete": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollDeleteNote(
+          model.seq,
+          decksOf(model),
+          msg.deckId,
+          msg.step,
+          msg.note,
+          model.seqScene,
+        ),
+      )
+    }
+
+    case "ClickedSeqRollSelectAll": {
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      return noCmd({ ...model, seq: seqRollSelectAll(model.seq, decksOf(model), deck.id) })
+    }
+
+    case "ClickedSeqRollClearSelection": {
+      return noCmd({ ...model, seq: seqRollClearSelection(model.seq) })
+    }
+
+    case "ClickedSeqRollCopy": {
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      return noCmd({ ...model, seq: seqRollCopy(model.seq, decksOf(model), deck.id) })
+    }
+
+    case "ClickedSeqRollCut": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollCut(model.seq, decksOf(model), deck.id, model.seqScene),
+      )
+    }
+
+    case "ClickedSeqRollPaste": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollPaste(model.seq, decksOf(model), deck.id, model.seqScene),
+      )
+    }
+
+    case "ClickedSeqRollDuplicate": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollDuplicate(model.seq, decksOf(model), deck.id, model.seqScene),
+      )
+    }
+
+    case "ClickedSeqRollDelete": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollDeleteSelection(model.seq, decksOf(model), deck.id, model.seqScene),
+      )
     }
 
     case "UpdatedSeqRollVelocity": {
@@ -2446,26 +2626,45 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
         model.seqScene,
       )
       if (tr.seq === model.seq) return noCmd(model)
-      return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+      return applySeqTransition(model, tr)
     }
 
     case "SeqRollDragEnter": {
       if (model.seq.scenesBusy) return noCmd(model)
-      const tr = seqRollDragEnter(
-        model.seq,
-        decksOf(model),
-        msg.deckId,
-        msg.step,
-        msg.note,
-        msg.pointerId,
-        model.seqScene,
-      )
+      const drag = model.seq.rollDrag
+      if (drag === null || drag.pointerId !== msg.pointerId || drag.deckId !== msg.deckId) {
+        return noCmd(model)
+      }
+      const decks = decksOf(model)
+      const tr =
+        drag._tag === "Paint"
+          ? seqRollDragEnter(
+              model.seq,
+              decks,
+              msg.deckId,
+              msg.step,
+              msg.note,
+              msg.pointerId,
+              model.seqScene,
+            )
+          : drag._tag === "Move"
+            ? seqRollMoveEnter(model.seq, decks, msg.deckId, msg.step, msg.note, msg.pointerId)
+            : drag._tag === "Resize"
+              ? seqRollResizeEnter(model.seq, decks, msg.deckId, msg.step, msg.note, msg.pointerId)
+              : drag._tag === "Marquee"
+                ? seqRollMarqueeEnter(model.seq, decks, msg.deckId, msg.step, msg.note, msg.pointerId)
+                : seqRollRangeEnter(model.seq, decks, msg.deckId, msg.step, msg.pointerId)
       if (tr.seq === model.seq) return noCmd(model)
-      return [{ ...model, seq: tr.seq }, tr.requests.map((request) => ({ _tag: "SeqEdit", request }))]
+      return applySeqTransition(model, tr)
     }
 
     case "SeqRollDragEnd": {
-      const seq = seqRollDragEnd(model.seq, msg.pointerId)
+      const tr = seqRollDragEnd(model.seq, decksOf(model), msg.pointerId, model.seqScene)
+      return tr.seq === model.seq && tr.requests.length === 0 ? noCmd(model) : applySeqTransition(model, tr)
+    }
+
+    case "SeqRollDragCancel": {
+      const seq = seqRollDragCancel(model.seq, decksOf(model), msg.pointerId)
       return seq === model.seq ? noCmd(model) : noCmd({ ...model, seq })
     }
 

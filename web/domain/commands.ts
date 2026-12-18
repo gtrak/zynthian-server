@@ -55,7 +55,18 @@ export const MpkActionPayload = UiSchema.TaggedEnum({
 })
 export type MpkActionPayload = typeof MpkActionPayload.Type
 
+/** One note mutation in an atomic `/api/seq/notes` batch. */
+export const SeqNoteEdit = Schema.Struct({
+  step: Schema.Int,
+  note: Schema.Int,
+  velocity: Schema.optional(Schema.Int),
+  duration: Schema.optional(Schema.Number),
+  remove: Schema.optional(Schema.Boolean),
+})
+export type SeqNoteEdit = typeof SeqNoteEdit.Type
+
 export const SeqRequest = UiSchema.TaggedEnum({
+  Notes: { phrase: Schema.Int, chan: Schema.Int, notes: Schema.Array(SeqNoteEdit) },
   NoteAdd: {
     phrase: Schema.Int,
     chan: Schema.Int,

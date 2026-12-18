@@ -574,6 +574,8 @@ describe("global shortcuts", () => {
     healthOpen: false,
     setlistOpen: false,
     seqSceneDialog: { _tag: "None" },
+    seqView: "steps",
+    location: { hash: "#/play", historySheet: null, from: null },
     surface: "keys",
     octave: 48,
     keyboard: { activeUi: [], activeHw: [], heldKeys: [], pointers: [] },
@@ -586,7 +588,14 @@ describe("global shortcuts", () => {
   })
   test("shortcuts map to factual messages", () => {
     expect(keyDownMessage(model({ sheet: { _tag: "Monitor" } }), { key: "Escape", code: "Escape", editable: false, repeat: false })?._tag).toBe("ShortcutCloseSheet")
-    expect(keyDownMessage(model(), { key: " ", code: "Space", editable: false, repeat: false })?._tag).toBe("ShortcutPanic")
+    expect(keyDownMessage(model(), { key: " ", code: "Space", editable: false, repeat: false })?._tag).toBe("ShortcutToggleSeqPlay")
+    expect(keyDownMessage(model(), { key: " ", code: "Space", editable: false, repeat: true })).toBeUndefined()
+    expect(
+      keyDownMessage(model(), { key: "h", code: "KeyH", editable: false, repeat: false, ctrl: true })?._tag,
+    ).toBe("ShortcutPanic")
+    expect(keyDownMessage(model(), { key: "h", code: "KeyH", editable: false, repeat: false })).toEqual(
+      AppMessage.ShortcutKeyDown({ key: "h", semitone: 9 }),
+    )
     expect(keyDownMessage(model({ surface: "pads" }), { key: "m", code: "KeyM", editable: false, repeat: false })?._tag).toBe("ShortcutTogglePadMode")
     expect(keyDownMessage(model(), { key: "m", code: "KeyM", editable: false, repeat: false })).toBeUndefined()
     expect(keyDownMessage(model(), { key: "z", code: "KeyZ", editable: false, repeat: false })).toEqual(AppMessage.ShortcutOctaveShift({ delta: -12 }))
@@ -596,6 +605,46 @@ describe("global shortcuts", () => {
     expect(keyDownMessage(model({ keyboard: { activeUi: [], activeHw: [], heldKeys: ["a"], pointers: [] } }), { key: "a", code: "KeyA", editable: false, repeat: false })).toBeUndefined()
     expect(keyDownMessage(model(), { key: "q", code: "KeyQ", editable: false, repeat: false })).toBeUndefined()
     expect(KEY_SEMITONES["p"]).toBe(15)
+  })
+  test("piano roll shortcuts: select/copy/cut/paste/duplicate/delete/nudge + escape clears selection", () => {
+    const roll = model({
+      seqView: "roll",
+      location: { hash: "#/seq", historySheet: null, from: null },
+      seq: {
+        ...({} as AppModel["seq"]),
+        rollSelection: [{ step: 0, note: 60 }],
+        rollTimeRange: null,
+      },
+    })
+    const key = (k: string, extra: Partial<{ ctrl: boolean; code: string }> = {}) =>
+      keyDownMessage(roll, {
+        key: k,
+        code: extra.code ?? `Key${k.toUpperCase()}`,
+        editable: false,
+        repeat: false,
+        ctrl: extra.ctrl ?? false,
+      })?._tag
+    expect(key("a", { ctrl: true })).toBe("ClickedSeqRollSelectAll")
+    expect(key("d", { ctrl: true })).toBe("ClickedSeqRollClearSelection")
+    expect(key("c", { ctrl: true })).toBe("ClickedSeqRollCopy")
+    expect(key("x", { ctrl: true })).toBe("ClickedSeqRollCut")
+    expect(key("v", { ctrl: true })).toBe("ClickedSeqRollPaste")
+    expect(key("b", { ctrl: true })).toBe("ClickedSeqRollDuplicate")
+    expect(key("Delete", { code: "Delete" })).toBe("ClickedSeqRollDelete")
+    expect(key("Escape", { code: "Escape" })).toBe("ClickedSeqRollClearSelection")
+    expect(keyDownMessage(roll, { key: "ArrowRight", code: "ArrowRight", editable: false, repeat: false })).toEqual(
+      AppMessage.SeqRollNudge({ dStep: 1, dNote: 0 }),
+    )
+    expect(
+      keyDownMessage(roll, { key: "ArrowUp", code: "ArrowUp", editable: false, repeat: false, ctrl: true }),
+    ).toEqual(AppMessage.SeqRollNudge({ dStep: 0, dNote: 12 }))
+    // Same key outside the roll route stays untouched.
+    expect(
+      keyDownMessage(
+        { ...roll, location: { hash: "#/play", historySheet: null, from: null } },
+        { key: "c", code: "KeyC", editable: false, repeat: false, ctrl: true },
+      ),
+    ).toBeUndefined()
   })
   test("escape closes every open overlay and is a no-op otherwise", () => {
     expect(keyDownMessage(model(), escape)).toBeUndefined()

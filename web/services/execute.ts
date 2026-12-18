@@ -132,6 +132,12 @@ const seqEditEffect = (api: Api["Service"], request: SeqRequest): Effect.Effect<
       }),
     )
   switch (request._tag) {
+    case "Notes":
+      return send("/seq/notes", {
+        phrase: request.phrase,
+        chan: request.chan,
+        notes: request.notes,
+      })
     case "NoteAdd":
       return send("/seq/note", {
         phrase: request.phrase,

@@ -80,7 +80,13 @@ export class ApiError extends Schema.TaggedError<ApiError>()("ApiError", {
 }) {}
 
 
-export type SeqPath = "/seq/note" | "/seq/clear" | "/seq/tempo" | "/seq/length" | "/seq/transport"
+export type SeqPath =
+  | "/seq/note"
+  | "/seq/notes"
+  | "/seq/clear"
+  | "/seq/tempo"
+  | "/seq/length"
+  | "/seq/transport"
 export type SeqScenePath =
   | "/seq/scene/add"
   | "/seq/scene/duplicate"

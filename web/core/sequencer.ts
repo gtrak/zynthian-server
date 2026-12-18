@@ -8,24 +8,27 @@ import type {
   SeqArrangementView,
   SeqLane,
   SeqModel,
+  SeqNoteRef,
   SeqPlayhead,
+  SeqRollDrag,
+  SeqRollTimeRange,
   SeqSceneSummary,
   SeqState,
   SeqStepNotes,
   SeqNote,
-  SeqRollDrag,
   SeqRecordState,
   SeqRecordStatus,
   SeqTiming,
   SeqTimingField,
 } from "../domain/model.js"
 import type { SeqHistoryKind } from "../domain/messages.js"
-import type { SeqRequest, SeqTimingPatch } from "../domain/commands.js"
+import type { SeqNoteEdit, SeqRequest, SeqTimingPatch } from "../domain/commands.js"
 import {
   DEFAULT_NOTE_DURATION,
   DEFAULT_NOTE_VELOCITY,
   MAX_TEMPO,
   MIN_TEMPO,
+  clamp,
   clampNote,
   deckChannel,
   defaultSeqNote,
@@ -34,7 +37,7 @@ import { clampRollVelocity, sanitizeRollDuration } from "./prefs.js"
 
 export const SEQ_HINT = "one row per deck — tap steps to build a pattern"
 export const SEQ_ROLL_HINT =
-  "drag to paint / erase notes · gate + velocity set new notes · ± oct moves pitch window"
+  "drag empty cells to paint · click notes to remove · drag to move / edge to resize · gate + velocity set new notes · select + copy/paste · space play/stop"
 export const DEFAULT_STEPS = 16
 
 export const notesAt = (lane: SeqLane, step: number): ReadonlyArray<number> =>
@@ -70,14 +73,174 @@ export const seqLaneNotes = (lane: SeqLane): ReadonlyArray<SeqNote> =>
         })),
       )
 
-const noteSpan = (n: SeqNote): number =>
+export const noteSpan = (n: SeqNote): number =>
   Math.max(1, Number.isFinite(n.duration) ? Math.ceil(n.duration) : 1)
 
-/** The note whose start/pitch matches the cell and whose duration covers `step`. */
-export const noteCovering = (lane: SeqLane, step: number, note: number): SeqNote | null =>
-  seqLaneNotes(lane).find(
+/** The note whose start/pitch matches the cell and whose duration covers `step`.
+ * When same-pitch notes overlap, a start on this exact step wins, otherwise the
+ * latest start covering the step is shown (so a later note stays visible). */
+export const noteCovering = (lane: SeqLane, step: number, note: number): SeqNote | null => {
+  const covering = seqLaneNotes(lane).filter(
     (n) => n.note === note && n.step <= step && step < n.step + noteSpan(n),
-  ) ?? null
+  )
+  if (covering.length === 0) return null
+  return (
+    covering.find((n) => n.step === step) ??
+    covering.reduce((latest, n) => (n.step > latest.step ? n : latest))
+  )
+}
+
+const noteKeyOf = (n: { readonly step: number; readonly note: number }): string =>
+  `${n.step}:${n.note}`
+
+const noteRefOf = (n: { readonly step: number; readonly note: number }): SeqNoteRef => ({
+  step: n.step,
+  note: n.note,
+})
+
+const uniqueRefs = (refs: ReadonlyArray<SeqNoteRef>): ReadonlyArray<SeqNoteRef> => {
+  const seen = new Set<string>()
+  const out: SeqNoteRef[] = []
+  for (const ref of refs) {
+    const key = noteKeyOf(ref)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ step: ref.step, note: ref.note })
+  }
+  return out
+}
+
+export const rollSelectionHas = (
+  selection: ReadonlyArray<SeqNoteRef>,
+  ref: { readonly step: number; readonly note: number },
+): boolean => selection.some((s) => s.step === ref.step && s.note === ref.note)
+
+const selectedNotesOf = (
+  notes: ReadonlyArray<SeqNote>,
+  selection: ReadonlyArray<SeqNoteRef>,
+): ReadonlyArray<SeqNote> => notes.filter((n) => rollSelectionHas(selection, n))
+
+const laneStepsFor = (lane: SeqLane): number => (lane.steps > 0 ? lane.steps : DEFAULT_STEPS)
+
+/** Note-edit diff between two note lists: removals first, then adds/replacements. */
+export const noteEditOpsBetween = (
+  before: ReadonlyArray<SeqNote>,
+  after: ReadonlyArray<SeqNote>,
+): ReadonlyArray<SeqNoteEdit> => {
+  const beforeMap = new Map(before.map((n) => [noteKeyOf(n), n]))
+  const afterMap = new Map(after.map((n) => [noteKeyOf(n), n]))
+  const ops: SeqNoteEdit[] = []
+  for (const prev of beforeMap.values()) {
+    const next = afterMap.get(noteKeyOf(prev))
+    if (next === undefined || next.velocity !== prev.velocity || next.duration !== prev.duration) {
+      ops.push({ step: prev.step, note: prev.note, remove: true })
+    }
+  }
+  for (const next of afterMap.values()) {
+    const prev = beforeMap.get(noteKeyOf(next))
+    if (prev === undefined || next.velocity !== prev.velocity || next.duration !== prev.duration) {
+      ops.push({
+        step: next.step,
+        note: next.note,
+        velocity: next.velocity,
+        duration: next.duration,
+      })
+    }
+  }
+  return ops
+}
+
+/** Visible step span of a lane's time ruler. */
+const rangeOfSteps = (a: number, b: number): SeqRollTimeRange => ({
+  start: Math.min(a, b),
+  end: Math.max(a, b),
+})
+
+const notesOverlappingRange = (
+  notes: ReadonlyArray<SeqNote>,
+  range: SeqRollTimeRange,
+): ReadonlyArray<SeqNoteRef> =>
+  notes
+    .filter((n) => n.step <= range.end && n.step + noteSpan(n) - 1 >= range.start)
+    .map(noteRefOf)
+
+const notesInMarquee = (
+  notes: ReadonlyArray<SeqNote>,
+  stepA: number,
+  stepB: number,
+  noteA: number,
+  noteB: number,
+): ReadonlyArray<SeqNote> => {
+  const loStep = Math.min(stepA, stepB)
+  const hiStep = Math.max(stepA, stepB)
+  const loNote = Math.min(noteA, noteB)
+  const hiNote = Math.max(noteA, noteB)
+  return notes.filter(
+    (n) =>
+      n.note >= loNote &&
+      n.note <= hiNote &&
+      n.step <= hiStep &&
+      n.step + noteSpan(n) - 1 >= loStep,
+  )
+}
+
+const translateNotes = (
+  base: ReadonlyArray<SeqNote>,
+  selection: ReadonlyArray<SeqNoteRef>,
+  dStep: number,
+  dNote: number,
+): ReadonlyArray<SeqNote> => {
+  const selected = new Set(selection.map(noteKeyOf))
+  const moved = base
+    .filter((n) => selected.has(noteKeyOf(n)))
+    .map((n) => ({ ...n, step: n.step + dStep, note: n.note + dNote }))
+  const targets = new Set(moved.map(noteKeyOf))
+  const others = base.filter((n) => !selected.has(noteKeyOf(n)) && !targets.has(noteKeyOf(n)))
+  return sortMeta([...others, ...moved])
+}
+
+const clampTranslation = (
+  notes: ReadonlyArray<SeqNote>,
+  selection: ReadonlyArray<SeqNoteRef>,
+  steps: number,
+  dStep: number,
+  dNote: number,
+): { readonly dStep: number; readonly dNote: number } => {
+  const selected = selectedNotesOf(notes, selection)
+  if (selected.length === 0) return { dStep: 0, dNote: 0 }
+  let loStep = Number.NEGATIVE_INFINITY
+  let hiStep = Number.POSITIVE_INFINITY
+  let loNote = Number.NEGATIVE_INFINITY
+  let hiNote = Number.POSITIVE_INFINITY
+  for (const n of selected) {
+    loStep = Math.max(loStep, -n.step)
+    hiStep = Math.min(hiStep, steps - noteSpan(n) - n.step)
+    loNote = Math.max(loNote, -n.note)
+    hiNote = Math.min(hiNote, 127 - n.note)
+  }
+  // Never force a move to repair an already-overhanging note: zero is always allowed.
+  if (loStep > hiStep) {
+    loStep = 0
+    hiStep = 0
+  } else {
+    loStep = Math.min(loStep, 0)
+    hiStep = Math.max(hiStep, 0)
+  }
+  if (loNote > hiNote) {
+    loNote = 0
+    hiNote = 0
+  } else {
+    loNote = Math.min(loNote, 0)
+    hiNote = Math.max(hiNote, 0)
+  }
+  return {
+    dStep: clamp(Math.round(dStep), loStep, hiStep),
+    dNote: clamp(Math.round(dNote), loNote, hiNote),
+  }
+}
+
+const withLaneMeta = (seq: SeqModel, lane: SeqLane, notes: ReadonlyArray<SeqNote>): SeqModel =>
+  upsertLane(seq, withMeta(lane, notes))
 
 /** The note starting at exactly this cell, if any. */
 export const noteAt = (lane: SeqLane, step: number, note: number): SeqNote | null =>
@@ -274,7 +437,8 @@ export const seqPaintNote = (
   }
 }
 
-/** Start a roll pointer gesture: paints empty cells, erases notes (incl. tails). */
+/** Start a roll paint gesture on an empty cell. Notes are moved/resized via
+ * their own gestures; painting is idempotent on covered cells. */
 export const seqRollDragStart = (
   seq: SeqModel,
   decks: ReadonlyArray<Deck>,
@@ -284,28 +448,17 @@ export const seqRollDragStart = (
   pointerId: number,
   phrase = 0,
 ): SeqTransition => {
-  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
   const pitch = clampNote(note)
   if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
-  const covering = noteCovering(lane, step, pitch)
-  if (covering !== null) {
-    const drag: SeqRollDrag = { deckId, pointerId, mode: "erase" }
-    const nextLane = withMeta(
-      lane,
-      seqLaneNotes(lane).filter((n) => !(n.step === covering.step && n.note === pitch)),
-    )
-    return {
-      seq: addPending(upsertLane({ ...seq, rollDrag: drag }, nextLane), 1),
-      requests: [{ _tag: "NoteRemove", phrase, chan, step: covering.step, note: pitch }],
-    }
-  }
+  if (noteCovering(lane, step, pitch) !== null) return { seq, requests: [] }
   const painted = seqPaintNote(seq, decks, deckId, step, pitch, phrase)
   if (painted.requests.length === 0) return { seq, requests: [] }
-  const drag: SeqRollDrag = { deckId, pointerId, mode: "paint" }
+  const drag: SeqRollDrag = { _tag: "Paint", deckId, pointerId }
   return { seq: { ...painted.seq, rollDrag: drag }, requests: painted.requests }
 }
 
-/** Continue the active roll gesture; idempotent on covered/empty cells. */
+/** Pointer-cell move for an active paint drag; idempotent on covered cells. */
 export const seqRollDragEnter = (
   seq: SeqModel,
   decks: ReadonlyArray<Deck>,
@@ -316,32 +469,607 @@ export const seqRollDragEnter = (
   phrase = 0,
 ): SeqTransition => {
   const drag = seq.rollDrag
-  if (drag === null || drag.pointerId !== pointerId || drag.deckId !== deckId) {
+  if (drag === null || drag._tag !== "Paint" || drag.pointerId !== pointerId || drag.deckId !== deckId) {
     return { seq, requests: [] }
   }
-  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
   const pitch = clampNote(note)
   if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
+  if (noteCovering(lane, step, pitch) !== null) return { seq, requests: [] }
+  return seqPaintNote(seq, decks, deckId, step, pitch, phrase)
+}
+
+/** Start translating the selection by dragging a note cell (or tail cell). */
+export const seqRollMoveStart = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+  pointerId: number,
+): SeqTransition => {
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
+  const pitch = clampNote(note)
+  if (deck === null) return { seq, requests: [] }
   const covering = noteCovering(lane, step, pitch)
-  if (drag.mode === "paint") {
-    if (covering !== null) return { seq, requests: [] }
-    return seqPaintNote(seq, decks, deckId, step, pitch, phrase)
-  }
   if (covering === null) return { seq, requests: [] }
-  const nextLane = withMeta(
-    lane,
-    seqLaneNotes(lane).filter((n) => !(n.step === covering.step && n.note === pitch)),
+  const base = seqLaneNotes(lane)
+  const ref = noteRefOf(covering)
+  const selected = selectedNotesOf(base, seq.rollSelection).map(noteRefOf)
+  const targets = rollSelectionHas(seq.rollSelection, ref)
+    ? selected.length > 0
+      ? uniqueRefs(selected)
+      : [ref]
+    : [ref]
+  const drag: SeqRollDrag = {
+    _tag: "Move",
+    deckId,
+    pointerId,
+    base,
+    selection: targets,
+    baseSelection: seq.rollSelection,
+    anchorStep: step,
+    anchorNote: pitch,
+    deltaStep: 0,
+    deltaNote: 0,
+    moved: false,
+  }
+  return { seq: { ...seq, rollDrag: drag, rollSelection: targets }, requests: [] }
+}
+
+/** Live translation preview (no request until pointer release). */
+export const seqRollMoveEnter = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+  pointerId: number,
+): SeqTransition => {
+  const drag = seq.rollDrag
+  if (drag === null || drag._tag !== "Move" || drag.pointerId !== pointerId || drag.deckId !== deckId) {
+    return { seq, requests: [] }
+  }
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const steps = laneStepsFor(lane)
+  const delta = clampTranslation(
+    drag.base,
+    drag.selection,
+    steps,
+    step - drag.anchorStep,
+    clampNote(note) - drag.anchorNote,
   )
+  if (delta.dStep === drag.deltaStep && delta.dNote === drag.deltaNote) {
+    return { seq, requests: [] }
+  }
+  const moved = translateNotes(drag.base, drag.selection, delta.dStep, delta.dNote)
+  const nextSelection = drag.selection.map((ref) => ({
+    step: ref.step + delta.dStep,
+    note: ref.note + delta.dNote,
+  }))
   return {
-    seq: addPending(upsertLane(seq, nextLane), 1),
-    requests: [{ _tag: "NoteRemove", phrase, chan, step: covering.step, note: pitch }],
+    seq: {
+      ...withLaneMeta(seq, lane, moved),
+      rollDrag: { ...drag, deltaStep: delta.dStep, deltaNote: delta.dNote, moved: true },
+      rollSelection: nextSelection,
+    },
+    requests: [],
   }
 }
 
-export const seqRollDragEnd = (seq: SeqModel, pointerId: number): SeqModel =>
-  seq.rollDrag !== null && seq.rollDrag.pointerId === pointerId
-    ? { ...seq, rollDrag: null }
-    : seq
+/** Start resizing a note (or every selected note) from its right edge. */
+export const seqRollResizeStart = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+  pointerId: number,
+): SeqTransition => {
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const pitch = clampNote(note)
+  const base = seqLaneNotes(lane)
+  const target =
+    base.find((n) => n.step === step && n.note === pitch) ?? noteCovering(lane, step, pitch)
+  if (target === null) return { seq, requests: [] }
+  const ref = noteRefOf(target)
+  const selected = selectedNotesOf(base, seq.rollSelection).map(noteRefOf)
+  const targets = rollSelectionHas(seq.rollSelection, ref)
+    ? selected.length > 0
+      ? uniqueRefs(selected)
+      : [ref]
+    : [ref]
+  const drag: SeqRollDrag = {
+    _tag: "Resize",
+    deckId,
+    pointerId,
+    base,
+    selection: targets,
+    baseSelection: seq.rollSelection,
+    anchorStep: target.step,
+    anchorNote: target.note,
+    deltaStep: 0,
+  }
+  return { seq: { ...seq, rollDrag: drag, rollSelection: targets }, requests: [] }
+}
+
+/** Live resize preview: drag the right edge over cell `step` to set its end. */
+export const seqRollResizeEnter = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  _note: number,
+  pointerId: number,
+): SeqTransition => {
+  const drag = seq.rollDrag
+  if (drag === null || drag._tag !== "Resize" || drag.pointerId !== pointerId || drag.deckId !== deckId) {
+    return { seq, requests: [] }
+  }
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const anchor = drag.base.find((n) => n.step === drag.anchorStep && n.note === drag.anchorNote)
+  if (anchor === undefined) return { seq, requests: [] }
+  const steps = laneStepsFor(lane)
+  const anchorSpan = noteSpan(anchor)
+  let lo = 1 - anchorSpan
+  let hi = steps - anchor.step - anchorSpan
+  if (lo > hi) {
+    lo = 0
+    hi = 0
+  }
+  const requested = Math.round(step) + 1 - (anchor.step + anchorSpan)
+  const delta = clamp(requested, lo, hi)
+  if (delta === drag.deltaStep) return { seq, requests: [] }
+  const selected = new Set(drag.selection.map(noteKeyOf))
+  const nextNotes = sortMeta(
+    drag.base.map((n) => {
+      if (!selected.has(noteKeyOf(n)) || delta === 0) return n
+      const span = Math.max(1, Math.ceil(n.duration))
+      const maxSpan = Math.max(1, steps - n.step)
+      const nextSpan = clamp(span + delta, 1, maxSpan)
+      return nextSpan === span ? n : { ...n, duration: nextSpan }
+    }),
+  )
+  return {
+    seq: {
+      ...withLaneMeta(seq, lane, nextNotes),
+      rollDrag: { ...drag, deltaStep: delta },
+    },
+    requests: [],
+  }
+}
+
+/** Start a rectangular marquee selection (Ctrl+drag or the Select tool). */
+export const seqRollMarqueeStart = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+  pointerId: number,
+  additive: boolean,
+): SeqTransition => {
+  const { deck } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const pitch = clampNote(note)
+  const drag: SeqRollDrag = {
+    _tag: "Marquee",
+    deckId,
+    pointerId,
+    anchorStep: step,
+    anchorNote: pitch,
+    step,
+    note: pitch,
+    additive,
+    baseSelection: seq.rollSelection,
+  }
+  return { seq: { ...seq, rollDrag: drag }, requests: [] }
+}
+
+export const seqRollMarqueeEnter = (
+  seq: SeqModel,
+  _decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+  pointerId: number,
+): SeqTransition => {
+  const drag = seq.rollDrag
+  if (drag === null || drag._tag !== "Marquee" || drag.pointerId !== pointerId || drag.deckId !== deckId) {
+    return { seq, requests: [] }
+  }
+  const pitch = clampNote(note)
+  if (drag.step === step && drag.note === pitch) return { seq, requests: [] }
+  return { seq: { ...seq, rollDrag: { ...drag, step, note: pitch } }, requests: [] }
+}
+
+/** Start a time-range selection on the roll ruler (inclusive steps). */
+export const seqRollRangeStart = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  pointerId: number,
+): SeqTransition => {
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const clamped = clamp(Math.round(step), 0, laneStepsFor(lane) - 1)
+  const range = rangeOfSteps(clamped, clamped)
+  const drag: SeqRollDrag = {
+    _tag: "Range",
+    deckId,
+    pointerId,
+    anchorStep: clamped,
+    step: clamped,
+    baseSelection: seq.rollSelection,
+    previousRange: seq.rollTimeRange,
+  }
+  return {
+    seq: {
+      ...seq,
+      rollDrag: drag,
+      rollTimeRange: range,
+      rollSelection: notesOverlappingRange(seqLaneNotes(lane), range),
+    },
+    requests: [],
+  }
+}
+
+export const seqRollRangeEnter = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  pointerId: number,
+): SeqTransition => {
+  const drag = seq.rollDrag
+  if (drag === null || drag._tag !== "Range" || drag.pointerId !== pointerId || drag.deckId !== deckId) {
+    return { seq, requests: [] }
+  }
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const clamped = clamp(Math.round(step), 0, laneStepsFor(lane) - 1)
+  if (clamped === drag.step) return { seq, requests: [] }
+  const range = rangeOfSteps(drag.anchorStep, clamped)
+  return {
+    seq: {
+      ...seq,
+      rollDrag: { ...drag, step: clamped },
+      rollTimeRange: range,
+      rollSelection: notesOverlappingRange(seqLaneNotes(lane), range),
+    },
+    requests: [],
+  }
+}
+
+/** Finish the active drag: paint clears, move/resize commits one atomic batch,
+ * marquee/range resolves the selection. */
+export const seqRollDragEnd = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  pointerId: number,
+  phrase = 0,
+): SeqTransition => {
+  const drag = seq.rollDrag
+  if (drag === null || drag.pointerId !== pointerId) return { seq, requests: [] }
+  switch (drag._tag) {
+    case "Paint":
+      return { seq: { ...seq, rollDrag: null }, requests: [] }
+    case "Move":
+    case "Resize": {
+      const { deck, chan, lane } = laneForDeck(seq, decks, drag.deckId)
+      if (deck === null) return { seq: { ...seq, rollDrag: null }, requests: [] }
+      const current = seqLaneNotes(lane)
+      // A plain click (no cell crossing) on a note in Draw mode toggles it off;
+      // dragging moves, and the Select tool's click only selects.
+      if (drag._tag === "Move" && !drag.moved && seq.rollTool === "draw") {
+        const clicked = noteCovering(lane, drag.anchorStep, drag.anchorNote)
+        if (clicked !== null) {
+          const clickedKey = noteKeyOf(clicked)
+          const remaining = current.filter((n) => noteKeyOf(n) !== clickedKey)
+          const ops = noteEditOpsBetween(current, remaining)
+          if (ops.length > 0) {
+            const next: SeqModel = {
+              ...withLaneMeta(seq, lane, remaining),
+              rollDrag: null,
+              rollSelection: seq.rollSelection.filter((ref) =>
+                remaining.some((n) => noteKeyOf(n) === noteKeyOf(ref)),
+              ),
+            }
+            return {
+              seq: addPending(next, 1),
+              requests: [{ _tag: "Notes", phrase, chan, notes: ops }],
+            }
+          }
+        }
+      }
+      const ops = noteEditOpsBetween(drag.base, current)
+      if (ops.length === 0) return { seq: { ...seq, rollDrag: null }, requests: [] }
+      return {
+        seq: addPending({ ...seq, rollDrag: null }, 1),
+        requests: [{ _tag: "Notes", phrase, chan, notes: ops }],
+      }
+    }
+    case "Marquee": {
+      const { deck, lane } = laneForDeck(seq, decks, drag.deckId)
+      if (deck === null) return { seq: { ...seq, rollDrag: null }, requests: [] }
+      const hits = notesInMarquee(
+        seqLaneNotes(lane),
+        drag.anchorStep,
+        drag.step,
+        drag.anchorNote,
+        drag.note,
+      ).map(noteRefOf)
+      const selection = drag.additive ? uniqueRefs([...drag.baseSelection, ...hits]) : hits
+      return { seq: { ...seq, rollDrag: null, rollSelection: selection }, requests: [] }
+    }
+    case "Range":
+      return { seq: { ...seq, rollDrag: null }, requests: [] }
+  }
+}
+
+/** Cancel the active drag and restore any local preview. */
+export const seqRollDragCancel = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  pointerId?: number,
+): SeqModel => {
+  const drag = seq.rollDrag
+  if (drag === null) return seq
+  if (pointerId !== undefined && drag.pointerId !== pointerId) return seq
+  if (drag._tag === "Move" || drag._tag === "Resize") {
+    const { deck, lane } = laneForDeck(seq, decks, drag.deckId)
+    const restored = deck === null ? seq : upsertLane(seq, withMeta(lane, drag.base))
+    return { ...restored, rollDrag: null, rollSelection: drag.baseSelection }
+  }
+  if (drag._tag === "Range") {
+    return { ...seq, rollDrag: null, rollTimeRange: drag.previousRange, rollSelection: drag.baseSelection }
+  }
+  return { ...seq, rollDrag: null }
+}
+
+/** Ctrl/Shift-click a note: add/remove it from the selection. */
+export const seqRollSelectNote = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+  additive: boolean,
+): SeqModel => {
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return seq
+  const covering = noteCovering(lane, step, clampNote(note))
+  if (covering === null) return seq
+  const ref = noteRefOf(covering)
+  if (!additive) return { ...seq, rollSelection: [ref] }
+  const selection = rollSelectionHas(seq.rollSelection, ref)
+    ? seq.rollSelection.filter((s) => s.step !== ref.step || s.note !== ref.note)
+    : uniqueRefs([...seq.rollSelection, ref])
+  return { ...seq, rollSelection: selection }
+}
+
+export const seqRollSelectAll = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+): SeqModel => {
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return seq
+  return { ...seq, rollSelection: seqLaneNotes(lane).map(noteRefOf) }
+}
+
+export const seqRollClearSelection = (seq: SeqModel): SeqModel =>
+  seq.rollSelection.length === 0 && seq.rollTimeRange === null
+    ? seq
+    : { ...seq, rollSelection: [], rollTimeRange: null }
+
+export const seqRollSetTool = (seq: SeqModel, tool: "draw" | "select"): SeqModel =>
+  seq.rollTool === tool ? seq : { ...seq, rollTool: tool }
+
+/** Copy the selected notes (or the whole lane when nothing is selected). */
+export const seqRollCopy = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+): SeqModel => {
+  const { deck, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return seq
+  const notes = seqLaneNotes(lane)
+  const selected = selectedNotesOf(notes, seq.rollSelection)
+  const source = selected.length > 0 ? selected : notes
+  if (source.length === 0) return seq
+  return { ...seq, rollClipboard: sortMeta(source) }
+}
+
+/** Cut the selected notes to the internal clipboard. */
+export const seqRollCut = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  phrase = 0,
+): SeqTransition => {
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const notes = seqLaneNotes(lane)
+  const selected = selectedNotesOf(notes, seq.rollSelection)
+  if (selected.length === 0) return { seq, requests: [] }
+  const selectedKeys = new Set(selected.map(noteKeyOf))
+  const remaining = notes.filter((n) => !selectedKeys.has(noteKeyOf(n)))
+  const ops = noteEditOpsBetween(notes, remaining)
+  if (ops.length === 0) return { seq, requests: [] }
+  const next: SeqModel = {
+    ...withLaneMeta(seq, lane, remaining),
+    rollClipboard: sortMeta(selected),
+    rollSelection: [],
+  }
+  return {
+    seq: addPending(next, 1),
+    requests: [{ _tag: "Notes", phrase, chan, notes: ops }],
+  }
+}
+
+/** Delete the selected notes (selection only; Clear still asks first). */
+export const seqRollDeleteSelection = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  phrase = 0,
+): SeqTransition => {
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const notes = seqLaneNotes(lane)
+  const selected = selectedNotesOf(notes, seq.rollSelection)
+  if (selected.length === 0) return { seq, requests: [] }
+  const selectedKeys = new Set(selected.map(noteKeyOf))
+  const remaining = notes.filter((n) => !selectedKeys.has(noteKeyOf(n)))
+  const ops = noteEditOpsBetween(notes, remaining)
+  if (ops.length === 0) return { seq, requests: [] }
+  const next: SeqModel = {
+    ...withLaneMeta(seq, lane, remaining),
+    rollSelection: seq.rollSelection.filter((ref) => remaining.some((n) => noteKeyOf(n) === noteKeyOf(ref))),
+  }
+  return {
+    seq: addPending(next, 1),
+    requests: [{ _tag: "Notes", phrase, chan, notes: ops }],
+  }
+}
+
+/** Right-click delete: a selected note deletes the selection, else just it. */
+export const seqRollDeleteNote = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  ownerStep: number,
+  ownerNote: number,
+  phrase = 0,
+): SeqTransition => {
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const notes = seqLaneNotes(lane)
+  const pitch = clampNote(ownerNote)
+  const target =
+    notes.find((n) => n.step === ownerStep && n.note === pitch) ?? noteCovering(lane, ownerStep, pitch)
+  if (target === null) return { seq, requests: [] }
+  const targets = rollSelectionHas(seq.rollSelection, target)
+    ? selectedNotesOf(notes, seq.rollSelection)
+    : [target]
+  const targetKeys = new Set(targets.map(noteKeyOf))
+  const remaining = notes.filter((n) => !targetKeys.has(noteKeyOf(n)))
+  const ops = noteEditOpsBetween(notes, remaining)
+  if (ops.length === 0) return { seq, requests: [] }
+  const next: SeqModel = {
+    ...withLaneMeta(seq, lane, remaining),
+    rollSelection: seq.rollSelection.filter((ref) => remaining.some((n) => noteKeyOf(n) === noteKeyOf(ref))),
+  }
+  return {
+    seq: addPending(next, 1),
+    requests: [{ _tag: "Notes", phrase, chan, notes: ops }],
+  }
+}
+
+/** Paste the internal clipboard at the time-range start (or playhead). */
+export const seqRollPaste = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  phrase = 0,
+): SeqTransition => {
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null || seq.rollClipboard.length === 0) return { seq, requests: [] }
+  const steps = laneStepsFor(lane)
+  const minStart = Math.min(...seq.rollClipboard.map((n) => n.step))
+  const anchor = seq.rollTimeRange !== null ? seq.rollTimeRange.start : seq.step
+  const offset = anchor - minStart
+  const pasted = seq.rollClipboard.flatMap((n): SeqNote[] => {
+    const step = n.step + offset
+    if (step < 0 || step >= steps) return []
+    const duration = Math.max(1, Math.min(n.duration, steps - step))
+    return [{ ...n, step, duration }]
+  })
+  if (pasted.length === 0) return { seq, requests: [] }
+  const notes = seqLaneNotes(lane)
+  const targets = new Set(pasted.map(noteKeyOf))
+  const merged = sortMeta([...notes.filter((n) => !targets.has(noteKeyOf(n))), ...pasted])
+  const ops = noteEditOpsBetween(notes, merged)
+  const selection = pasted.map(noteRefOf)
+  if (ops.length === 0) return { seq: { ...seq, rollSelection: selection }, requests: [] }
+  return {
+    seq: addPending({ ...withLaneMeta(seq, lane, merged), rollSelection: selection }, 1),
+    requests: [{ _tag: "Notes", phrase, chan, notes: ops }],
+  }
+}
+
+/** Duplicate the selection (or whole lane) to the right — FL Ctrl+B. */
+export const seqRollDuplicate = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  phrase = 0,
+): SeqTransition => {
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const steps = laneStepsFor(lane)
+  const notes = seqLaneNotes(lane)
+  const selected = selectedNotesOf(notes, seq.rollSelection)
+  const source = selected.length > 0 ? selected : notes
+  if (source.length === 0) return { seq, requests: [] }
+  const interval =
+    seq.rollTimeRange !== null
+      ? Math.max(1, seq.rollTimeRange.end - seq.rollTimeRange.start + 1)
+      : (() => {
+          const minStart = Math.min(...source.map((n) => n.step))
+          const maxEnd = Math.max(...source.map((n) => n.step + noteSpan(n)))
+          return Math.max(1, maxEnd - minStart)
+        })()
+  const duplicated = source.flatMap((n): SeqNote[] => {
+    const step = n.step + interval
+    if (step < 0 || step >= steps) return []
+    const duration = Math.max(1, Math.min(n.duration, steps - step))
+    return [{ ...n, step, duration }]
+  })
+  if (duplicated.length === 0) return { seq, requests: [] }
+  const targets = new Set(duplicated.map(noteKeyOf))
+  const merged = sortMeta([...notes.filter((n) => !targets.has(noteKeyOf(n))), ...duplicated])
+  const ops = noteEditOpsBetween(notes, merged)
+  const selection = duplicated.map(noteRefOf)
+  if (ops.length === 0) return { seq: { ...seq, rollSelection: selection }, requests: [] }
+  return {
+    seq: addPending({ ...withLaneMeta(seq, lane, merged), rollSelection: selection }, 1),
+    requests: [{ _tag: "Notes", phrase, chan, notes: ops }],
+  }
+}
+
+/** Keyboard nudge of the selected notes (arrows translate, Ctrl+Up/Down octaves). */
+export const seqRollNudge = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  dStep: number,
+  dNote: number,
+  phrase = 0,
+): SeqTransition => {
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  if (deck === null) return { seq, requests: [] }
+  const notes = seqLaneNotes(lane)
+  if (selectedNotesOf(notes, seq.rollSelection).length === 0) return { seq, requests: [] }
+  const delta = clampTranslation(notes, seq.rollSelection, laneStepsFor(lane), dStep, dNote)
+  if (delta.dStep === 0 && delta.dNote === 0) return { seq, requests: [] }
+  const moved = translateNotes(notes, seq.rollSelection, delta.dStep, delta.dNote)
+  const ops = noteEditOpsBetween(notes, moved)
+  if (ops.length === 0) return { seq, requests: [] }
+  const selection = seq.rollSelection.map((ref) => ({
+    step: ref.step + delta.dStep,
+    note: ref.note + delta.dNote,
+  }))
+  return {
+    seq: addPending({ ...withLaneMeta(seq, lane, moved), rollSelection: selection }, 1),
+    requests: [{ _tag: "Notes", phrase, chan, notes: ops }],
+  }
+}
 
 /** Capture a played note into the deck pattern at the engine's current step. */
 export const seqCapture = (
@@ -536,7 +1264,7 @@ export const seqPollState = (
   decks: ReadonlyArray<Deck>,
   scene = state.phrase,
 ): SeqModel => {
-  if (seq.pending !== 0 || !state.ok || state.phrase !== scene) return seq
+  if (seq.pending !== 0 || seq.rollDrag !== null || !state.ok || state.phrase !== scene) return seq
   return applySeqState(seq, state, decks)
 }
 

@@ -1387,6 +1387,66 @@ def seq_note(sim: dict, body: dict) -> dict:
     return seq_state_view(sim, phrase)
 
 
+def seq_notes(sim: dict, body: dict) -> dict:
+    phrase = body.get("phrase", 0)
+    if isinstance(phrase, bool) or not isinstance(phrase, int) or not (0 <= phrase < len(sim["seq"]["scenes"])):
+        raise ApiError(400, f"phrase {phrase} out of range (0..{len(sim['seq']['scenes'])})")
+    chan = body.get("chan")
+    if isinstance(chan, bool) or not isinstance(chan, int) or not (0 <= chan <= 15):
+        raise ApiError(400, f"chan {chan} out of range 0..15")
+    edits = body.get("notes", [])
+    if not isinstance(edits, list):
+        raise ApiError(400, "notes must be an array")
+    if len(edits) > 1024:
+        raise ApiError(400, "notes batch too large (max 1024)")
+    lane = scene_lane(sim, phrase, chan)
+    steps = int(lane.get("steps", DEFAULT_STEPS))
+    prepared = []
+    for edit in edits:
+        if not isinstance(edit, dict):
+            raise ApiError(400, "each note edit must be an object")
+        step = edit.get("step")
+        note = edit.get("note")
+        for name, v in (("step", step), ("note", note)):
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise ApiError(400, f"{name} must be an integer")
+        if not (0 <= note <= 127):
+            raise ApiError(400, f"note {note} out of range 0..127")
+        if step < 0:
+            raise ApiError(400, f"step {step} out of range")
+        velocity = edit.get("velocity", 100)
+        if velocity is None:
+            velocity = 100
+        if isinstance(velocity, bool) or not isinstance(velocity, int) or not (0 <= velocity <= 127):
+            raise ApiError(400, f"velocity {velocity} out of range 0..127")
+        duration = edit.get("duration", 1.0)
+        if duration is None:
+            duration = 1.0
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+            raise ApiError(400, "duration must be a number")
+        duration = float(duration)
+        if not math.isfinite(duration) or not (0 < duration <= 1024):
+            raise ApiError(400, f"duration {duration} out of range (0, 1024]")
+        remove = edit.get("remove", False) is True
+        if not remove and step >= steps:
+            raise ApiError(
+                400, f"step {step} out of range: pattern {lane.get('pattern')} has {steps} steps"
+            )
+        prepared.append((step, note, velocity, duration, remove))
+    if not prepared:
+        return seq_state_view(sim, phrase)
+    lane.setdefault("undo", []).append(deep(lane.get("notes", [])))
+    lane["redo"] = []
+    notes = lane.get("notes", [])
+    for step, note, velocity, duration, remove in prepared:
+        notes = [n for n in notes if not (n.get("step") == step and n.get("note") == note)]
+        if not remove:
+            notes.append({"step": step, "note": note, "velocity": velocity, "duration": duration})
+    lane["notes"] = notes
+    touch(sim)
+    return seq_state_view(sim, phrase)
+
+
 def seq_clear(sim: dict, body: dict) -> dict:
     phrase = body.get("phrase", 0)
     if isinstance(phrase, bool) or not isinstance(phrase, int) or not (0 <= phrase < len(sim["seq"]["scenes"])):
@@ -3021,6 +3081,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/seq/note":
                 body = self.read_json()
                 self.send_json(seq_note(SIM, body))
+                return
+            if path == "/api/seq/notes":
+                body = self.read_json(allow_empty=True)
+                self.send_json(seq_notes(SIM, body))
                 return
             if path == "/api/seq/clear":
                 body = self.read_json(allow_empty=True)

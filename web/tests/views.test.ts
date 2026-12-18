@@ -844,10 +844,12 @@ describe("roll editor controls and cells (issue 024)", () => {
       ).toEqual(["1 step", "2 steps", "4 steps", "8 steps", "16 steps"])
 
       const hint = Locator.textOf(s.get(Locator.attr("id", "seq-hint")))
-      expect(hint).toContain("drag to paint / erase")
+      expect(hint).toContain("drag empty cells to paint")
+      expect(hint).toContain("click notes to remove")
+      expect(hint).toContain("edge to resize")
+      expect(hint).toContain("space play/stop")
       expect(hint).toContain("gate")
       expect(hint).toContain("velocity")
-      expect(hint).toContain("oct")
 
       s.click(Locator.attr("id", "seq-roll-oct-down"))
       s.click(Locator.attr("id", "seq-roll-oct-up"))
@@ -925,7 +927,7 @@ describe("roll editor controls and cells (issue 024)", () => {
     const base = rollModel()
     const dragging: AppModel = {
       ...base,
-      seq: { ...base.seq, rollDrag: { deckId: 2, pointerId: 7, mode: "paint" } },
+      seq: { ...base.seq, rollDrag: { _tag: "Paint", deckId: 2, pointerId: 7 } },
     }
     const s = HtmlScene.start(
       recordHarness(dragging, (h, m) => seqNode(h, m), messages),
@@ -955,7 +957,102 @@ describe("roll editor controls and cells (issue 024)", () => {
       AppMessage.SeqRollDragEnter({ deckId: 2, step: 3, note: 62, pointerId: 7 }),
       AppMessage.SeqRollDragEnd({ pointerId: 7 }),
       AppMessage.ClickedSeqRollCell({ deckId: 2, step: 4, note: 62 }),
-      AppMessage.ClickedSeqRollCell({ deckId: 2, step: 4, note: 62 }),
+    ])
+  })
+
+  test("roll tools, selection actions, note moves, resize handles and ruler emit messages", () => {
+    const messages: AppMessage[] = []
+    const base = rollModel()
+    const selected: AppModel = {
+      ...base,
+      seq: {
+        ...base.seq,
+        rollSelection: [{ step: 0, note: 60 }],
+        rollClipboard: [{ step: 0, note: 60, velocity: 90, duration: 4 }],
+      },
+    }
+    const s = HtmlScene.start(recordHarness(selected, (h, m) => seqNode(h, m), messages), {})
+    s.expectMount(RollDragMount({ deckId: 2 }))
+    const cell = (step: number, note: number) =>
+      Locator.and(Locator.attr("data-step", String(step)), Locator.attr("data-note", String(note)))
+    const ruler = (step: number) =>
+      Locator.and(Locator.className("roll-ruler-cell"), Locator.attr("data-step", String(step)))
+    const handle = Locator.and(
+      Locator.className("roll-resize"),
+      Locator.attr("data-resize-step", "0"),
+      Locator.attr("data-resize-note", "60"),
+    )
+    const pointer = (pointerId: number, extra: Partial<{ ctrl: boolean; shift: boolean }> = {}) => ({
+      button: 0,
+      x: 0,
+      y: 0,
+      shift: extra.shift ?? false,
+      ctrl: extra.ctrl ?? false,
+      alt: false,
+      meta: false,
+      pointerId,
+      pointerType: "mouse",
+    })
+
+    expect(attrsOf(s.query(Locator.attr("id", "seq-roll-draw")))["aria-pressed"]).toBe("true")
+    expect(attrsOf(s.query(Locator.attr("id", "seq-roll-select")))["aria-pressed"]).toBe("false")
+    s.click(Locator.attr("id", "seq-roll-select"))
+    s.click(Locator.attr("id", "seq-roll-select-all"))
+    s.click(Locator.attr("id", "seq-roll-deselect"))
+    s.click(Locator.attr("id", "seq-roll-copy"))
+    s.click(Locator.attr("id", "seq-roll-cut"))
+    s.click(Locator.attr("id", "seq-roll-paste"))
+    s.click(Locator.attr("id", "seq-roll-duplicate"))
+    s.click(Locator.attr("id", "seq-roll-delete"))
+
+    // Covered cell: drag moves the note (pointer cell is step 1 tail of note 0).
+    s.fire(cell(1, 60), "pointerdown", pointer(9))
+    // Ctrl/Shift click selects the owning note instead of dragging.
+    s.fire(cell(1, 60), "pointerdown", pointer(10, { shift: true }))
+    // Empty cell in draw mode paints; the select tool starts a marquee.
+    s.fire(cell(2, 62), "pointerdown", pointer(11))
+    // Resize handle and ruler own their gestures.
+    s.fire(handle, "pointerdown", pointer(12))
+    s.fire(ruler(5), "pointerdown", pointer(13))
+    // Right-click deletes the owning note.
+    s.fire(cell(0, 60), "contextmenu", pointer(14))
+
+    expect(messages).toEqual([
+      AppMessage.ClickedSeqRollTool({ tool: "select" }),
+      AppMessage.ClickedSeqRollSelectAll(),
+      AppMessage.ClickedSeqRollClearSelection(),
+      AppMessage.ClickedSeqRollCopy(),
+      AppMessage.ClickedSeqRollCut(),
+      AppMessage.ClickedSeqRollPaste(),
+      AppMessage.ClickedSeqRollDuplicate(),
+      AppMessage.ClickedSeqRollDelete(),
+      AppMessage.SeqRollMoveStart({ deckId: 2, step: 1, note: 60, pointerId: 9 }),
+      AppMessage.SeqRollSelectNote({ deckId: 2, step: 0, note: 60, additive: true }),
+      AppMessage.SeqRollDragStart({ deckId: 2, step: 2, note: 62, pointerId: 11 }),
+      AppMessage.SeqRollResizeStart({ deckId: 2, step: 0, note: 60, pointerId: 12 }),
+      AppMessage.SeqRollRangeStart({ deckId: 2, step: 5, pointerId: 13 }),
+      AppMessage.SeqRollNoteDelete({ deckId: 2, step: 0, note: 60 }),
+    ])
+
+    // Select tool turns an empty-cell drag into a marquee.
+    const selectTool: AppModel = { ...base, seq: { ...base.seq, rollTool: "select" } }
+    const marqueeMessages: AppMessage[] = []
+    const m = HtmlScene.start(
+      recordHarness(selectTool, (h, m) => seqNode(h, m), marqueeMessages),
+      {},
+    )
+    m.expectMount(RollDragMount({ deckId: 2 }))
+    m.fire(cell(2, 62), "pointerdown", pointer(21))
+    m.fire(ruler(4), "pointerdown", pointer(22))
+    expect(marqueeMessages).toEqual([
+      AppMessage.SeqRollMarqueeStart({
+        deckId: 2,
+        step: 2,
+        note: 62,
+        pointerId: 21,
+        additive: false,
+      }),
+      AppMessage.SeqRollRangeStart({ deckId: 2, step: 4, pointerId: 22 }),
     ])
   })
 

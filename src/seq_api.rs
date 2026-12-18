@@ -120,6 +120,29 @@ pub struct NoteReq {
     pub phrase: u8,
 }
 
+/// One edit in an atomic `/api/seq/notes` batch (same fields as `NoteReq`
+/// without `chan`/`phrase`).
+#[derive(serde::Deserialize)]
+pub struct NoteEditReq {
+    pub step: u32,
+    pub note: u8,
+    #[serde(default)]
+    pub velocity: Option<u8>,
+    #[serde(default)]
+    pub duration: Option<f32>,
+    #[serde(default)]
+    pub remove: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct NotesReq {
+    pub chan: u8,
+    #[serde(default)]
+    pub phrase: u8,
+    #[serde(default)]
+    pub notes: Vec<NoteEditReq>,
+}
+
 #[derive(serde::Deserialize, Default)]
 pub struct ClearReq {
     #[serde(default)]
@@ -928,6 +951,122 @@ pub async fn note_view(rpc: &SeqRpc, req: &NoteReq) -> Result<SeqStateView, SeqA
         .map_err(SeqApiError::Seq)
 }
 
+/// Validate one batch note edit (pitch, velocity, duration).
+fn validate_note_edit(edit: &NoteEditReq) -> Result<(u8, f32), SeqApiError> {
+    if edit.note > 127 {
+        return Err(bad_request(format!("note {} out of range 0..127", edit.note)));
+    }
+    let velocity = edit.velocity.unwrap_or(DEFAULT_VELOCITY);
+    if velocity > 127 {
+        return Err(bad_request(format!(
+            "velocity {velocity} out of range 0..127"
+        )));
+    }
+    let duration = edit.duration.unwrap_or(DEFAULT_DURATION);
+    if !(duration.is_finite() && duration > 0.0 && duration <= 1024.0) {
+        return Err(bad_request(format!(
+            "duration {duration} out of range (0, 1024]"
+        )));
+    }
+    Ok((velocity, duration))
+}
+
+/// `POST /api/seq/notes` `{chan, phrase?, notes:[{step, note, velocity?,
+/// duration?, remove?}, ...]}`.
+///
+/// Applies an ordered note-edit batch (removals and adds/replacements) to the
+/// deck's pattern and saves exactly one undo snapshot, so a selection move,
+/// resize, paste, duplicate or delete undoes atomically like the native editor.
+/// Empty batches are a read-only state reply.
+pub async fn notes(rpc: &SeqRpc, req: &NotesReq) -> Result<Value, SeqApiError> {
+    let view = notes_view(rpc, req).await?;
+    to_value(&view).map_err(SeqApiError::Seq)
+}
+
+const MAX_NOTE_BATCH: usize = 1024;
+
+pub async fn notes_view(rpc: &SeqRpc, req: &NotesReq) -> Result<SeqStateView, SeqApiError> {
+    validate_chan(req.chan)?;
+    validate_phrase(rpc, req.phrase).await?;
+    if req.notes.len() > MAX_NOTE_BATCH {
+        return Err(bad_request(format!(
+            "notes batch too large: {} (max {MAX_NOTE_BATCH})",
+            req.notes.len()
+        )));
+    }
+    if req.notes.is_empty() {
+        return state_view_for_phrase(rpc, req.phrase)
+            .await
+            .map_err(SeqApiError::Seq);
+    }
+    let mut prepared: Vec<(u8, f32)> = Vec::with_capacity(req.notes.len());
+    for edit in &req.notes {
+        prepared.push(validate_note_edit(edit)?);
+    }
+    let has_adds = req.notes.iter().any(|edit| !edit.remove);
+    let pattern = if has_adds {
+        Some(ensure_pattern(rpc, req.phrase, req.chan).await?)
+    } else {
+        rpc.get_pattern(
+            SEQ_SCENE,
+            req.phrase,
+            req.chan,
+            SEQ_TRACK,
+            SEQ_PATTERN_POSITION,
+        )
+        .await?
+    };
+    let Some(pattern) = pattern else {
+        return state_view_for_phrase(rpc, req.phrase)
+            .await
+            .map_err(SeqApiError::Seq);
+    };
+    let ppqn = rpc.get_ppqn().await?;
+    let shape = pattern_shape(rpc, pattern, ppqn).await?;
+    for edit in &req.notes {
+        if !edit.remove && edit.step >= shape.steps {
+            return Err(bad_request(format!(
+                "step {} out of range: pattern {pattern} has {} steps",
+                edit.step, shape.steps
+            )));
+        }
+    }
+    let mut calls: Vec<(&'static str, Value)> = Vec::with_capacity(req.notes.len() + 2);
+    calls.push(("selectPattern", json!([pattern])));
+    let mut add_replies: Vec<(usize, u32, u8)> = Vec::new();
+    for (edit, (velocity, duration)) in req.notes.iter().zip(prepared) {
+        if edit.remove {
+            calls.push(("removeNote", json!([edit.step, edit.note])));
+        } else {
+            let index = calls.len();
+            calls.push((
+                "addNote",
+                json!([edit.step, edit.note, velocity, duration, 0.0]),
+            ));
+            add_replies.push((index, edit.step, edit.note));
+        }
+    }
+    calls.push(("savePatternSnapshot", json!([])));
+    let replies = rpc.call_batch(&calls).await?;
+    for (index, step, note) in add_replies {
+        let reply = replies.get(index).ok_or_else(|| {
+            SeqApiError::Seq(SeqError::Rpc(format!(
+                "addNote({step}, {note}) on channel {}: missing bridge reply",
+                req.chan
+            )))
+        })?;
+        let added = expect_bool(&reply.result, "addNote")?;
+        if !added {
+            return Err(bad_request(format!(
+                "addNote rejected step {step} note {note}"
+            )));
+        }
+    }
+    state_view_for_phrase(rpc, req.phrase)
+        .await
+        .map_err(SeqApiError::Seq)
+}
+
 /// `POST /api/seq/clear` `{chan?, phrase?}`: clear the deck's pattern in
 /// `phrase` (all lanes when `chan` is omitted).
 pub async fn clear(rpc: &SeqRpc, req: &ClearReq) -> Result<Value, SeqApiError> {
@@ -1327,6 +1466,38 @@ mod tests {
                 matches!(parse_timing_update(&bad), Err(SeqApiError::BadRequest(_))),
                 "expected 400 for {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn note_batch_validation_checks_pitch_velocity_and_duration() {
+        let ok = NoteEditReq {
+            step: 3,
+            note: 64,
+            velocity: Some(90),
+            duration: Some(4.0),
+            remove: false,
+        };
+        assert_eq!(validate_note_edit(&ok).unwrap(), (90, 4.0));
+        let defaults = NoteEditReq {
+            step: 0,
+            note: 60,
+            velocity: None,
+            duration: None,
+            remove: true,
+        };
+        assert_eq!(validate_note_edit(&defaults).unwrap(), (100, 1.0));
+        for bad in [
+            NoteEditReq { note: 128, ..ok },
+            NoteEditReq { velocity: Some(128), ..ok },
+            NoteEditReq { duration: Some(0.0), ..ok },
+            NoteEditReq { duration: Some(f32::NAN), ..ok },
+            NoteEditReq { duration: Some(1025.0), ..ok },
+        ] {
+            assert!(matches!(
+                validate_note_edit(&bad),
+                Err(SeqApiError::BadRequest(_))
+            ));
         }
     }
 

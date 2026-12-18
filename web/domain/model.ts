@@ -715,10 +715,70 @@ export const SeqLane = Schema.Struct({
   meta: Schema.optional(Schema.Array(SeqNote)),
 })
 export type SeqLane = typeof SeqLane.Type
-export const SeqRollDrag = Schema.Struct({
-  deckId: Schema.Int,
-  pointerId: Schema.Int,
-  mode: Schema.Literals(["paint", "erase"]),
+
+/** Active piano-roll tool (FL Studio Draw / Select tools). */
+export const SeqRollTool = Schema.Literals(["draw", "select"])
+export type SeqRollTool = typeof SeqRollTool.Type
+
+/** Stable reference to a note by its start cell (pitch + start step). */
+export const SeqNoteRef = Schema.Struct({ step: Schema.Int, note: Schema.Int })
+export type SeqNoteRef = typeof SeqNoteRef.Type
+
+/** Inclusive step range selected on the roll's time ruler. */
+export const SeqRollTimeRange = Schema.Struct({
+  start: Schema.Int,
+  end: Schema.Int,
+})
+export type SeqRollTimeRange = typeof SeqRollTimeRange.Type
+
+/**
+ * Active pointer gesture on the piano roll. Paint commits note-by-note;
+ * move/resize preview the transform in the lane locally and commit one atomic
+ * batch on release; marquee/range only resolve a selection on release.
+ */
+export const SeqRollDrag = UiSchema.TaggedEnum({
+  Paint: { deckId: Schema.Int, pointerId: Schema.Int },
+  Move: {
+    deckId: Schema.Int,
+    pointerId: Schema.Int,
+    base: Schema.Array(SeqNote),
+    selection: Schema.Array(SeqNoteRef),
+    baseSelection: Schema.Array(SeqNoteRef),
+    anchorStep: Schema.Int,
+    anchorNote: Schema.Int,
+    deltaStep: Schema.Int,
+    deltaNote: Schema.Int,
+    /** True once the pointer crossed into another cell (a drag, not a click). */
+    moved: Schema.Boolean,
+  },
+  Resize: {
+    deckId: Schema.Int,
+    pointerId: Schema.Int,
+    base: Schema.Array(SeqNote),
+    selection: Schema.Array(SeqNoteRef),
+    baseSelection: Schema.Array(SeqNoteRef),
+    anchorStep: Schema.Int,
+    anchorNote: Schema.Int,
+    deltaStep: Schema.Int,
+  },
+  Marquee: {
+    deckId: Schema.Int,
+    pointerId: Schema.Int,
+    anchorStep: Schema.Int,
+    anchorNote: Schema.Int,
+    step: Schema.Int,
+    note: Schema.Int,
+    additive: Schema.Boolean,
+    baseSelection: Schema.Array(SeqNoteRef),
+  },
+  Range: {
+    deckId: Schema.Int,
+    pointerId: Schema.Int,
+    anchorStep: Schema.Int,
+    step: Schema.Int,
+    baseSelection: Schema.Array(SeqNoteRef),
+    previousRange: Schema.NullOr(SeqRollTimeRange),
+  },
 })
 export type SeqRollDrag = typeof SeqRollDrag.Type
 export const SeqPlayStep = Schema.Struct({ chan: Schema.Int, step: Schema.Int })
@@ -742,6 +802,14 @@ export const SeqModel = Schema.Struct({
   rollVelocity: Schema.Int,
   /** Duration in steps applied to newly painted roll notes (1/2/4/8/16). */
   rollDuration: Schema.Number,
+  /** Active roll tool: draw paints on empty cells, select drags a marquee. */
+  rollTool: SeqRollTool,
+  /** Selected notes in the focused lane (by start key). */
+  rollSelection: Schema.Array(SeqNoteRef),
+  /** Time range selected on the roll ruler (inclusive steps), if any. */
+  rollTimeRange: Schema.NullOr(SeqRollTimeRange),
+  /** Internal note clipboard (notes keep their source positions). */
+  rollClipboard: Schema.Array(SeqNote),
   /** Active pointer gesture on the roll, cleared on pointer end/blur/scene change. */
   rollDrag: Schema.NullOr(SeqRollDrag),
   playSteps: Schema.Array(SeqPlayStep),
@@ -778,6 +846,10 @@ export const EMPTY_SEQ: SeqModel = {
   lanes: [],
   rollVelocity: 100,
   rollDuration: 1,
+  rollTool: "draw",
+  rollSelection: [],
+  rollTimeRange: null,
+  rollClipboard: [],
   rollDrag: null,
   playSteps: [],
   notePrefs: [],

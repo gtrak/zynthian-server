@@ -388,7 +388,7 @@ browserTest("knob and mixer values hold after 2s and reject a stale /api/state p
   }
 })
 
-browserTest("piano roll drag paints/erases, metadata round-trips, undo/redo and clear deck work", async () => {
+browserTest("piano roll paints, moves, resizes, selects/copies/pastes and clears", async () => {
   const scene0Before = await H.seqSceneSignature(0)
   const scenesBefore = await H.getSeqScenes()
   const scene0Name = scenesBefore.scenes.find((s: any) => s.index === 0)?.name
@@ -474,6 +474,19 @@ browserTest("piano roll drag paints/erases, metadata round-trips, undo/redo and 
       const { page } = desktop
       await selectSceneAndRoll(page)
 
+      // Space starts/stops the selected scene even while a roll button has focus.
+      await page.locator("#seq-roll-draw").click()
+      await page.keyboard.press("Space")
+      await H.waitFor(
+        "space started scene transport",
+        async () => (await H.getJson<any>(`/api/seq/scene/${temp.index}`)).playing === true,
+      )
+      await page.keyboard.press("Space")
+      await H.waitFor(
+        "space stopped scene transport",
+        async () => (await H.getJson<any>(`/api/seq/scene/${temp.index}`)).playing === false,
+      )
+
       // Pitch octave +/- round-trip.
       const rangeBefore = await page.locator("#seq-roll-range").innerText()
       await page.locator("#seq-roll-oct-up").click()
@@ -521,15 +534,94 @@ browserTest("piano roll drag paints/erases, metadata round-trips, undo/redo and 
       )
       await waitCellClasses(page, pitch, ["on", "tail", "on"])
 
-      // Drag erase back across the same cells.
-      await dragCells(page, pitch, [0, 1, 2])
-      await H.waitSeq("roll drag erased notes", (s) => laneNotes(s, chan).length === 0, temp.index)
-      await H.waitFor(
-        "roll cells cleared",
-        async () => (await page.locator("#seq-grid .roll-cell.on, #seq-grid .roll-cell.tail").count()) === 0,
+      // Translate the second note by dragging its body to step 4, pitch + 1.
+      const targetPitch = pitch + 1
+      const moveFrom = cellLocator(page, 2, pitch)
+      const moveTo = cellLocator(page, 4, targetPitch)
+      await moveFrom.scrollIntoViewIfNeeded()
+      const moveFromBox = await moveFrom.boundingBox()
+      const moveToBox = await moveTo.boundingBox()
+      if (!moveFromBox || !moveToBox) throw new Error("move cells have no box")
+      await page.mouse.move(moveFromBox.x + moveFromBox.width * 0.3, moveFromBox.y + moveFromBox.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(
+        moveToBox.x + moveToBox.width * 0.3,
+        moveToBox.y + moveToBox.height / 2,
+        { steps: 6 },
+      )
+      await page.mouse.up()
+      await H.waitSeq(
+        "roll move translated the note",
+        (s) => {
+          const notes = laneNotes(s, chan)
+          return (
+            notes.some((n: any) => n.step === 4 && n.note === targetPitch && Number(n.duration) === 2) &&
+            !notes.some((n: any) => n.step === 2 && n.note === pitch)
+          )
+        },
+        temp.index,
       )
 
-      // Paint one note, undo -> empty, redo -> back.
+      // Resize the first note from 2 to 4 steps by dragging its right-edge handle.
+      const resizeHandle = page
+        .locator(`#seq-grid .roll-resize[data-resize-step="0"][data-resize-note="${pitch}"]`)
+        .first()
+      await resizeHandle.scrollIntoViewIfNeeded()
+      const handleBox = await resizeHandle.boundingBox()
+      const endBox = await cellLocator(page, 3, pitch).boundingBox()
+      if (!handleBox || !endBox) throw new Error("resize handle or end cell has no box")
+      await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(endBox.x + endBox.width / 2, endBox.y + endBox.height / 2, { steps: 6 })
+      await page.mouse.up()
+      await H.waitSeq(
+        "roll resize changed the note length",
+        (s) =>
+          laneNotes(s, chan).some(
+            (n: any) => n.step === 0 && n.note === pitch && Number(n.duration) === 4,
+          ),
+        temp.index,
+      )
+
+      // Select all, copy, set a pasting range on the ruler, paste, delete the pasted selection.
+      await page.locator("#seq-roll-select-all").click()
+      await page.locator("#seq-roll-copy").click()
+      const ruler = page.locator(`#seq-grid .roll-ruler-cell[data-step="8"]`).first()
+      await ruler.scrollIntoViewIfNeeded()
+      await ruler.click()
+      await page.locator("#seq-roll-paste").click()
+      await H.waitSeq(
+        "roll paste placed notes at the range start",
+        (s) => {
+          const notes = laneNotes(s, chan)
+          return (
+            notes.some((n: any) => n.step === 8 && n.note === pitch && Number(n.duration) === 4) &&
+            notes.some((n: any) => n.step === 12 && n.note === targetPitch && Number(n.duration) === 2)
+          )
+        },
+        temp.index,
+      )
+      await page.locator("#seq-roll-delete").click()
+      await H.waitSeq(
+        "roll delete removed the pasted selection",
+        (s) => {
+          const notes = laneNotes(s, chan)
+          return (
+            notes.some((n: any) => n.step === 0 && n.note === pitch) &&
+            notes.some((n: any) => n.step === 4 && n.note === targetPitch) &&
+            !notes.some((n: any) => n.step === 8 || n.step === 12)
+          )
+        },
+        temp.index,
+      )
+
+      // Two-step clear deck confirm clears the focused lane.
+      await page.locator("#seq-clear").click()
+      await H.waitText(page, "#seq-clear", "confirm clear deck?")
+      await page.locator("#seq-clear").click()
+      await H.waitSeq("clear deck emptied the lane", (s) => laneNotes(s, chan).length === 0, temp.index)
+
+      // Paint one note, undo -> empty, redo -> back, then clear.
       await cellLocator(page, 0, pitch).click()
       await H.waitSeq(
         "single roll note painted",
@@ -544,19 +636,16 @@ browserTest("piano roll drag paints/erases, metadata round-trips, undo/redo and 
         (s) => laneNotes(s, chan).some((n: any) => n.step === 0 && n.note === pitch),
         temp.index,
       )
-
-      // Two-step clear deck confirm clears the focused lane.
-      await page.locator("#seq-clear").click()
-      await H.waitText(page, "#seq-clear", "confirm clear deck?")
-      await page.locator("#seq-clear").click()
-      await H.waitSeq("clear deck emptied the lane", (s) => laneNotes(s, chan).length === 0, temp.index)
+      // A plain click on an existing note toggles it off in Draw mode.
+      await cellLocator(page, 0, pitch).click()
+      await H.waitSeq("click removed the note", (s) => laneNotes(s, chan).length === 0, temp.index)
       expect(await H.horizontalOverflow(page)).toBe(false)
       expect(desktop.errors).toEqual([])
     }
     await desktop.close()
     desktop = null
 
-    // Compact drag paint/erase + controls.
+    // Compact paint/resize/delete + controls.
     compact = await open(H.VIEWPORTS.compact, "#/seq")
     {
       const { page } = compact
@@ -605,8 +694,29 @@ browserTest("piano roll drag paints/erases, metadata round-trips, undo/redo and 
       )
       await waitCellClasses(page, pitch, ["on", "tail", "on"])
 
-      await dragCells(page, pitch, [0, 1, 2])
-      await H.waitSeq("compact roll drag erased notes", (s) => laneNotes(s, chan).length === 0, temp.index)
+      // Compact resize via the note-end handle, then select all + delete.
+      const resizeHandle = page
+        .locator(`#seq-grid .roll-resize[data-resize-step="0"][data-resize-note="${pitch}"]`)
+        .first()
+      await resizeHandle.scrollIntoViewIfNeeded()
+      const handleBox = await resizeHandle.boundingBox()
+      const endBox = await cellLocator(page, 3, pitch).boundingBox()
+      if (!handleBox || !endBox) throw new Error("compact resize handle or end cell has no box")
+      await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(endBox.x + endBox.width / 2, endBox.y + endBox.height / 2, { steps: 6 })
+      await page.mouse.up()
+      await H.waitSeq(
+        "compact roll resize changed the note length",
+        (s) =>
+          laneNotes(s, chan).some(
+            (n: any) => n.step === 0 && n.note === pitch && Number(n.duration) === 4,
+          ),
+        temp.index,
+      )
+      await page.locator("#seq-roll-select-all").click()
+      await page.locator("#seq-roll-delete").click()
+      await H.waitSeq("compact roll delete emptied the lane", (s) => laneNotes(s, chan).length === 0, temp.index)
       expect(await H.horizontalOverflow(page)).toBe(false)
       expect(compact.errors).toEqual([])
     }

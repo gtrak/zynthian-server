@@ -15,7 +15,9 @@ import {
   laneForDeck,
   noteCovering,
   notesAt,
+  noteSpan,
   seqArrangementStatusText,
+  seqLaneNotes,
   seqLengthChoices,
   seqRecordStatusText,
   seqTimingFieldText,
@@ -645,12 +647,92 @@ const arrangementPanel = (h: H, model: AppModel) => {
   )
 }
 
-const rollTools = (h: H, model: AppModel, low: number, high: number) => {
+const rollTools = (h: H, model: AppModel, low: number, high: number, lane: SeqLane) => {
   const durations = SEQ_ROLL_DURATIONS.includes(model.seq.rollDuration)
     ? SEQ_ROLL_DURATIONS
     : [...SEQ_ROLL_DURATIONS, model.seq.rollDuration].sort((a, b) => a - b)
   const durationText = String(model.seq.rollDuration)
+  const hasNotes = seqLaneNotes(lane).length > 0
+  const hasSelection = model.seq.rollSelection.length > 0
+  const hasClipboard = model.seq.rollClipboard.length > 0
+  const draw = model.seq.rollTool === "draw"
   return h.div.class("seq-roll-tools").children(
+    h.div
+      .class("seg seq-roll-modes")
+      .attrs({ role: "group", "aria-label": "Piano roll tool" })
+      .children(
+        h.button
+          .id("seq-roll-draw")
+          .class("tab", draw && "on")
+          .attrs({
+            type: "button",
+            title: "draw tool: paint empty cells, drag notes to move, drag a note edge to resize",
+            "aria-pressed": `${draw}`,
+          })
+          .on("click", () => AppMessage.ClickedSeqRollTool({ tool: "draw" }))
+          .children("draw"),
+        h.button
+          .id("seq-roll-select")
+          .class("tab", !draw && "on")
+          .attrs({
+            type: "button",
+            title: "select tool: drag a marquee across notes",
+            "aria-pressed": `${!draw}`,
+          })
+          .on("click", () => AppMessage.ClickedSeqRollTool({ tool: "select" }))
+          .children("select"),
+      ),
+    h.div.class("seq-roll-actions").children(
+      h.button
+        .id("seq-roll-select-all")
+        .class("btn tiny")
+        .attrs({ type: "button", title: "select all notes (ctrl+a)", "aria-label": "select all notes" })
+        .disabled(!hasNotes)
+        .on("click", () => AppMessage.ClickedSeqRollSelectAll())
+        .children("all"),
+      h.button
+        .id("seq-roll-deselect")
+        .class("btn tiny")
+        .attrs({ type: "button", title: "clear selection (ctrl+d / esc)", "aria-label": "clear selection" })
+        .disabled(!hasSelection && model.seq.rollTimeRange === null)
+        .on("click", () => AppMessage.ClickedSeqRollClearSelection())
+        .children("none"),
+      h.button
+        .id("seq-roll-copy")
+        .class("btn tiny")
+        .attrs({ type: "button", title: "copy selection (ctrl+c)", "aria-label": "copy notes" })
+        .disabled(!hasNotes)
+        .on("click", () => AppMessage.ClickedSeqRollCopy())
+        .children("copy"),
+      h.button
+        .id("seq-roll-cut")
+        .class("btn tiny")
+        .attrs({ type: "button", title: "cut selection (ctrl+x)", "aria-label": "cut notes" })
+        .disabled(!hasSelection)
+        .on("click", () => AppMessage.ClickedSeqRollCut())
+        .children("cut"),
+      h.button
+        .id("seq-roll-paste")
+        .class("btn tiny")
+        .attrs({ type: "button", title: "paste at the time range start or playhead (ctrl+v)", "aria-label": "paste notes" })
+        .disabled(!hasClipboard)
+        .on("click", () => AppMessage.ClickedSeqRollPaste())
+        .children("paste"),
+      h.button
+        .id("seq-roll-duplicate")
+        .class("btn tiny")
+        .attrs({ type: "button", title: "duplicate selection to the right (ctrl+b)", "aria-label": "duplicate notes" })
+        .disabled(!hasNotes)
+        .on("click", () => AppMessage.ClickedSeqRollDuplicate())
+        .children("dup"),
+      h.button
+        .id("seq-roll-delete")
+        .class("btn tiny danger")
+        .attrs({ type: "button", title: "delete selected notes (del)", "aria-label": "delete selected notes" })
+        .disabled(!hasSelection)
+        .on("click", () => AppMessage.ClickedSeqRollDelete())
+        .children("delete"),
+    ),
     h.button
       .id("seq-roll-oct-down")
       .class("btn tiny")
@@ -771,17 +853,79 @@ export const seqNode = (h: H, model: AppModel) => {
     const low = rollLow
     const high = rollHigh
     const lane = laneForDeck(model.seq, ds, focus.id).lane
+    const laneNotes = seqLaneNotes(lane)
+    const drag = model.seq.rollDrag
     const nodes: unknown[] = []
+    const colFor = (step: number): string => `${2 + step}`
+    const rowFor = (note: number): string => `${2 + (high - note)}`
+    const flowActive = (pointerId: number): boolean =>
+      drag !== null && drag.pointerId === pointerId
+    const selectedRef = (ref: { readonly step: number; readonly note: number }): boolean =>
+      model.seq.rollSelection.some((s) => s.step === ref.step && s.note === ref.note)
+    const inRange = (step: number): boolean =>
+      model.seq.rollTimeRange !== null &&
+      step >= model.seq.rollTimeRange.start &&
+      step <= model.seq.rollTimeRange.end
+
+    // Time ruler: drag across steps to select a range (FL Studio time selection).
+    nodes.push(
+      h.div
+        .class("roll-key roll-corner")
+        .style({ gridColumn: "1", gridRow: "1" })
+        .children(""),
+    )
+    for (let step = 0; step < steps; step++) {
+      const playing = model.seq.playing && model.seq.step === step
+      const range = inRange(step)
+      nodes.push(
+        h.button
+          .class("roll-ruler-cell", step % 4 === 0 && "beat", range && "range", playing && "playing")
+          .style({ gridColumn: colFor(step), gridRow: "1" })
+          .attrs({
+            type: "button",
+            "data-step": String(step),
+            "aria-label": `step ${step + 1} time ruler`,
+            "aria-pressed": `${range}`,
+            title: `step ${step + 1} · drag to select a time range`,
+          })
+          .on(
+            "pointerdown",
+            ({ pointerId, button }) =>
+              button !== 0
+                ? undefined
+                : AppMessage.SeqRollRangeStart({ deckId: focus.id, step, pointerId }),
+            { preventDefault: true },
+          )
+          .on("pointerenter", ({ pointerId }) =>
+            flowActive(pointerId)
+              ? AppMessage.SeqRollDragEnter({ deckId: focus.id, step, note: 0, pointerId })
+              : undefined,
+          )
+          .on("pointerup", ({ pointerId }) =>
+            flowActive(pointerId) ? AppMessage.SeqRollDragEnd({ pointerId }) : undefined,
+          )
+          .on("pointercancel", ({ pointerId }) =>
+            flowActive(pointerId) ? AppMessage.SeqRollDragCancel({ pointerId }) : undefined,
+          )
+          .children(step % 4 === 0 ? String(Math.floor(step / 4) + 1) : ""),
+      )
+    }
+
     for (let note = high; note >= low; note--) {
       const black = !isWhite(note)
+      const row = rowFor(note)
       nodes.push(
-        h.div.class("roll-key", black && "black").children(rollKeyLabel(note)),
+        h.div
+          .class("roll-key", black && "black")
+          .style({ gridColumn: "1", gridRow: row })
+          .children(rollKeyLabel(note)),
       )
       for (let step = 0; step < steps; step++) {
         const covering = noteCovering(lane, step, note)
         const start = covering !== null && covering.step === step
         const tail = covering !== null && covering.step < step
         const covered = covering !== null
+        const selected = covering !== null && selectedRef(covering)
         const playing = model.seq.playing && model.seq.step === step
         const ariaLabel =
           covering !== null
@@ -800,7 +944,10 @@ export const seqNode = (h: H, model: AppModel) => {
               black && "black",
               step % 4 === 0 && "beat",
               playing && "playing",
+              selected && "selected",
+              inRange(step) && "in-range",
             )
+            .style({ gridColumn: colFor(step), gridRow: row })
             .attrs({
               type: "button",
               "data-step": String(step),
@@ -812,33 +959,139 @@ export const seqNode = (h: H, model: AppModel) => {
             })
             .on(
               "pointerdown",
-              ({ pointerId }) =>
-                AppMessage.SeqRollDragStart({ deckId: focus.id, step, note, pointerId }),
+              ({ pointerId, button, ctrl, meta, shift }) => {
+                if (button !== 0) return undefined
+                if (covering !== null) {
+                  if (ctrl || meta || shift) {
+                    return AppMessage.SeqRollSelectNote({
+                      deckId: focus.id,
+                      step: covering.step,
+                      note: covering.note,
+                      additive: true,
+                    })
+                  }
+                  return AppMessage.SeqRollMoveStart({
+                    deckId: focus.id,
+                    step,
+                    note,
+                    pointerId,
+                  })
+                }
+                if (model.seq.rollTool === "select" || ctrl || meta) {
+                  return AppMessage.SeqRollMarqueeStart({
+                    deckId: focus.id,
+                    step,
+                    note,
+                    pointerId,
+                    additive: shift,
+                  })
+                }
+                return AppMessage.SeqRollDragStart({ deckId: focus.id, step, note, pointerId })
+              },
               { preventDefault: true },
             )
             .on("pointerenter", ({ pointerId }) =>
-              model.seq.rollDrag !== null && model.seq.rollDrag.pointerId === pointerId
+              flowActive(pointerId)
                 ? AppMessage.SeqRollDragEnter({ deckId: focus.id, step, note, pointerId })
                 : undefined,
             )
             .on("pointerup", ({ pointerId }) =>
-              model.seq.rollDrag !== null && model.seq.rollDrag.pointerId === pointerId
-                ? AppMessage.SeqRollDragEnd({ pointerId })
-                : undefined,
+              flowActive(pointerId) ? AppMessage.SeqRollDragEnd({ pointerId }) : undefined,
             )
             .on("pointercancel", ({ pointerId }) =>
-              model.seq.rollDrag !== null && model.seq.rollDrag.pointerId === pointerId
-                ? AppMessage.SeqRollDragEnd({ pointerId })
-                : undefined,
+              flowActive(pointerId) ? AppMessage.SeqRollDragCancel({ pointerId }) : undefined,
+            )
+            .on(
+              "contextmenu",
+              () => {
+                if (covering !== null) {
+                  return AppMessage.SeqRollNoteDelete({
+                    deckId: focus.id,
+                    step: covering.step,
+                    note: covering.note,
+                  })
+                }
+                return model.seq.rollSelection.length > 0 || model.seq.rollTimeRange !== null
+                  ? AppMessage.ClickedSeqRollClearSelection()
+                  : undefined
+              },
+              { preventDefault: true },
             )
             .on(
               "keydown",
               ({ key, repeat }) =>
-                !repeat && (key === "Enter" || key === " ")
+                !repeat && key === "Enter"
                   ? AppMessage.ClickedSeqRollCell({ deckId: focus.id, step, note })
                   : undefined,
               { preventDefault: true },
             ),
+        )
+      }
+    }
+
+    // Right-edge resize handles sit above the last cell of every visible note.
+    for (const n of laneNotes) {
+      if (n.note < low || n.note > high) continue
+      if (n.step < 0 || n.step >= steps) continue
+      const endStep = Math.min(steps - 1, n.step + noteSpan(n) - 1)
+      const selected = selectedRef(n)
+      nodes.push(
+        h.button
+          .class("roll-resize", selected && "selected")
+          .style({ gridColumn: colFor(endStep), gridRow: rowFor(n.note) })
+          .attrs({
+            type: "button",
+            "data-resize-step": String(n.step),
+            "data-resize-note": String(n.note),
+            "aria-label": `resize ${noteLabel(n.note)} note`,
+            title: `drag to resize ${noteLabel(n.note)} (${noteSpan(n)} steps)`,
+          })
+          .on(
+            "pointerdown",
+            ({ pointerId, button }) =>
+              button !== 0
+                ? undefined
+                : AppMessage.SeqRollResizeStart({
+                    deckId: focus.id,
+                    step: n.step,
+                    note: n.note,
+                    pointerId,
+                  }),
+            { preventDefault: true },
+          )
+          .on("pointerenter", ({ pointerId }) =>
+            flowActive(pointerId)
+              ? AppMessage.SeqRollDragEnter({
+                  deckId: focus.id,
+                  step: endStep,
+                  note: n.note,
+                  pointerId,
+                })
+              : undefined,
+          )
+          .on("pointerup", ({ pointerId }) =>
+            flowActive(pointerId) ? AppMessage.SeqRollDragEnd({ pointerId }) : undefined,
+          )
+          .on("pointercancel", ({ pointerId }) =>
+            flowActive(pointerId) ? AppMessage.SeqRollDragCancel({ pointerId }) : undefined,
+          ),
+      )
+    }
+
+    if (drag !== null && drag._tag === "Marquee") {
+      const loStep = Math.max(0, Math.min(steps - 1, Math.min(drag.anchorStep, drag.step)))
+      const hiStep = Math.max(0, Math.min(steps - 1, Math.max(drag.anchorStep, drag.step)))
+      const topNote = Math.min(high, Math.max(drag.anchorNote, drag.note))
+      const bottomNote = Math.max(low, Math.min(drag.anchorNote, drag.note))
+      if (topNote >= bottomNote) {
+        nodes.push(
+          h.div
+            .class("roll-marquee")
+            .style({
+              gridColumn: `${colFor(loStep)} / span ${hiStep - loStep + 1}`,
+              gridRow: `${rowFor(topNote)} / span ${topNote - bottomNote + 1}`,
+            })
+            .children(),
         )
       }
     }
@@ -881,7 +1134,7 @@ export const seqNode = (h: H, model: AppModel) => {
       h.span.class("spacer"),
       h.span.class("seq-editor-deck").children(focus !== null ? deckTitle(focus) : "no deck focused"),
       h.span.class("seq-editor-view").children(roll && focus !== null ? "piano roll" : "steps"),
-      roll ? rollTools(h, model, rollLow, rollHigh) : null,
+      roll ? rollTools(h, model, rollLow, rollHigh, laneForDeck(model.seq, ds, focus?.id ?? 0).lane) : null,
     ),
     h.div.class("seq-grid-scroll").children(grid),
   )

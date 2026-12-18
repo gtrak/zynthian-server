@@ -9,6 +9,8 @@ import {
   laneOr,
   noteAt,
   noteCovering,
+  noteEditOpsBetween,
+  noteSpan,
   notesAt,
   playStepFor,
   seqPaintNote,
@@ -22,9 +24,28 @@ import {
   seqPollFailed,
   seqPollPlayhead,
   seqPollState,
+  seqRollClearSelection,
+  seqRollCopy,
+  seqRollCut,
+  seqRollDeleteNote,
+  seqRollDeleteSelection,
+  seqRollDragCancel,
   seqRollDragEnd,
   seqRollDragEnter,
   seqRollDragStart,
+  seqRollDuplicate,
+  seqRollMarqueeEnter,
+  seqRollMarqueeStart,
+  seqRollMoveEnter,
+  seqRollMoveStart,
+  seqRollNudge,
+  seqRollPaste,
+  seqRollRangeEnter,
+  seqRollRangeStart,
+  seqRollResizeEnter,
+  seqRollResizeStart,
+  seqRollSelectAll,
+  seqRollSelectNote,
   seqSetLength,
   seqSetNotePref,
   seqSetTempo,
@@ -313,7 +334,7 @@ describe("drag piano roll pure core", () => {
     expect(paint.requests[0]).toMatchObject({ _tag: "NoteAdd", velocity: 1, duration: 1 })
   })
 
-  test("drag start paints empty cells and starts erase mode on notes or tails", () => {
+  test("drag start paints empty cells only; covered notes are moved/resized, not erased", () => {
     const decks = decksOf(baseModel())
     const empty = { ...EMPTY_SEQ, rollVelocity: 110, rollDuration: 4 }
     const single = seqPaintNote(empty, decks, 2, 3, 62)
@@ -331,7 +352,7 @@ describe("drag piano roll pure core", () => {
       { _tag: "NoteAdd", phrase: 0, chan: 0, step: 3, note: 62, velocity: 110, duration: 4 },
     ])
     expect(painted.seq.pending).toBe(1)
-    expect(painted.seq.rollDrag).toEqual({ deckId: 2, pointerId: 7, mode: "paint" })
+    expect(painted.seq.rollDrag).toEqual({ _tag: "Paint", deckId: 2, pointerId: 7 })
     expect(seqLaneNotes(laneOr(painted.seq, decks, 0))).toEqual([
       { step: 3, note: 62, velocity: 110, duration: 4 },
     ])
@@ -339,20 +360,19 @@ describe("drag piano roll pure core", () => {
     const { decks: metaDecks, seq: withNote } = applyMeta({
       0: [{ step: 0, note: 60, velocity: 90, duration: 4 }],
     })
-    const erased = seqRollDragStart(withNote, metaDecks, 2, 2, 60, 9)
-    expect(erased.requests).toEqual([
-      { _tag: "NoteRemove", phrase: 0, chan: 0, step: 0, note: 60 },
+    // Pointer-down on a covered cell is not a paint gesture.
+    const covered = seqRollDragStart(withNote, metaDecks, 2, 2, 60, 9)
+    expect(covered).toEqual({ seq: withNote, requests: [] })
+    expect(seqLaneNotes(laneOr(withNote, metaDecks, 0))).toEqual([
+      { step: 0, note: 60, velocity: 90, duration: 4 },
     ])
-    expect(erased.seq.pending).toBe(withNote.pending + 1)
-    expect(erased.seq.rollDrag).toEqual({ deckId: 2, pointerId: 9, mode: "erase" })
-    expect(seqLaneNotes(laneOr(erased.seq, metaDecks, 0))).toEqual([])
   })
 
   test("drag enter paints idempotently without overlapping or duplicating notes", () => {
     const decks = decksOf(baseModel())
     const empty = { ...EMPTY_SEQ, rollVelocity: 110, rollDuration: 4 }
     const started = seqRollDragStart(empty, decks, 2, 3, 62, 7)
-    expect(started.seq.rollDrag).toEqual({ deckId: 2, pointerId: 7, mode: "paint" })
+    expect(started.seq.rollDrag).toEqual({ _tag: "Paint", deckId: 2, pointerId: 7 })
 
     // Re-entering the same cell (or its own tail) is a no-op.
     const again = seqRollDragEnter(started.seq, decks, 2, 3, 62, 7)
@@ -380,38 +400,315 @@ describe("drag piano roll pure core", () => {
     expect(seqRollDragEnter(empty, decks, 2, 5, 64, 7).seq).toBe(empty)
   })
 
-  test("erase drag removes the owning note of a tail and is idempotent", () => {
-    const { decks, seq } = applyMeta({
-      0: [
-        { step: 0, note: 60, velocity: 90, duration: 4 },
-        { step: 5, note: 64, velocity: 110, duration: 2 },
-      ],
-    })
-    // Start erase on the first note's start cell, then sweep across the tail of the second.
-    const started = seqRollDragStart(seq, decks, 2, 0, 60, 5)
-    expect(started.seq.rollDrag).toEqual({ deckId: 2, pointerId: 5, mode: "erase" })
-    expect(started.requests).toEqual([
-      { _tag: "NoteRemove", phrase: 0, chan: 0, step: 0, note: 60 },
-    ])
-    const swept = seqRollDragEnter(started.seq, decks, 2, 6, 64, 5)
-    expect(swept.requests).toEqual([
-      { _tag: "NoteRemove", phrase: 0, chan: 0, step: 5, note: 64 },
-    ])
-    expect(swept.seq.pending).toBe(started.seq.pending + 1)
-    expect(seqLaneNotes(laneOr(swept.seq, decks, 0))).toEqual([])
-    const again = seqRollDragEnter(swept.seq, decks, 2, 6, 64, 5)
-    expect(again.requests).toEqual([])
-    expect(again.seq).toBe(swept.seq)
-  })
-
   test("drag end clears only the matching pointer", () => {
     const decks = decksOf(baseModel())
     const started = seqRollDragStart(EMPTY_SEQ, decks, 2, 1, 60, 7)
-    expect(seqRollDragEnd(started.seq, 8)).toBe(started.seq)
-    const ended = seqRollDragEnd(started.seq, 7)
-    expect(ended.rollDrag).toBeNull()
-    expect(ended.pending).toBe(started.seq.pending)
-    expect(ended.lanes).toEqual(started.seq.lanes)
+    expect(seqRollDragEnd(started.seq, decks, 8)).toEqual({ seq: started.seq, requests: [] })
+    const ended = seqRollDragEnd(started.seq, decks, 7)
+    expect(ended.seq.rollDrag).toBeNull()
+    expect(ended.seq.pending).toBe(started.seq.pending)
+    expect(ended.seq.lanes).toEqual(started.seq.lanes)
+    expect(ended.requests).toEqual([])
+  })
+
+  test("plain click on a note toggles it off in draw mode; select tool click only selects", () => {
+    const { decks, seq } = applyMeta({
+      0: [{ step: 0, note: 60, velocity: 90, duration: 4 }],
+    })
+    // Clicking a tail cell (pointer cell step 2) removes the owning note.
+    const started = seqRollMoveStart(seq, decks, 2, 2, 60, 5)
+    const ended = seqRollDragEnd(started.seq, decks, 5)
+    expect(ended.requests).toEqual([
+      {
+        _tag: "Notes",
+        phrase: 0,
+        chan: 0,
+        notes: [{ step: 0, note: 60, remove: true }],
+      },
+    ])
+    expect(seqLaneNotes(laneOr(ended.seq, decks, 0))).toEqual([])
+    expect(ended.seq.pending).toBe(seq.pending + 1)
+
+    // Select tool click keeps the note and selects it.
+    const selectTool = { ...seq, rollTool: "select" as const }
+    const selectStart = seqRollMoveStart(selectTool, decks, 2, 2, 60, 6)
+    const selectEnd = seqRollDragEnd(selectStart.seq, decks, 6)
+    expect(selectEnd.requests).toEqual([])
+    expect(seqLaneNotes(laneOr(selectEnd.seq, decks, 0))).toHaveLength(1)
+    expect(selectEnd.seq.rollSelection).toEqual([{ step: 0, note: 60 }])
+
+    // Dragging out and back to the origin is still a drag: it must not delete.
+    const dragStart = seqRollMoveStart(seq, decks, 2, 2, 60, 7)
+    const dragOut = seqRollMoveEnter(dragStart.seq, decks, 2, 3, 60, 7)
+    const dragBack = seqRollMoveEnter(dragOut.seq, decks, 2, 2, 60, 7)
+    const dragEnd = seqRollDragEnd(dragBack.seq, decks, 7)
+    expect(dragEnd.requests).toEqual([])
+    expect(seqLaneNotes(laneOr(dragEnd.seq, decks, 0))).toHaveLength(1)
+  })
+
+  test("move drag previews locally then commits one atomic Notes batch", () => {
+    const { decks, seq } = applyMeta({
+      0: [
+        { step: 4, note: 60, velocity: 90, duration: 2 },
+        { step: 8, note: 64, velocity: 100, duration: 1 },
+      ],
+    })
+    const started = seqRollMoveStart(seq, decks, 2, 4, 60, 7)
+    expect(started.requests).toEqual([])
+    expect(started.seq.pending).toBe(seq.pending)
+    expect(started.seq.rollDrag?._tag).toBe("Move")
+    expect(started.seq.rollSelection).toEqual([{ step: 4, note: 60 }])
+
+    // Dragging two steps right and one semitone up previews without a request.
+    const moved = seqRollMoveEnter(started.seq, decks, 2, 6, 61, 7)
+    expect(moved.requests).toEqual([])
+    expect(moved.seq.pending).toBe(seq.pending)
+    expect(seqLaneNotes(laneOr(moved.seq, decks, 0))).toEqual([
+      { step: 6, note: 61, velocity: 90, duration: 2 },
+      { step: 8, note: 64, velocity: 100, duration: 1 },
+    ])
+    expect(moved.seq.rollSelection).toEqual([{ step: 6, note: 61 }])
+
+    // Stale pointer/deck updates are ignored.
+    expect(seqRollMoveEnter(moved.seq, decks, 2, 7, 61, 99).seq).toBe(moved.seq)
+    expect(seqRollMoveEnter(moved.seq, decks, 3, 7, 61, 7).seq).toBe(moved.seq)
+
+    const ended = seqRollDragEnd(moved.seq, decks, 7)
+    expect(ended.seq.rollDrag).toBeNull()
+    expect(ended.seq.pending).toBe(seq.pending + 1)
+    expect(ended.requests).toEqual([
+      {
+        _tag: "Notes",
+        phrase: 0,
+        chan: 0,
+        notes: [
+          { step: 4, note: 60, remove: true },
+          { step: 6, note: 61, velocity: 90, duration: 2 },
+        ],
+      },
+    ])
+    // Note: started.seq had selection [] and delta 0, but this test moved
+    // before release; the drag-out-and-back case above covers the click guard.
+
+    // Cancel restores the pre-drag lane and selection.
+    const canceled = seqRollDragCancel(moved.seq, decks, 7)
+    expect(canceled.rollDrag).toBeNull()
+    expect(canceled.rollSelection).toEqual([])
+    expect(seqLaneNotes(laneOr(canceled, decks, 0))).toEqual(seqLaneNotes(laneOr(seq, decks, 0)))
+  })
+
+  test("move drag translates the whole selection and clamps to the lane and MIDI range", () => {
+    const { decks, seq } = applyMeta({
+      0: [
+        { step: 0, note: 60, velocity: 90, duration: 1 },
+        { step: 4, note: 64, velocity: 100, duration: 2 },
+      ],
+    })
+    let s = seqRollSelectAll(seq, decks, 2)
+    const started = seqRollMoveStart(s, decks, 2, 4, 64, 3)
+    expect(started.seq.rollSelection).toEqual([
+      { step: 0, note: 60 },
+      { step: 4, note: 64 },
+    ])
+    // Moving left by 4 would push the first note below step 0: clamp to -0? (it is already 0 => delta 0).
+    const blocked = seqRollMoveEnter(started.seq, decks, 2, 0, 64, 3)
+    expect(seqLaneNotes(laneOr(blocked.seq, decks, 0))).toEqual(seqLaneNotes(laneOr(seq, decks, 0)))
+    // Drag up 100 semitones clamps at 127 for the higher note (64 + 63).
+    const up = seqRollMoveEnter(started.seq, decks, 2, 4, 127, 3)
+    expect(seqLaneNotes(laneOr(up.seq, decks, 0)).map((n) => n.note)).toEqual([123, 127])
+    // Down to the right edge clamps so durations stay inside the 16-step lane.
+    const right = seqRollMoveEnter(started.seq, decks, 2, 14, 64, 3)
+    const notes = seqLaneNotes(laneOr(right.seq, decks, 0))
+    expect(notes.map((n) => n.step)).toEqual([10, 14])
+    expect(notes.every((n) => n.step + noteSpan(n) <= 16)).toBe(true)
+  })
+
+  test("resize drag changes the note end (and all selected notes) with one batch", () => {
+    const { decks, seq } = applyMeta({
+      0: [
+        { step: 0, note: 60, velocity: 90, duration: 2 },
+        { step: 6, note: 64, velocity: 100, duration: 2 },
+      ],
+    })
+    const started = seqRollResizeStart(seq, decks, 2, 0, 60, 11)
+    expect(started.requests).toEqual([])
+    expect(started.seq.rollSelection).toEqual([{ step: 0, note: 60 }])
+    // Drag the right edge from step 1 to step 4 => duration 5.
+    const resized = seqRollResizeEnter(started.seq, decks, 2, 4, 60, 11)
+    expect(resized.requests).toEqual([])
+    expect(seqLaneNotes(laneOr(resized.seq, decks, 0))[0]).toEqual({
+      step: 0,
+      note: 60,
+      velocity: 90,
+      duration: 5,
+    })
+    const ended = seqRollDragEnd(resized.seq, decks, 11)
+    expect(ended.requests).toEqual([
+      {
+        _tag: "Notes",
+        phrase: 0,
+        chan: 0,
+        notes: [
+          { step: 0, note: 60, remove: true },
+          { step: 0, note: 60, velocity: 90, duration: 5 },
+        ],
+      },
+    ])
+    expect(ended.seq.pending).toBe(seq.pending + 1)
+
+    // Multi-selection resize applies the same delta to every selected note.
+    const all = seqRollSelectAll(seq, decks, 2)
+    const multiStart = seqRollResizeStart(all, decks, 2, 0, 60, 12)
+    const multi = seqRollResizeEnter(multiStart.seq, decks, 2, 2, 60, 12)
+    expect(seqLaneNotes(laneOr(multi.seq, decks, 0)).map((n) => n.duration)).toEqual([3, 3])
+    // Shrinking never goes below one step.
+    const shrunk = seqRollResizeEnter(multiStart.seq, decks, 2, 0, 60, 12)
+    expect(seqLaneNotes(laneOr(shrunk.seq, decks, 0)).map((n) => n.duration)).toEqual([1, 1])
+    // Max clamp stops at the lane length.
+    const maxed = seqRollResizeEnter(multiStart.seq, decks, 2, 15, 60, 12)
+    const notes = seqLaneNotes(laneOr(maxed.seq, decks, 0))
+    expect(notes.every((n) => n.step + noteSpan(n) <= 16)).toBe(true)
+  })
+
+  test("marquee and ruler range select intersecting notes; additive marquee unions", () => {
+    const { decks, seq } = applyMeta({
+      0: [
+        { step: 0, note: 60, velocity: 90, duration: 4 },
+        { step: 6, note: 64, velocity: 100, duration: 2 },
+        { step: 8, note: 67, velocity: 100, duration: 1 },
+      ],
+    })
+    // Marquee covers steps 3..7 at pitch 60: the first note's tail intersects.
+    const mStart = seqRollMarqueeStart(seq, decks, 2, 3, 60, 5, false)
+    const mEnter = seqRollMarqueeEnter(mStart.seq, decks, 2, 7, 60, 5)
+    const mEnd = seqRollDragEnd(mEnter.seq, decks, 5)
+    expect(mEnd.seq.rollSelection).toEqual([{ step: 0, note: 60 }])
+    expect(mEnd.seq.rollDrag).toBeNull()
+
+    // Additive marquee keeps the previous selection.
+    const addStart = seqRollMarqueeStart(mEnd.seq, decks, 2, 8, 67, 6, true)
+    const addEnd = seqRollDragEnd(addStart.seq, decks, 6)
+    expect(addEnd.seq.rollSelection).toEqual([
+      { step: 0, note: 60 },
+      { step: 8, note: 67 },
+    ])
+
+    // Ruler drag over steps 5..7 selects notes overlapping that range.
+    const rStart = seqRollRangeStart(seq, decks, 2, 5, 8)
+    const rEnter = seqRollRangeEnter(rStart.seq, decks, 2, 7, 8)
+    expect(rEnter.seq.rollTimeRange).toEqual({ start: 5, end: 7 })
+    expect(rEnter.seq.rollSelection).toEqual([{ step: 6, note: 64 }])
+    const rEnd = seqRollDragEnd(rEnter.seq, decks, 8)
+    expect(rEnd.seq.rollTimeRange).toEqual({ start: 5, end: 7 })
+    expect(rEnd.seq.rollDrag).toBeNull()
+
+    // Cancel restores the previous range and selection.
+    const canceled = seqRollDragCancel(rEnter.seq, decks, 8)
+    expect(canceled.rollTimeRange).toBeNull()
+    expect(canceled.rollSelection).toEqual([])
+  })
+
+  test("select note/all/clear, copy, cut, paste, duplicate, delete and nudge", () => {
+    const { decks, seq } = applyMeta({
+      0: [
+        { step: 0, note: 60, velocity: 90, duration: 2 },
+        { step: 6, note: 64, velocity: 100, duration: 2 },
+      ],
+    })
+    const one = seqRollSelectNote(seq, decks, 2, 1, 60, false)
+    expect(one.rollSelection).toEqual([{ step: 0, note: 60 }])
+    const toggled = seqRollSelectNote(one, decks, 2, 0, 60, true)
+    expect(toggled.rollSelection).toEqual([])
+    expect(seqRollSelectAll(seq, decks, 2).rollSelection).toHaveLength(2)
+    expect(seqRollClearSelection(one).rollSelection).toEqual([])
+
+    // Copy stores the selected note; paste anchors at the time-range start.
+    const copied = seqRollCopy(one, decks, 2)
+    expect(copied.rollClipboard).toEqual([{ step: 0, note: 60, velocity: 90, duration: 2 }])
+    const range = { ...copied, rollTimeRange: { start: 4, end: 6 } }
+    const pasted = seqRollPaste(range, decks, 2)
+    expect(pasted.requests).toEqual([
+      {
+        _tag: "Notes",
+        phrase: 0,
+        chan: 0,
+        notes: [{ step: 4, note: 60, velocity: 90, duration: 2 }],
+      },
+    ])
+    expect(pasted.seq.rollSelection).toEqual([{ step: 4, note: 60 }])
+    expect(pasted.seq.pending).toBe(seq.pending + 1)
+
+    // Duplicate moves the selection right by the time-range width (2 -> +3).
+    const ranged = { ...one, rollTimeRange: { start: 0, end: 2 } }
+    const dup = seqRollDuplicate(ranged, decks, 2)
+    expect(dup.requests[0]).toMatchObject({
+      _tag: "Notes",
+      notes: [{ step: 3, note: 60, velocity: 90, duration: 2 }],
+    })
+    expect(dup.seq.rollSelection).toEqual([{ step: 3, note: 60 }])
+
+    // Cut copies and removes the selection in one batch.
+    const cut = seqRollCut(one, decks, 2)
+    expect(cut.seq.rollClipboard).toEqual([{ step: 0, note: 60, velocity: 90, duration: 2 }])
+    expect(cut.requests[0]).toMatchObject({
+      _tag: "Notes",
+      notes: [{ step: 0, note: 60, remove: true }],
+    })
+    expect(cut.seq.rollSelection).toEqual([])
+
+    // Delete selection / right-click delete one note.
+    const del = seqRollDeleteSelection(one, decks, 2)
+    expect(del.requests[0]).toMatchObject({
+      _tag: "Notes",
+      notes: [{ step: 0, note: 60, remove: true }],
+    })
+    const delOne = seqRollDeleteNote(seq, decks, 2, 6, 64)
+    expect(delOne.requests[0]).toMatchObject({
+      _tag: "Notes",
+      notes: [{ step: 6, note: 64, remove: true }],
+    })
+    expect(seqRollDeleteSelection(seq, decks, 2).requests).toEqual([])
+
+    // Nudge moves the selection one step/semitone (clamped) and does not mutate without selection.
+    expect(seqRollNudge(seq, decks, 2, 1, 0).requests).toEqual([])
+    const nudged = seqRollNudge(one, decks, 2, 1, 1)
+    expect(nudged.requests[0]).toMatchObject({
+      _tag: "Notes",
+      notes: [
+        { step: 0, note: 60, remove: true },
+        { step: 1, note: 61, velocity: 90, duration: 2 },
+      ],
+    })
+  })
+
+  test("noteEditOpsBetween diffs keys and changed velocity/duration; overlapping noteCovering prefers starts", () => {
+    expect(
+      noteEditOpsBetween(
+        [
+          { step: 0, note: 60, velocity: 90, duration: 4 },
+          { step: 1, note: 62, velocity: 80, duration: 1 },
+        ],
+        [
+          { step: 0, note: 60, velocity: 90, duration: 5 },
+          { step: 2, note: 62, velocity: 80, duration: 1 },
+        ],
+      ),
+    ).toEqual([
+      { step: 0, note: 60, remove: true },
+      { step: 1, note: 62, remove: true },
+      { step: 0, note: 60, velocity: 90, duration: 5 },
+      { step: 2, note: 62, velocity: 80, duration: 1 },
+    ])
+    const { decks, seq } = applyMeta({
+      0: [
+        { step: 0, note: 60, velocity: 90, duration: 8 },
+        { step: 5, note: 60, velocity: 100, duration: 2 },
+      ],
+    })
+    const lane = laneOr(seq, decks, 0)
+    expect(noteCovering(lane, 4, 60)?.step).toBe(0)
+    expect(noteCovering(lane, 5, 60)?.step).toBe(5)
+    expect(noteCovering(lane, 6, 60)?.step).toBe(5)
   })
 
   test("clear lane clears only the target lane and emits Clear with chan", () => {

@@ -45,7 +45,7 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 * **Hardware MIDI keyboards** play the focused deck, with per-device routing rules
   supporting multiple note **zones/layers** (split or overlap ranges onto different
   decks/channels, route changes stop old notes safely).
-* **Panic** (button or Space) sends all-notes-off/all-sound-off on every channel.
+* **Panic** (button or Ctrl+H) sends all-notes-off/all-sound-off on every channel (`Space` starts/stops sequencer playback).
 
 ### Shape the sound
 
@@ -182,6 +182,7 @@ Key design points:
 Deeper reading: [Architecture](docs/ARCHITECTURE.md),
 [HTTP/WebSocket API](docs/API.md), [Deployment & operations](docs/DEPLOYMENT.md),
 [Development](docs/DEVELOPMENT.md), [UX design](docs/UX.md),
+[FL Studio piano-roll reference](docs/piano-roll-ux.md),
 [Integration tests](docs/INTEGRATION.md),
 [Launchpad MIDI reference](docs/launchpad.md), [MPK mini play reference](docs/mpk-mini-play.md),
 [Zynthian platform research](docs/platform.md), and the
