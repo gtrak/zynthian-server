@@ -3,7 +3,7 @@
 import type { Html } from "effect/ui/html"
 import type { AppModel, DeckEdit } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
-import { decksOf, deckTitle, focusDeck, fxOf, synthOf } from "../core/decks.js"
+import { decksOf, deckTitle, focusDeck, fxOf, instrumentSummary } from "../core/decks.js"
 import { deckColour } from "../core/launchpad.js"
 import { padModeLabel } from "../core/launchpad.js"
 import { NOTE_NAMES } from "../domain/model.js"
@@ -28,7 +28,6 @@ const deckSheetBody = (h: H, model: AppModel, edit: DeckEdit) => {
     children.push(h.div.class("m-empty").children("No decks yet — add one below"))
   }
   list.forEach((d, di) => {
-    const syn = synthOf(d)
     const fxs = fxOf(d)
     const color = deckColour(di)
     if (edit._tag === "Rename" && edit.deckId === d.id) {
@@ -85,9 +84,7 @@ const deckSheetBody = (h: H, model: AppModel, edit: DeckEdit) => {
           h.span.class("dot").style({ background: color.hex }),
           deckTitle(d),
         ),
-        h.span
-          .class("inst")
-          .children(syn !== null ? (syn.preset ? `${syn.name} · ${syn.preset}` : syn.name) : "no instrument"),
+        h.span.class("inst").children(instrumentSummary(d)),
         h.span.class("meta").children(
           `ch ${d.midiChan ?? "—"}`,
           h.span.class("lvl").children(

@@ -51,6 +51,14 @@ export const favoriteDisplayName = (
 export const favoriteDisplayContext = (entry: FavoriteKeyParts): string =>
   isRawBankLabel(entry.bank) ? entry.engine : `${entry.engine} · ${entry.bank}`
 
+/** User-facing bank-chip label: never leak numeric indices or engine sentinels. */
+export const bankDisplayName = (name: string | null | undefined, index: number): string => {
+  const trimmed = String(name ?? "").trim()
+  if (trimmed === "" || /^(none|null|undefined)$/i.test(trimmed)) return "Default bank"
+  if (/^\d+$/.test(trimmed)) return `Bank ${Number(trimmed) + 1}`
+  return trimmed === String(index) ? `Bank ${index + 1}` : trimmed
+}
+
 /** Filter main preset rows by the `all` / `favorites` toggle (search is applied separately). */
 export const filterPresetsByFavorite = <T extends { readonly name: string }>(
   presets: ReadonlyArray<T>,

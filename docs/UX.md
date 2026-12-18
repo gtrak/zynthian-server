@@ -57,12 +57,15 @@ One screen, three zones, no navigation hierarchy except two overlays.
 ```
 
 * **Deck rail** (left, always visible): the whole "who plays what" picture.
-  Tap a card to focus it. The focused card is outlined and its surface fills
-  the centre; its actions include preset `‹ ›` steppers (`previous
-  preset`/`next preset`, disabled while the deck has no instrument) that step
-  the focused deck's preset without leaving the surface, plus `presets`,
-  `instrument`, `rename` and `delete`. MIDI activity flashes the card's LED
-  dot, so you can see which hardware is talking.
+  Tap a card's main area to focus it. Every card shows the deck title, an
+  instrument summary that never repeats the title (`no preset` or
+  `engine · preset`), channel + level meter, an FX strip (`＋ fx` plus one
+  button per effect) and an `M` mute toggle; the focused card is outlined and
+  adds preset `‹ ›` steppers (`previous preset`/`next preset`, disabled while
+  the deck has no instrument) that step the focused deck's preset without
+  leaving the surface, plus `presets`, `instrument`, `rename` and `delete`.
+  MIDI activity flashes the card's LED dot, so you can see which hardware is
+  talking.
 * **Focus follows the box too**: each `/api/state` snapshot carries Zynthian's
   active chain (`active_chain_id`). The UI focuses that deck on first boot
   and whenever it changes from outside (the MPK focus knob, VNC, another
@@ -121,13 +124,15 @@ processor (the instrument, or a selected FX).
 
 ### 3.3 Process it (FX)
 
-* Each Deck card has an **FX strip**: `[ + ]` and one chip per processor.
-* Tap `+` → effect browser (the same browser, filtered to effects). Pick one
-  → it is added to the chain, and its knobs fall into the Rack.
-* On desktop the rack shows the same flow: a `＋ fx` button (visible whenever
-  the focused deck has a synth, even with no FX yet) opens the shared effect
-  picker inline — search, engine-catalog loading/failed/retry, the **Audio
-  Effects** list, cancel and busy/error feedback. Compact Sound → FX renders
+* Each Deck card has an **FX strip**: `＋ fx` and one button per processor.
+* Tap `＋ fx` → effect browser (the same browser, filtered to effects). Pick
+  one → it is added to the chain, and its knobs fall into the Rack.
+* On desktop the rack shows the same flow: a `＋ fx` button (visible on every
+  deck with a synth, even with no FX yet) opens the shared effect picker
+  inline — search, engine-catalog loading/failed/retry, the **Audio Effects**
+  list in a bounded scroller, cancel and busy/error feedback. Opening it
+  focuses the search field, `Escape` closes it, and the knob row is hidden
+  while choosing so the list never overlaps it. Compact Sound → FX renders
   the identical picker.
 * Tap an FX chip → Rack edits that processor; long-press → bypass / remove.
 * Removing an FX asks for a second click (`confirm remove`) on desktop and

@@ -13,6 +13,7 @@ import {
   synthOf,
 } from "../core/decks.js"
 import {
+  bankDisplayName,
   bankLabelOf,
   favoriteDisplayContext,
   favoriteDisplayName,
@@ -148,15 +149,19 @@ const favoritesNodes = (h: H, model: AppModel, engineName: string): unknown[] =>
         h.span.class("bi-name").children(favoriteDisplayName(f)),
         h.span.class("bi-cat").children(favoriteDisplayContext(f)),
       )
-  nodes.push(
-    h.div.id("sound-fav-list").class("m-col").children(
-      engineFavs.length === 0
-        ? h.div
-            .class("m-empty")
-            .children(favs.pending ? "loading favorites…" : "no favorites yet — tap ☆ on a preset")
-        : engineFavs.map((f) => favButton(f)),
-    ),
-  )
+  // Keep "no favorites yet" out of the all-presets browsing flow; it only
+  // belongs in the favorites filter (or while the first fetch is loading).
+  if (favs.pending || engineFavs.length > 0 || model.sound.favFilter === "favorites") {
+    nodes.push(
+      h.div.id("sound-fav-list").class("m-col").children(
+        engineFavs.length > 0
+          ? engineFavs.map((f) => favButton(f))
+          : h.div
+              .class("m-empty")
+              .children(favs.pending ? "loading favorites…" : "no favorites yet — tap ☆ on a preset"),
+      ),
+    )
+  }
   if (engineRecents.length > 0) {
     nodes.push(
       h.div.id("sound-recent-list").class("m-col").children(
@@ -222,7 +227,7 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
               .class("browser-chip", b.index === st.bank && "on")
               .attrs({ type: "button", "data-i": String(b.index) })
               .on("click", () => AppMessage.SelectedSoundBank({ bank: b.index }))
-              .children(b.name),
+              .children(bankDisplayName(b.name, b.index)),
           ),
         ),
         h.input
@@ -257,7 +262,7 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
               .class("browser-chip", b.index === st.bank && "on")
               .attrs({ type: "button", "data-i": String(b.index) })
               .on("click", () => AppMessage.SelectedSoundBank({ bank: b.index }))
-              .children(b.name),
+              .children(bankDisplayName(b.name, b.index)),
           ),
         )
       : null,
@@ -348,18 +353,13 @@ const fxPane = (h: H, model: AppModel): unknown[] => {
   const fx = model.sound.fx
   const currentProcId = selectedProcessor(model, deck)?.id ?? null
   const procs: Processor[] = [...(syn !== null ? [syn] : []), ...fxOf(deck)]
+  const fxCount = fxOf(deck).length
   const nodes: unknown[] = [
     h.div.class("m-row").children(
       h.b.class("m-title").children(deckTitle(deck)),
-      h.span.class("m-sub").children("sound chain"),
-      h.span.class("m-spacer"),
-      syn !== null
-        ? h.button
-            .class("btn")
-            .attrs({ type: "button" })
-            .on("click", () => AppMessage.ClickedFxParams({ procId: syn.id }))
-            .children("synth params")
-        : null,
+      h.span.class("m-sub").children(
+        fxCount === 0 ? "no effects yet" : `${fxCount} effect${fxCount === 1 ? "" : "s"}`,
+      ),
     ),
   ]
   if (fx.error !== null && fx.add._tag === "Closed") {

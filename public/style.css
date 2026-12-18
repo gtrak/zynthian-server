@@ -184,7 +184,21 @@ html, body {
   transition: background 80ms;
 }
 .deck .dot.hit { background: var(--accent); }
-.deck .inst { color: var(--dim); font-size: 12px; margin-top: 2px; }
+.deck .inst { display: block; color: var(--dim); font-size: 12px; margin-top: 2px; }
+.deck-main {
+  display: block; width: 100%; padding: 0; border: 0; background: transparent;
+  color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.deck-strip { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+.deck-strip .spacer { flex: 1 1 auto; }
+.deck-strip .mini { min-height: 26px; padding: 3px 6px; font-size: 10px; }
+.deck-fx-chip {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--accent); border-color: #2c5a57;
+}
+.deck-fx-chip.bypassed { color: var(--dim); text-decoration: line-through; }
+.deck-mute { min-width: 26px; text-align: center; }
+.deck-mute.on { background: #3a2226; border-color: var(--danger); color: var(--danger); }
 
 /* ------------------------------------------------------------ rack knobs */
 
@@ -217,6 +231,9 @@ html, body {
 .deck .lvl { flex: 1; height: 3px; background: var(--line); border-radius: 2px; overflow: hidden; }
 .deck .lvl i { display: block; height: 100%; background: var(--accent); }
 .deck-actions { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
+.deck-actions .mini { min-height: 28px; padding: 4px 7px; font-size: 11px; }
+.deck-actions .mini[aria-label="previous preset"],
+.deck-actions .mini[aria-label="next preset"] { min-width: 28px; padding-left: 0; padding-right: 0; }
 .mini {
   background: var(--panel); color: var(--text); border: 1px solid var(--line);
   border-radius: 5px; font-size: 11px; padding: 3px 6px; cursor: pointer;
@@ -284,6 +301,7 @@ html, body {
 }
 .bal { width: 70px; accent-color: var(--accent); }
 .strip-btns { display: flex; gap: 4px; }
+.strip-btns .btn { min-height: 28px; min-width: 32px; padding: 4px 8px; }
 .btn.tiny { padding: 3px 7px; font-size: 11px; }
 
 /* ------------------------------------------------------- surface bar/pads */
@@ -453,8 +471,13 @@ body[data-mtab="seq"] #seq {
   font-size: 12px; color: var(--dim); position: sticky; left: 0; z-index: 2; background: var(--bg);
 }
 .seq-deck { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.seq-note-wrap { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; }
+.seq-note-label {
+  min-width: 24px; text-align: right; font-size: 10px; color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
 .seq-note {
-  width: 48px !important; padding: 2px 4px !important; font-size: 11px;
+  width: 44px !important; padding: 2px 4px !important; font-size: 11px;
   background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 4px;
 }
 .seq-cell {
@@ -595,6 +618,11 @@ body[data-mtab="seq"] #seq {
 .rack-fx-add .m-empty { color: var(--dim); font-size: 12px; padding: 8px 4px; text-align: center; }
 .rack-fx-add .hint { padding: 0; }
 .rack-fx-add .search { min-height: 30px; width: 100%; }
+.fx-pick-list {
+  max-height: min(42vh, 320px); overflow-y: auto; overflow-x: hidden;
+  overscroll-behavior: contain; padding-right: 2px;
+}
+.m-pane .fx-pick-list { max-height: min(44dvh, 360px); }
 
 /* pads surface gets the room a Launchpad deserves (desktop workspace) */
 @media (min-width: 900px) {
@@ -764,7 +792,7 @@ body[data-mtab="seq"] #seq {
     padding-right: max(6px, env(safe-area-inset-right));
   }
   #m-nav button {
-    flex: 1 1 0; min-width: 0; min-height: 40px; display: flex; flex-direction: row;
+    flex: 1 1 0; min-width: 0; min-height: 44px; display: flex; flex-direction: row;
     align-items: center; justify-content: center; gap: 5px;
     background: transparent; border: 1px solid transparent; border-radius: 9px;
     color: var(--dim); font: inherit; padding: 4px 3px; cursor: pointer;
@@ -799,8 +827,10 @@ body[data-mtab="seq"] #seq {
   #pad-opts { flex-wrap: wrap; align-items: center; }
   body[data-surface="pads"] #pad-opts {
     flex-wrap: nowrap; flex: 1 1 100%; max-width: 100%;
-    overflow-x: auto; overflow-y: hidden; padding-bottom: 2px;
+    overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; padding-right: 18px;
     -webkit-overflow-scrolling: touch; scrollbar-width: thin;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
   }
   body[data-surface="pads"] #pad-opts > * { flex: 0 0 auto; }
   .pad-opts .tab { min-width: 40px; display: inline-flex; align-items: center; justify-content: center; }
@@ -823,10 +853,11 @@ body[data-mtab="seq"] #seq {
     padding-left: max(8px, env(safe-area-inset-left));
     padding-right: max(8px, env(safe-area-inset-right));
   }
+  body[data-mtab="seq"] #seq-close { display: none; }
   body[data-mtab="seq"] .seq-toolbar .btn,
   body[data-mtab="seq"] .seq-toolbar .tab,
   body[data-mtab="seq"] .seq-toolbar input,
-  body[data-mtab="seq"] .seq-toolbar select { min-height: 40px; }
+  body[data-mtab="seq"] .seq-toolbar select { min-height: 44px; }
   body[data-mtab="seq"] .seq-toolbar .btn,
   body[data-mtab="seq"] .seq-toolbar .btn.tiny { padding: 6px 10px; font-size: 12px; }
   body[data-mtab="seq"] .seq-toolbar .btn,
@@ -837,7 +868,13 @@ body[data-mtab="seq"] #seq {
   }
   body[data-mtab="seq"] .seq-toolbar input,
   body[data-mtab="seq"] .seq-toolbar select { width: 70px; font-size: 13px; }
-  body[data-mtab="seq"] .seq-toolbar .seg .tab { min-height: 40px; padding: 6px 11px; font-size: 12px; }
+  body[data-mtab="seq"] .seq-toolbar .seg .tab { min-height: 44px; padding: 6px 11px; font-size: 12px; }
+  body[data-mtab="seq"] .seq-record {
+    flex: 1 1 100%; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+    padding-bottom: 2px; -webkit-overflow-scrolling: touch; scrollbar-width: thin;
+  }
+  body[data-mtab="seq"] .seq-record > * { flex: 0 0 auto; }
+  body[data-mtab="seq"] .seq-record .seq-rec-status { max-width: 140px; }
   body[data-mtab="seq"] .seq-toolbar #seq-hint { display: none; }
   body[data-mtab="seq"] .seq-toolbar #seq-hint.seq-hint-err {
     display: block; flex: 1 1 100%; margin-left: 0; text-align: left;
@@ -848,7 +885,7 @@ body[data-mtab="seq"] #seq {
     border-bottom: 1px solid var(--line); -webkit-overflow-scrolling: touch;
   }
   body[data-mtab="seq"] .seq-timing input, body[data-mtab="seq"] .seq-timing select {
-    min-height: 40px; font-size: 13px;
+    min-height: 44px; font-size: 13px;
   }
   body[data-mtab="seq"] .seq-body {
     flex: 1 1 auto; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden;
@@ -863,7 +900,7 @@ body[data-mtab="seq"] #seq {
   body[data-mtab="seq"] .seq-scenes { gap: 4px; }
   body[data-mtab="seq"] .seq-rail-head { flex: 0 0 auto; }
   body[data-mtab="seq"] .seq-scenes .seq-rail-head .btn {
-    min-width: 40px; min-height: 40px; padding: 5px 9px; font-size: 13px;
+    min-width: 44px; min-height: 44px; padding: 5px 9px; font-size: 13px;
   }
   body[data-mtab="seq"] .seq-rail-title { font-size: 10px; }
   body[data-mtab="seq"] .seq-scene-list {
@@ -871,7 +908,7 @@ body[data-mtab="seq"] #seq {
     padding-bottom: 2px; -webkit-overflow-scrolling: touch;
   }
   body[data-mtab="seq"] .seq-scene {
-    flex: 0 0 auto; width: auto; min-width: 104px; max-width: 190px; min-height: 40px;
+    flex: 0 0 auto; width: auto; min-width: 104px; max-width: 190px; min-height: 44px;
     padding: 6px 11px; font-size: 13px;
   }
   body[data-mtab="seq"] .seq-scene-actions {
@@ -879,11 +916,11 @@ body[data-mtab="seq"] #seq {
     -webkit-overflow-scrolling: touch;
   }
   body[data-mtab="seq"] .seq-scene-actions .btn {
-    flex: 0 0 auto; min-height: 40px; padding: 5px 10px; font-size: 12px;
+    flex: 0 0 auto; min-height: 44px; padding: 5px 10px; font-size: 12px;
   }
   body[data-mtab="seq"] .seq-scene-dialog { flex: 0 0 auto; }
   body[data-mtab="seq"] .seq-scene-dialog input {
-    min-height: 40px; font-size: 13px; width: min(180px, 46vw); flex: 1 1 120px;
+    min-height: 44px; font-size: 13px; width: min(180px, 46vw); flex: 1 1 120px;
   }
   body[data-mtab="seq"] .seq-rec-status { max-width: 100%; font-size: 12px; }
   body[data-mtab="seq"] .seq-arrangement {
@@ -891,17 +928,17 @@ body[data-mtab="seq"] #seq {
     flex-direction: row; flex-wrap: wrap; align-items: center;
   }
   body[data-mtab="seq"] .seq-arrangement .seq-rail-head { flex: 1 1 auto; min-width: 0; }
-  body[data-mtab="seq"] .seq-arr-loop { font-size: 12px; min-height: 40px; flex: 0 0 auto; }
+  body[data-mtab="seq"] .seq-arr-loop { font-size: 12px; min-height: 44px; flex: 0 0 auto; }
   body[data-mtab="seq"] .seq-arr-loop input { width: 24px; height: 24px; }
   body[data-mtab="seq"] .seq-arr-list, body[data-mtab="seq"] .seq-arr-status { flex: 1 1 100%; }
   body[data-mtab="seq"] .seq-arrangement.seq-arr-empty .seq-arr-status { display: none; }
   body[data-mtab="seq"] .seq-arr-row { gap: 5px; padding: 5px 6px; }
   body[data-mtab="seq"] .seq-arr-scene, body[data-mtab="seq"] .seq-arr-repeats {
-    min-height: 40px; font-size: 13px;
+    min-height: 44px; font-size: 13px;
   }
   body[data-mtab="seq"] .seq-arr-row .btn,
   body[data-mtab="seq"] .seq-arrangement .seq-rail-head .btn {
-    min-height: 40px; padding: 5px 8px; font-size: 12px;
+    min-height: 44px; padding: 5px 8px; font-size: 12px;
   }
   body[data-mtab="seq"] .seq-arr-status { font-size: 12px; }
   body[data-mtab="seq"] .seq-editor { flex: 1 1 auto; min-width: 0; min-height: 0; }
@@ -916,11 +953,11 @@ body[data-mtab="seq"] #seq {
   body[data-mtab="seq"] .seq-roll-modes { flex-wrap: nowrap; }
   body[data-mtab="seq"] .seq-roll-tools .btn,
   body[data-mtab="seq"] .seq-roll-modes .tab {
-    min-width: 40px; min-height: 40px; padding: 5px 8px; font-size: 12px;
+    min-width: 44px; min-height: 44px; padding: 5px 8px; font-size: 12px;
   }
   body[data-mtab="seq"] .seq-roll-field { font-size: 12px; }
-  body[data-mtab="seq"] .seq-roll-field input { width: 58px; min-height: 40px; font-size: 13px; }
-  body[data-mtab="seq"] .seq-roll-field select { width: 86px; min-height: 40px; font-size: 13px; }
+  body[data-mtab="seq"] .seq-roll-field input { width: 58px; min-height: 44px; font-size: 13px; }
+  body[data-mtab="seq"] .seq-roll-field select { width: 86px; min-height: 44px; font-size: 13px; }
   body[data-mtab="seq"] .seq-grid-scroll {
     flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; padding: 6px 8px;
     padding-bottom: calc(8px + env(safe-area-inset-bottom)); -webkit-overflow-scrolling: touch;
@@ -932,7 +969,7 @@ body[data-mtab="seq"] #seq {
     padding-right: 4px; font-size: 12px;
   }
   body[data-mtab="seq"] .seq-note {
-    width: 52px !important; min-height: 40px; padding: 2px 4px !important; font-size: 12px;
+    width: 46px !important; min-height: 40px; padding: 2px 4px !important; font-size: 12px;
   }
   body[data-mtab="seq"] .roll-cell { height: 30px; }
   body[data-mtab="seq"] .roll-key { height: 30px; line-height: 30px; font-size: 11px; }
@@ -953,13 +990,13 @@ body[data-mtab="seq"] #seq {
   .m-screen-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
   .m-pane { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: auto; padding: 10px; padding-bottom: calc(10px + env(safe-area-inset-bottom)); gap: 10px; }
   .m-pane .browser-item, .m-screen-body .browser-item { min-height: 48px; padding: 9px 11px; width: 100%; }
-  .m-pane .browser-chip { min-height: 38px; padding: 6px 10px; }
+  .m-pane .browser-chip { min-height: 44px; padding: 6px 10px; }
   .m-pane .btn, .m-screen-body .btn { min-height: 44px; padding: 7px 11px; }
   .m-pane .btn[aria-label="previous preset"],
   .m-pane .btn[aria-label="next preset"] { min-width: 40px; padding-left: 0; padding-right: 0; }
   .m-pane .tab, .m-screen-body .tab { min-width: 40px; min-height: 44px; padding: 5px 9px; font-size: 12px; }
   .preset-fav {
-    min-width: 40px; min-height: 40px; padding: 0; font-size: 18px; display: inline-flex;
+    min-width: 44px; min-height: 44px; padding: 0; font-size: 18px; display: inline-flex;
     align-items: center; justify-content: center;
   }
   .m-pane .search, .m-screen-body .search { min-height: 44px; width: 100%; font-size: 15px; }
@@ -1015,11 +1052,11 @@ body[data-mtab="seq"] #seq {
   .m-more-body .setlist-add-row select, .m-more-body .setlist-add-row .btn { min-height: 44px; }
   .m-more-body .setlist-add-row select { font-size: 15px; }
   .m-more-body .dev-row { padding: 9px 10px; }
-  .m-more-body .dev-row select, .m-more-body .dev-row input { min-height: 38px; }
+  .m-more-body .dev-row select, .m-more-body .dev-row input { min-height: 44px; }
   .m-more-body .dev-row .bi-name { flex: 1 1 100%; font-size: 14px; }
   /* MPK mini play profile: touch-sized selects in the shared profile cards. */
   .m-more-body .lp-row select {
-    min-height: 40px; min-width: 0; flex: 1 1 160px; max-width: 100%; font-size: 13px;
+    min-height: 44px; min-width: 0; flex: 1 1 160px; max-width: 100%; font-size: 13px;
   }
   /* Device routing zone editor controls keep a 40px touch target when compact. */
   .dev-row .mini, .zone-actions .mini, .zone-row .mini {
@@ -1044,7 +1081,7 @@ body[data-mtab="seq"] #seq {
   .m-mix-body .strip-name { font-size: 16px; }
   .m-mix-body .strip-inst { font-size: 12px; }
   .m-mix-body .fader { height: 42vh; height: 42dvh; min-height: 120px; width: 40px; }
-  .m-mix-body .bal { width: 180px; min-height: 40px; }
+  .m-mix-body .bal { width: 180px; min-height: 44px; }
   .m-mix-body .strip-btns .btn { min-height: 44px; min-width: 54px; font-size: 13px; }
 
   /* --- bottom sheet (deck / monitor) --- */
@@ -1172,8 +1209,10 @@ body[data-mtab="seq"] #seq {
   body[data-mtab="seq"] .seq-arrangement { margin-top: 4px; padding-top: 4px; }
   body[data-mtab="seq"] .seq-editor-head { padding: 3px 8px; }
   body[data-mtab="seq"] .seq-roll-tools .btn,
+  body[data-mtab="seq"] .seq-roll-modes .tab,
   body[data-mtab="seq"] .seq-roll-field input,
   body[data-mtab="seq"] .seq-roll-field select { min-height: 38px; }
+  body[data-mtab="seq"] .seq-roll-modes .tab { padding: 4px 8px; }
   body[data-mtab="seq"] .seq-grid-scroll {
     padding: 4px 8px; padding-bottom: calc(6px + env(safe-area-inset-bottom));
   }

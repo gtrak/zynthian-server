@@ -10,6 +10,8 @@ import {
   focusDeck,
   decksOf,
   deckTitle,
+  fxOf,
+  instrumentSummary,
   isLaunchpadName,
   physicalDevices,
   synthOf,
@@ -408,24 +410,62 @@ export const deckRail = (h: H, model: AppModel) => {
     list.length === 0 ? h.div.class("hint").children("No decks yet — tap “＋ deck”") : null,
     list.map((d, di) => {
       const syn = synthOf(d)
+      const fxs = fxOf(d)
       const focused = focus !== null && d.id === focus.id
       return h.div
         .class("deck", focused && "focused")
-        .on("click", () => AppMessage.ClickedDeckCard({ deckId: d.id }))
         .children(
-          h.div.class("name").children(
-            h.span.class("dot").style({ background: deckColour(di).hex }),
-            deckTitle(d),
-          ),
-          h
-            .div()
-            .class("inst")
-            .children(syn !== null ? (syn.preset ? `${syn.name} · ${syn.preset}` : syn.name) : "no instrument"),
-          h.div.class("meta").children(
-            `ch ${d.midiChan ?? "—"}`,
-            h.span.class("lvl").children(
-              h.i().style({ width: `${Math.round(d.mixer.level * 100)}%` }),
+          h.button
+            .class("deck-main")
+            .attrs({ type: "button", "aria-label": `Focus ${deckTitle(d)}` })
+            .on("click", () => AppMessage.ClickedDeckCard({ deckId: d.id }))
+            .children(
+              h.span.class("name").children(
+                h.span.class("dot").style({ background: deckColour(di).hex }),
+                deckTitle(d),
+              ),
+              h.span.class("inst").children(instrumentSummary(d)),
+              h.span.class("meta").children(
+                `ch ${d.midiChan ?? "—"}`,
+                h.span.class("lvl").children(
+                  h.i().style({ width: `${Math.round(d.mixer.level * 100)}%` }),
+                ),
+              ),
             ),
+          h.div.class("deck-strip").children(
+            ...(fxs.map((p) =>
+              h.button
+                .class("mini deck-fx-chip", p.bypassed && "bypassed")
+                .attrs({
+                  type: "button",
+                  title: p.bypassed ? `${p.name} (bypassed) — edit parameters` : `edit ${p.name}`,
+                  "aria-label": `edit ${p.name} on ${deckTitle(d)}`,
+                })
+                .on("click", () => AppMessage.ClickedDeckCardFx({ deckId: d.id, procId: p.id }))
+                .children(p.bypassed ? `${p.name} · off` : p.name),
+            ) as never[]),
+            syn !== null
+              ? h.button
+                  .class("mini deck-fx-add")
+                  .attrs({
+                    type: "button",
+                    title: "add an effect to this deck",
+                    "aria-label": `add effect to ${deckTitle(d)}`,
+                  })
+                  .on("click", () => AppMessage.ClickedDeckCardFxAdd({ deckId: d.id }))
+                  .children("＋ fx")
+              : null,
+            h.span.class("spacer"),
+            h.button
+              .class("mini deck-mute", d.mixer.mute && "on")
+              .attrs({
+                type: "button",
+                "aria-pressed": `${d.mixer.mute}`,
+                title: d.mixer.mute ? `unmute ${deckTitle(d)}` : `mute ${deckTitle(d)}`,
+                "aria-label": `mute ${deckTitle(d)}`,
+              })
+              .on("click", () => AppMessage.ClickedMixerMute({ chainId: d.id }))
+              .children("M"),
           ),
           focused
             ? h.div.class("deck-actions").children(
@@ -534,6 +574,13 @@ export const mainNode = (h: H, model: AppModel) => {
       ),
       h.canvas
         .id("surface")
+        .attrs({
+          role: "application",
+          "aria-label":
+            model.surface === "pads"
+              ? "Launchpad pad mirror — tap pads to play"
+              : "On-screen piano keyboard — tap or drag keys to play",
+        })
         .onMount(
           SurfaceCanvasMount({ scene: surfaceScene(model) }).pipe(Mount.map(canvasEventToMessage)),
         ),

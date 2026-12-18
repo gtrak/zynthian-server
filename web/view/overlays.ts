@@ -17,6 +17,7 @@ import {
   type PhysicalDevice,
 } from "../core/decks.js"
 import {
+  bankDisplayName,
   bankLabelOf,
   favoriteDisplayContext,
   favoriteDisplayName,
@@ -32,6 +33,7 @@ import {
   validateRouteDraft,
 } from "../core/routes.js"
 import { isCompactViewport } from "../core/navigation.js"
+import { healthDetailText } from "../core/selectors.js"
 import { backupConfirmText, backupStatusText } from "../core/backup.js"
 import { lpHelpBody } from "./sheets.js"
 import { mpkProfileBody } from "./mpk.js"
@@ -136,7 +138,7 @@ const presetsOverlay = (h: H, model: AppModel) => {
         .class("browser-chip", b.index === overlay.bank && "on")
         .attrs({ type: "button", "data-i": String(b.index) })
         .on("click", () => AppMessage.SelectedOverlayBank({ bank: b.index }))
-        .children(b.name),
+        .children(bankDisplayName(b.name, b.index)),
     ),
   )
   const favChips = (id: string, entries: typeof engineFavs) =>
@@ -798,7 +800,7 @@ export const healthPanelBody = (h: H, model: AppModel, showPanic: boolean): unkn
           .children(
             h.span.class("health-label").children(c.label),
             h.span.class("health-level").children(c.level),
-            h.span.class("health-detail").children(c.detail),
+            h.span.class("health-detail").children(healthDetailText(c)),
           ),
       ),
     ),

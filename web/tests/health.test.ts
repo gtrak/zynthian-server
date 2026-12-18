@@ -4,7 +4,7 @@ import { AppMessage } from "../domain/messages.js"
 import type { CoreCmd } from "../domain/commands.js"
 import { update } from "../core/update.js"
 import { normalizeHealth, normalizeHealthLevel } from "../core/normalize.js"
-import { healthButtonOf } from "../core/selectors.js"
+import { healthButtonOf, healthDetailText } from "../core/selectors.js"
 import { keyDownMessage } from "../core/shortcuts.js"
 import { baseModel, bootstrappedMsg, healthReportFixture } from "./fixtures.js"
 
@@ -124,6 +124,23 @@ describe("health normalization", () => {
     const ok = healthButtonOf({ _tag: "Ready", report: healthReportFixture() })
     expect(ok.tone).toBe("ok")
     expect(ok.text).toBe("health ok")
+
+    // No device routes is the expected native channel-routing state, not an alarm.
+    const benignRoutes = healthReportFixture({
+      summary: "ok with 1 warning: routes",
+      checks: [
+        {
+          id: "routes",
+          label: "Routes",
+          level: "warn",
+          detail: "no device routes (native MIDI channel routing)",
+        },
+      ],
+    })
+    const benign = healthButtonOf({ _tag: "Ready", report: benignRoutes })
+    expect(benign.tone).toBe("ok")
+    expect(benign.text).toBe("health ok")
+    expect(healthDetailText(benignRoutes.checks[0]!)).toContain("no action needed")
   })
 })
 

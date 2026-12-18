@@ -195,6 +195,8 @@ export const AppMessage = UiSchema.TaggedEnum({
 
   // ---- decks / rack ------------------------------------------------------
   ClickedDeckCard: { deckId: Schema.Int },
+  ClickedDeckCardFx: { deckId: Schema.Int, procId: Schema.Int },
+  ClickedDeckCardFxAdd: { deckId: Schema.Int },
   ClickedDeckSheetRow: { deckId: Schema.Int },
   ClickedAddDeckButton: {},
   ClickedDeckSheetPresets: { deckId: Schema.Int },

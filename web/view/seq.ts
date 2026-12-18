@@ -855,19 +855,22 @@ const deckCells = (h: H, deck: Deck, cols: number, lane: SeqLane) => {
   const nodes = [
     h.div.class("seq-row-head").children(
       h.span.class("seq-deck").children(deckTitle(deck)),
-      h.input
-        .class("seq-note")
-        .attrs({
-          type: "number",
-          min: "0",
-          max: "127",
-          title: "note for this row",
-          "aria-label": `${deckTitle(deck)} note`,
-        })
-        .value(String(lane.note))
-        .on("change", ({ value }) =>
-          AppMessage.UpdatedSeqRowNote({ deckId: deck.id, value }),
-        ),
+      h.span.class("seq-note-wrap").children(
+        h.span.class("seq-note-label").attrs({ "aria-hidden": "true" }).children(noteLabel(lane.note)),
+        h.input
+          .class("seq-note")
+          .attrs({
+            type: "number",
+            min: "0",
+            max: "127",
+            title: `note for this row (MIDI ${lane.note})`,
+            "aria-label": `${deckTitle(deck)} note`,
+          })
+          .value(String(lane.note))
+          .on("change", ({ value }) =>
+            AppMessage.UpdatedSeqRowNote({ deckId: deck.id, value }),
+          ),
+      ),
     ),
   ]
   for (let step = 0; step < cols; step++) {
@@ -1259,9 +1262,12 @@ export const seqNode = (h: H, model: AppModel) => {
         })
         .children(...(gridChildren as never[]))
 
+  const defaultSceneName = `Scene ${model.seqScene + 1}`
   const editor = h.div.class("seq-editor").children(
     h.div.class("seq-editor-head").children(
-      h.span.class("seq-editor-scene").children(`Scene ${model.seqScene + 1}`),
+      selectedName === defaultSceneName
+        ? null
+        : h.span.class("seq-editor-scene").children(defaultSceneName),
       h.span.class("seq-editor-name").children(selectedName),
       model.seq.record.recording
         ? h.span.class("seq-editor-rec").children("● recording")

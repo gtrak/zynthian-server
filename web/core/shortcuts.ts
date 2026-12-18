@@ -62,6 +62,7 @@ const escapeOverlayMessage = (model: AppModel): AppMessage | undefined => {
   if (model.setlistOpen) return AppMessage.ClickedCloseSetlist()
   if (model.seqSceneDialog._tag === "Rename") return AppMessage.ClickedSeqSceneRenameCancel()
   if (model.seqSceneDialog._tag === "ConfirmRemove") return AppMessage.ClickedSeqSceneRemoveCancel()
+  if (model.sound?.fx?.add?._tag === "Open") return AppMessage.ClickedFxAddCancel()
   return undefined
 }
 

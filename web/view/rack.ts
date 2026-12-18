@@ -60,15 +60,18 @@ export const rackTabsNode = (
   model: AppModel,
   procs: ReadonlyArray<Processor>,
   proc: Processor,
+  showProcs = true,
 ) =>
   h.div.class("rack-tabs").children(
-    procs.map((p) =>
-      h.button
-        .class("tab", p.id === proc.id && "on")
-        .attrs({ type: "button" })
-        .on("click", () => AppMessage.SelectedRackProc({ procId: p.id }))
-        .children(p.name),
-    ),
+    showProcs
+      ? procs.map((p) =>
+          h.button
+            .class("tab", p.id === proc.id && "on")
+            .attrs({ type: "button" })
+            .on("click", () => AppMessage.SelectedRackProc({ procId: p.id }))
+            .children(p.name),
+        )
+      : null,
     h.span.class("spacer"),
     (["Main", "Env", "All"] as const).map((pg) =>
       h.button
@@ -135,7 +138,12 @@ export const rackNodes = (h: H, model: AppModel) => {
   })
   if (syn !== null) fxBarChildren.push(fxAddNode(h, model, deck, FX_ADD_DESKTOP))
   const fxBar = h.div.class("rack-fx").children(...(fxBarChildren as never[]))
-  return [rackTabsNode(h, model, procs, proc), fxBar, knobRow(h, model, proc)]
+  const pickingFx = model.sound.fx.add._tag === "Open"
+  return [
+    rackTabsNode(h, model, procs, proc),
+    fxBar,
+    ...(pickingFx ? [] : [knobRow(h, model, proc)]),
+  ]
 }
 
 export const rackCompact = (h: H, model: AppModel) => {
@@ -145,5 +153,6 @@ export const rackCompact = (h: H, model: AppModel) => {
   if (procs.length === 0) return [emptyRack(h, deck.id, "no instrument", "m-empty")]
   const proc = selectedProcessor(model, deck) ?? procs[0]
   if (proc === undefined) return []
-  return [rackTabsNode(h, model, procs, proc), knobRow(h, model, proc)]
+  // A single processor is already named in the pane header; hide the redundant chip.
+  return [rackTabsNode(h, model, procs, proc, procs.length > 1), knobRow(h, model, proc)]
 }

@@ -163,16 +163,19 @@ const drawPads = (ctx: CanvasRenderingContext2D, w: number, h: number, scene: Su
     const y = gridY + (7 - row) * p + inset
     const size = p - inset * 2
     const pal = gridLed(i)
-    let fill = PAL_HEX[pal] ?? "#141a25"
+    let fill = PAL_HEX[pal] ?? "#1c2637"
     if (pal === 0) {
+      // Touch-mirror off pads stay visibly tappable even when no hardware LEDs
+      // are lit (the Launchpad mirror palette above remains authoritative).
+      fill = "#1c2637"
       if (mode === "roll" || mode === "notes") {
-        if (mode === "notes") fill = i % 8 === 0 ? "#1b2334" : "#141a25"
-        else fill = isWhite(lp.rollBase + row) ? "#1a2130" : "#12171f"
+        if (mode === "notes") fill = i % 8 === 0 ? "#25324a" : "#1c2637"
+        else fill = isWhite(lp.rollBase + row) ? "#222d43" : "#182132"
       } else if (mode === "setlist") {
         const item = lp.setlistItems[setlistSlotIndex(lp, i)]
-        fill = item !== undefined ? "#121a28" : "#0d1119"
+        fill = item !== undefined ? "#1a2436" : "#141b28"
       } else {
-        fill = ds[col] !== undefined ? "#121a28" : "#0d1119"
+        fill = ds[col] !== undefined ? "#1a2436" : "#141b28"
       }
     }
     ctx.beginPath()
@@ -191,6 +194,10 @@ const drawPads = (ctx: CanvasRenderingContext2D, w: number, h: number, scene: Su
     } else if (bright) {
       ctx.lineWidth = 1
       ctx.strokeStyle = "rgba(255,255,255,.18)"
+      ctx.stroke()
+    } else {
+      ctx.lineWidth = 1
+      ctx.strokeStyle = "rgba(255,255,255,.10)"
       ctx.stroke()
     }
     if (mode === "setlist") {

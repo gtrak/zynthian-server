@@ -1615,6 +1615,52 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       return [ensured[0], [...cmds, ...ensured[1]]]
     }
 
+    case "ClickedDeckCardFx": {
+      const [relModel, relCmds] = releaseAll(model)
+      const deck = decksOf(relModel).find((d) => d.id === msg.deckId)
+      if (deck === undefined) return [relModel, relCmds]
+      const proc = fxOf(deck).find((p) => p.id === msg.procId) ?? synthOf(deck)
+      const next: AppModel = {
+        ...relModel,
+        focusDeckId: deck.id,
+        selectedProcId: proc?.id ?? null,
+        sound: resetSoundForFocus(relModel.sound),
+      }
+      const cmds: CoreCmd[] = [
+        ...relCmds,
+        makePref("focusDeck", String(deck.id)),
+        { _tag: "ControlFocus", deckId: deck.id },
+      ]
+      const ensured = ensureResources(next)
+      return [ensured[0], [...cmds, ...ensured[1]]]
+    }
+
+    case "ClickedDeckCardFxAdd": {
+      const [relModel, relCmds] = releaseAll(model)
+      const deck = decksOf(relModel).find((d) => d.id === msg.deckId)
+      if (deck === undefined || synthOf(deck) === null) return [relModel, relCmds]
+      const cleared = resetSoundForFocus(relModel.sound)
+      const next: AppModel = {
+        ...relModel,
+        focusDeckId: deck.id,
+        selectedProcId: null,
+        sound: {
+          ...cleared,
+          fx: { ...cleared.fx, add: { _tag: "Open", query: "" }, error: null },
+        },
+      }
+      const ensured = ensureEngineCatalog(next)
+      return [
+        ensured[0],
+        [
+          ...relCmds,
+          makePref("focusDeck", String(deck.id)),
+          { _tag: "ControlFocus", deckId: deck.id },
+          ...ensured[1],
+        ],
+      ]
+    }
+
     case "ClickedDeckSheetRow": {
       const [relModel, relCmds] = releaseAll(model)
       const deck = decksOf(relModel).find((d) => d.id === msg.deckId)

@@ -3,6 +3,7 @@ import type { AppModel, FavoritePreset } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import { update } from "../core/update.js"
 import {
+  bankDisplayName,
   bankLabelOf,
   favoriteDisplayContext,
   favoriteDisplayName,
@@ -129,6 +130,9 @@ describe("favorites normalizer and pure helpers", () => {
       "Bank A/Bells",
     )
     expect(favoriteDisplayContext({ ...raw, bank: "Bank A" })).toBe("RipplerX · Bank A")
+    expect(bankDisplayName("None", 0)).toBe("Default bank")
+    expect(bankDisplayName("0", 0)).toBe("Bank 1")
+    expect(bankDisplayName("Bass", 2)).toBe("Bass")
   })
 })
 

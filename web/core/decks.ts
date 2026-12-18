@@ -65,6 +65,16 @@ export const normalizedFocusId = (
 
 export const deckTitle = (deck: Deck): string => deck.title || `Deck ${deck.id}`
 
+/** One-line instrument/preset summary that never repeats the deck title. */
+export const instrumentSummary = (deck: Deck): string => {
+  const syn = synthOf(deck)
+  if (syn === null) return "no instrument"
+  const title = deckTitle(deck)
+  const preset = syn.preset?.trim() ?? ""
+  if (title === syn.name) return preset !== "" ? preset : "no preset"
+  return preset !== "" ? `${syn.name} · ${preset}` : syn.name
+}
+
 export const deckIndex = (decks: ReadonlyArray<Deck>, deckId: number): number => {
   const i = decks.findIndex((d) => d.id === deckId)
   return i < 0 ? 0 : i

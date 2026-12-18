@@ -1,6 +1,6 @@
 // Small pure selectors shared by the root component and views.
 
-import type { AppModel, HealthState, Route } from "../domain/model.js"
+import type { AppModel, HealthCheck, HealthState, Route } from "../domain/model.js"
 import { isCompactViewport, routeOfHash, routeTab } from "./navigation.js"
 
 export const routeOfModel = (model: Pick<AppModel, "location">): Route => routeOfHash(model.location.hash)
@@ -23,6 +23,18 @@ export interface HealthButtonState {
   readonly title: string
 }
 
+/** No device routes is the expected native-channel-routing state, not a fault. */
+export const isBenignRouteWarning = (check: HealthCheck): boolean =>
+  check.level === "warn" &&
+  check.id === "routes" &&
+  /no device routes/i.test(check.detail) &&
+  /native MIDI channel routing/i.test(check.detail)
+
+export const healthDetailText = (check: HealthCheck): string =>
+  isBenignRouteWarning(check)
+    ? `${check.detail} — expected with Zynthian's native channel routing; no action needed`
+    : check.detail
+
 export const healthButtonOf = (health: HealthState): HealthButtonState => {
   switch (health._tag) {
     case "Idle":
@@ -34,7 +46,9 @@ export const healthButtonOf = (health: HealthState): HealthButtonState => {
     case "Ready": {
       const report = health.report
       const fails = report.checks.filter((c) => c.level === "fail").length
-      const warns = report.checks.filter((c) => c.level === "warn").length
+      const warns = report.checks.filter(
+        (c) => c.level === "warn" && !isBenignRouteWarning(c),
+      ).length
       if (!report.ok || fails > 0) {
         return {
           text: `health fail${fails > 0 ? ` (${fails})` : ""}`,

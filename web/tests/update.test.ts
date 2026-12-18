@@ -413,6 +413,27 @@ describe("decks, rack, mixer, knobs", () => {
     expect(step(baseModel(), AppMessage.ClickedDeckCard({ deckId: 999 }))[0].focusDeckId).toBe(2)
   })
 
+  test("deck rail FX chip and + fx focus the deck and open the shared picker", () => {
+    const base = baseModel()
+    const [fx, fxCmds] = step(base, AppMessage.ClickedDeckCardFx({ deckId: 2, procId: 202 }))
+    expect(fx.focusDeckId).toBe(2)
+    expect(fx.selectedProcId).toBe(202)
+    expect(tags(fxCmds)).toContain("ControlFocus")
+
+    const [added, addCmds] = step(base, AppMessage.ClickedDeckCardFxAdd({ deckId: 3 }))
+    expect(added.focusDeckId).toBe(3)
+    expect(added.sound.fx.add).toEqual({ _tag: "Open", query: "" })
+    expect(tags(addCmds)).toContain("LoadEngineCatalog")
+    expect(tags(addCmds)).toContain("ControlFocus")
+    expect(addCmds).toContainEqual({ _tag: "SavePref", key: "focusDeck", value: "3" })
+    // No synth on a deck: + fx is a no-op.
+    const noSynth: AppModel = {
+      ...base,
+      z: { ...base.z, chains: base.z.chains.map((c) => (c.id === 3 ? { ...c, processors: [] } : c)) },
+    }
+    expect(step(noSynth, AppMessage.ClickedDeckCardFxAdd({ deckId: 3 }))[1]).toEqual([])
+  })
+
   test("deck sheet row focuses and dismisses sheet history", () => {
     const m = compact(baseModel())
     const open = step(m, AppMessage.ClickedDeckPill())[0]

@@ -88,6 +88,9 @@ describe("view accessibility names and rename focus", () => {
           const notes = s.all(Locator.className("seq-note"))
           expect(notes.length).toBeGreaterThan(0)
           for (const input of notes) expect(attrsOf(input)["aria-label"]).toMatch(/ note$/)
+          expect(s.all(Locator.className("seq-note-label")).map((n) => Locator.textOf(n))).toContain(
+            "C4",
+          )
         }),
       ),
     )
@@ -241,6 +244,7 @@ describe("view accessibility names and rename focus", () => {
           expect(attrsOf(fxScene.query(Locator.className("search")))["aria-label"]).toBe(
             "search effects",
           )
+          fxScene.expectMount(FocusInputMount({}))
 
           const enginesOverlay = yield* HtmlScene.make(
             harness(
@@ -355,6 +359,34 @@ describe("view accessibility names and rename focus", () => {
           expect(recentText).not.toContain("0/")
           expect(Locator.textOf(scene.get(Locator.attr("id", "sound-fav-list")))).toContain(
             "Brass/Trumpet",
+          )
+
+          const emptyAll = yield* HtmlScene.make(
+            harness(
+              {
+                ...model,
+                favorites: { ...model.favorites, favorites: [], recents: [], pending: false },
+                sound: { ...model.sound, favFilter: "all" },
+              },
+              (h, m) => soundNode(h, m),
+            ),
+            {},
+          )
+          expect(emptyAll.query(Locator.attr("id", "sound-fav-list"))).toBeUndefined()
+
+          const emptyFav = yield* HtmlScene.make(
+            harness(
+              {
+                ...model,
+                favorites: { ...model.favorites, favorites: [], recents: [], pending: false },
+                sound: { ...model.sound, favFilter: "favorites" },
+              },
+              (h, m) => soundNode(h, m),
+            ),
+            {},
+          )
+          expect(Locator.textOf(emptyFav.get(Locator.attr("id", "sound-fav-list")))).toContain(
+            "no favorites yet",
           )
         }),
       ),
@@ -673,6 +705,27 @@ describe("desktop/compact parity controls", () => {
     expect(attrsOf(s2.get(Locator.attr("aria-label", "next preset"))).disabled).toBe("")
   })
 
+  test("desktop deck rail exposes instrument summary, FX chips, + fx and mute", () => {
+    const messages: AppMessage[] = []
+    const model = baseModel()
+    const s = HtmlScene.start(recordHarness(model, (h, m) => deckRail(h, m), messages), {})
+    // Focused deck title equals engine name: the second line shows the preset, not a duplicate.
+    const focusedMain = s.get(Locator.attr("aria-label", "Focus ZynAddSubFX"))
+    expect(Locator.textOf(focusedMain)).not.toContain("ZynAddSubFXZynAddSubFX")
+    expect(Locator.textOf(focusedMain)).toContain("Brass")
+    expect(attrsOf(s.query(Locator.attr("aria-label", "Focus RipplerX")))["aria-label"]).toBe(
+      "Focus RipplerX",
+    )
+    s.click(Locator.attr("aria-label", "edit Reverb on ZynAddSubFX"))
+    s.click(Locator.attr("aria-label", "add effect to RipplerX"))
+    s.click(Locator.attr("aria-label", "mute RipplerX"))
+    expect(messages).toEqual([
+      AppMessage.ClickedDeckCardFx({ deckId: 2, procId: 202 }),
+      AppMessage.ClickedDeckCardFxAdd({ deckId: 3 }),
+      AppMessage.ClickedMixerMute({ chainId: 3 }),
+    ])
+  })
+
   test("desktop rack adds effects through the shared picker", () => {
     const messages: AppMessage[] = []
     const closed = HtmlScene.start(
@@ -709,6 +762,7 @@ describe("desktop/compact parity controls", () => {
       {},
     )
     expect(attrsOf(open.query(Locator.className("search")))["aria-label"]).toBe("search effects")
+    open.expectMount(FocusInputMount({}))
     // Only Audio Effects are listed: the synth engine is filtered out.
     const items = open.all(Locator.className("browser-item"))
     expect(items.map((i) => Locator.textOf(i))).toEqual(["ReverbReverb FX"])
@@ -742,6 +796,7 @@ describe("desktop/compact parity controls", () => {
       {},
     )
     expect(Locator.textOf(failed.get(Locator.className("rack-fx-add")))).toContain("catalog down")
+    failed.expectMount(FocusInputMount({}))
     failed.click(Locator.text("retry"))
     expect(retryMessages).toEqual([AppMessage.ClickedRetryEngineCatalog()])
   })
@@ -770,6 +825,7 @@ describe("desktop/compact parity controls", () => {
       {},
     )
     expect(attrsOf(open.query(Locator.className("search")))["aria-label"]).toBe("search effects")
+    open.expectMount(FocusInputMount({}))
     expect(open.all(Locator.className("browser-item")).map((i) => Locator.textOf(i))).toEqual([
       "ReverbReverb FX",
     ])

@@ -7,6 +7,7 @@ import type { Html } from "effect/ui/html"
 import type { AppModel, Deck } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import { fxEngines } from "../core/decks.js"
+import { FocusInputMount } from "../mounts/focus.js"
 
 type H = Html.H<AppMessage>
 
@@ -98,8 +99,9 @@ const fxAddPicker = (h: H, model: AppModel, deckId: number, style: FxAddStyle): 
         autocomplete: "off",
       })
       .value(query)
+      .onMount(FocusInputMount({}))
       .on("input", ({ value }) => AppMessage.UpdatedFxQuery({ query: value })),
-    h.div.class("m-col").style({ maxHeight: "45vh", overflow: "auto" }).children(
+    h.div.class("m-col fx-pick-list").children(
       catalog._tag === "Idle" || catalog._tag === "Loading"
         ? h.div.class("m-empty").children("loading effects…")
         : catalog._tag === "Failed"
@@ -130,7 +132,10 @@ const fxAddPicker = (h: H, model: AppModel, deckId: number, style: FxAddStyle): 
               ],
     ),
   )
-  return h.div.class(style.pickerClass).children(...(children as never[]))
+  return h.div
+    .class(style.pickerClass)
+    .attrs({ role: "dialog", "aria-label": "Add effect" })
+    .children(...(children as never[]))
 }
 
 /** The `＋ add effect` button when closed, the shared picker while open. */

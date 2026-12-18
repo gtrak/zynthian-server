@@ -780,6 +780,19 @@ describe("global shortcuts", () => {
         editable: true,
       }),
     ).toEqual(AppMessage.ShortcutCloseSheet())
+    // The inline FX picker is part of the same Escape-to-close model.
+    const baseWithFxPicker = baseModel()
+    const fxPicker = {
+      ...baseWithFxPicker,
+      sound: {
+        ...baseWithFxPicker.sound,
+        fx: { ...baseWithFxPicker.sound.fx, add: { _tag: "Open" as const, query: "" } },
+      },
+    }
+    expect(keyDownMessage(fxPicker, escape)).toEqual(AppMessage.ClickedFxAddCancel())
+    expect(keyDownMessage(fxPicker, { ...escape, editable: true })).toEqual(
+      AppMessage.ClickedFxAddCancel(),
+    )
     // Inputs outside overlays keep their native Escape behavior.
     expect(keyDownMessage(model(), { ...escape, editable: true })).toBeUndefined()
   })
