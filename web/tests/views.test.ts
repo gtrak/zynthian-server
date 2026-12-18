@@ -16,7 +16,7 @@ import {
   setlistOverlayNode,
   snapshotOverlayNode,
 } from "../view/overlays.js"
-import { mixerOverlayNode } from "../view/mixer.js"
+import { mixerOverlayNode, mixerStrips } from "../view/mixer.js"
 import { deckRail, padOptsNode, topbarNode } from "../view/chrome.js"
 import { rackNodes } from "../view/rack.js"
 import { RollDragMount, SeqPlayheadMount, playheadDisplayStep, wheelZoomStep } from "../mounts/roll.js"
@@ -669,6 +669,25 @@ describe("desktop/compact parity controls", () => {
     expect(s.query(Locator.attr("id", "oct-label"))).toBeUndefined()
     expect(attrsOf(s.query(Locator.attr("id", "lp-help-btn")))["aria-label"]).toBe(
       "Launchpad help",
+    )
+  })
+
+  test("mixer strips use the shared instrument summary without repeating the title", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const s = yield* HtmlScene.make(
+            harness(baseModel(), (h, m) => mixerStrips(h, m)),
+            {},
+          )
+          const strips = s.all(Locator.className("strip"))
+          expect(strips.length).toBeGreaterThan(0)
+          const focused = Locator.textOf(strips[0]!)
+          expect(focused).toContain("ZynAddSubFX")
+          expect(focused).toContain("Brass")
+          expect(focused).not.toContain("ZynAddSubFXZynAddSubFX")
+        }),
+      ),
     )
   })
 

@@ -89,7 +89,7 @@ import {
   jitterUnderrunTarget,
 } from "../core/jitter.js"
 import { KEY_SEMITONES, keyDownMessage, keyUpMessage } from "../core/shortcuts.js"
-import { physicalDevices } from "../core/decks.js"
+import { formatControllerValue, physicalDevices } from "../core/decks.js"
 import { baseModel } from "./fixtures.js"
 
 describe("pitch and scales", () => {
@@ -126,6 +126,15 @@ describe("pitch and scales", () => {
     expect(noteLabel(60)).toBe("C4")
     expect(pitchName(61)).toBe("C#")
     expect(clamp(15, 0, 10)).toBe(10)
+  })
+  test("controller readouts hide float noise and keep labels", () => {
+    expect(formatControllerValue({ value: 0, min: 0, max: 1, labels: ["off", "on"] })).toBe("off")
+    expect(formatControllerValue({ value: -2.2351699158207342e-8, min: -1, max: 1, labels: null })).toBe("0")
+    expect(formatControllerValue({ value: 0.4000000059604645, min: -1, max: 1, labels: null })).toBe("0.4")
+    expect(formatControllerValue({ value: 96, min: 0, max: 127, labels: null })).toBe("96")
+    expect(formatControllerValue({ value: 1.545, min: 0, max: 2, labels: null })).toBe("1.545")
+    expect(formatControllerValue({ value: 123.456, min: 0, max: 200, labels: null })).toBe("123")
+    expect(formatControllerValue({ value: Number.NaN, min: 0, max: 1, labels: null })).toBe("0")
   })
 })
 

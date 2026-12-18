@@ -1168,6 +1168,21 @@ body[data-mtab="seq"] #seq {
   .m-more-body .setlist-add-row select { flex: 1 1 100%; }
 }
 
+/* portrait compact: put scene title + actions on one row, scene chips on the next */
+@media (max-width: 899px) and (min-height: 521px) {
+  body[data-mtab="seq"] .seq-scenes {
+    display: grid; grid-template-columns: auto minmax(0, 1fr);
+    align-items: center; gap: 4px 6px;
+  }
+  body[data-mtab="seq"] .seq-scenes .seq-rail-head { grid-column: 1; grid-row: 1; }
+  body[data-mtab="seq"] .seq-scenes .seq-scene-actions {
+    grid-column: 2; grid-row: 1; min-width: 0; overflow-x: auto;
+  }
+  body[data-mtab="seq"] .seq-scenes .seq-scene-list {
+    grid-column: 1 / -1; grid-row: 2; min-width: 0; width: 100%; max-width: 100%;
+  }
+}
+
 /* ------------------------------------------- compact phone landscape polish */
 /* Keeps the single-screen shell on a rotated phone (wide but short viewport)
    while staying out of desktop windows (width > 1099px). */

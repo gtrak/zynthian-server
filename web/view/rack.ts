@@ -3,17 +3,28 @@
 import type { Html } from "effect/ui/html"
 import { AppMessage } from "../domain/messages.js"
 import type { AppModel, Controller, Processor } from "../domain/model.js"
-import { allProcessors, focusDeck, fxOf, rackControllers, selectedProcessor, synthOf } from "../core/decks.js"
+import {
+  allProcessors,
+  focusDeck,
+  formatControllerValue,
+  fxOf,
+  rackControllers,
+  selectedProcessor,
+  synthOf,
+} from "../core/decks.js"
 import { KnobDraw } from "../mounts/knob.js"
 import { FX_ADD_DESKTOP, fxAddNode } from "./fx.js"
 
 type H = Html.H<AppMessage>
 
 export const knobNode = (h: H, procId: number, ctrl: Controller) => {
-  const display = ctrl.labels !== null ? (ctrl.labels[Math.round(ctrl.value)] ?? String(ctrl.value)) : String(ctrl.value)
+  const display = formatControllerValue(ctrl)
+  const titleValue = formatControllerValue({ ...ctrl, labels: null })
+  const titleMin = formatControllerValue({ ...ctrl, value: ctrl.min, labels: null })
+  const titleMax = formatControllerValue({ ...ctrl, value: ctrl.max, labels: null })
   return h.div
     .class("knob")
-    .attr("title", `${ctrl.name}\n${ctrl.value} [${ctrl.min}..${ctrl.max}]`)
+    .attr("title", `${ctrl.name}\n${titleValue} [${titleMin}..${titleMax}]`)
     .on(
       "pointerdown",
       (p) =>

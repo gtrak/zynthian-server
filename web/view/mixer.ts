@@ -3,7 +3,7 @@
 import type { Html } from "effect/ui/html"
 import type { AppModel } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
-import { deckTitle, decksOf, synthOf } from "../core/decks.js"
+import { deckTitle, decksOf, instrumentSummary } from "../core/decks.js"
 import { ModalFocusMount } from "../mounts/focus.js"
 
 type H = Html.H<AppMessage>
@@ -11,11 +11,10 @@ type H = Html.H<AppMessage>
 export const mixerStrips = (h: H, model: AppModel) =>
   h.div.class("strips").children(
     decksOf(model).map((d) => {
-      const syn = synthOf(d)
       const m = d.mixer
       return h.div.class("strip").children(
         h.div.class("strip-name").children(deckTitle(d)),
-        h.div.class("strip-inst").children(syn?.name || "—"),
+        h.div.class("strip-inst").children(instrumentSummary(d)),
         h.input
           .class("fader")
           .attrs({

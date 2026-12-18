@@ -198,6 +198,22 @@ export const rackControllers = (proc: Processor, page: RackPage): ReadonlyArray<
   return ctrls
 }
 
+/** Readable controller readout: labels first, then compact numbers (no float noise). */
+export const formatControllerValue = (
+  ctrl: Pick<Controller, "value" | "min" | "max" | "labels">,
+): string => {
+  const value = ctrl.value
+  if (ctrl.labels !== null) {
+    const label = ctrl.labels[Math.round(value)]
+    if (label !== undefined) return label
+  }
+  if (!Number.isFinite(value) || Math.abs(value) < 1e-6) return "0"
+  if (Math.abs(value - Math.round(value)) < 1e-6) return String(Math.round(value))
+  if (Math.abs(value) >= 100) return String(Math.round(value))
+  const fixed = value.toFixed(3).replace(/\.?0+$/, "")
+  return fixed === "-0" ? "0" : fixed
+}
+
 export const controllerValueNormalized = (ctrl: Controller, value: number): number => {
   if (ctrl.toggle) return value ? 1 : 0
   const span = ctrl.max - ctrl.min

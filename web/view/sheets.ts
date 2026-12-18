@@ -27,7 +27,15 @@ const deckSheetBody = (h: H, model: AppModel, edit: DeckEdit) => {
   if (list.length === 0) {
     children.push(h.div.class("m-empty").children("No decks yet — add one below"))
   }
-  list.forEach((d, di) => {
+  const ordered = list.map((d, di) => ({ d, di }))
+  if (focus !== null) {
+    ordered.sort((a, b) => {
+      if (a.d.id === focus.id) return -1
+      if (b.d.id === focus.id) return 1
+      return 0
+    })
+  }
+  ordered.forEach(({ d, di }) => {
     const fxs = fxOf(d)
     const color = deckColour(di)
     if (edit._tag === "Rename" && edit.deckId === d.id) {
