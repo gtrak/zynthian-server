@@ -24,6 +24,7 @@ import {
   hitSurface,
   keyAt,
   keyGeometry,
+  keyboardSpanForWidth,
   knobValueDuringDrag,
   padAt,
   padGeom,
@@ -147,6 +148,19 @@ describe("canvas geometry and hit testing", () => {
     expect(keyAt(48, size, 5000, 20)).toBeNull()
     expect(velocityAt(0, 400)).toBe(38)
     expect(velocityAt(400, 400)).toBe(127)
+  })
+  test("narrow keyboards shrink the octave range so white keys stay touch-sized", () => {
+    // 390px phone: one octave (8 white keys) instead of 2.5 octaves.
+    expect(keyboardSpanForWidth(48, 390)).toBe(12)
+    const phone = keyGeometry(48, 390)
+    const phoneWhites = phone.filter((k) => !k.black)
+    expect(phoneWhites.length).toBe(8)
+    for (const key of phoneWhites) expect(key.w).toBeGreaterThanOrEqual(43.9)
+    expect(keyAt(48, effectiveCanvasSize(390, 500), 389, 400)).toBe(60)
+    // Landscape/desktop keep the full 2.5-octave surface (ending on a white key).
+    expect(keyboardSpanForWidth(48, 844)).toBe(29)
+    expect(keyGeometry(48, 844).filter((k) => !k.black).length).toBe(18)
+    expect(keyboardSpanForWidth(48, 1000)).toBe(29)
   })
   test("pad geometry, centers, hit testing and borders", () => {
     const geom = padGeom(1000, 400)
@@ -756,8 +770,18 @@ describe("global shortcuts", () => {
     expect(
       keyDownMessage(model({ seqSceneDialog: { _tag: "ConfirmRemove", index: 1 } }), escape),
     ).toEqual(AppMessage.ClickedSeqSceneRemoveCancel())
-    // The rename inputs handle Escape themselves (editable guard wins first).
-    expect(keyDownMessage(model({ sheet: { _tag: "Decks", edit: { _tag: "None" } } }), { ...escape, editable: true })).toBeUndefined()
+    // Escape still leaves an open overlay while a select/input inside it has focus.
+    expect(
+      keyDownMessage(model({ setlistOpen: true }), { ...escape, editable: true }),
+    ).toEqual(AppMessage.ClickedCloseSetlist())
+    expect(
+      keyDownMessage(model({ sheet: { _tag: "Decks", edit: { _tag: "None" } } }), {
+        ...escape,
+        editable: true,
+      }),
+    ).toEqual(AppMessage.ShortcutCloseSheet())
+    // Inputs outside overlays keep their native Escape behavior.
+    expect(keyDownMessage(model(), { ...escape, editable: true })).toBeUndefined()
   })
   test("key up only releases held keys", () => {
     expect(keyUpMessage(model({ keyboard: { activeUi: [], activeHw: [], heldKeys: ["a"], pointers: [] } }), { key: "a", editable: false })).toEqual(AppMessage.ShortcutKeyUp({ key: "a" }))

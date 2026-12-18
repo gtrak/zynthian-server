@@ -32,6 +32,25 @@ export const bankLabelOf = (banks: ReadonlyArray<BankInfo>, bankIndex: number): 
 export const favoriteEntryName = (bank: string, preset: string): string =>
   `${bank}/${preset}`
 
+/** Banks reported as bare indices or "None" are implementation details, not useful labels. */
+const isRawBankLabel = (bank: string): boolean => {
+  const trimmed = bank.trim()
+  return trimmed === "" || /^none$/i.test(trimmed) || /^\d+$/.test(trimmed)
+}
+
+/** Friendly title for a favorite/recent chip or row. */
+export const favoriteDisplayName = (
+  entry: FavoriteKeyParts & { readonly name?: string },
+): string => {
+  if (isRawBankLabel(entry.bank)) return entry.preset
+  const named = entry.name?.trim() ?? ""
+  return named !== "" ? named : favoriteEntryName(entry.bank, entry.preset)
+}
+
+/** Subtitle shown under a favorite/recent row (engine + meaningful bank only). */
+export const favoriteDisplayContext = (entry: FavoriteKeyParts): string =>
+  isRawBankLabel(entry.bank) ? entry.engine : `${entry.engine} · ${entry.bank}`
+
 /** Filter main preset rows by the `all` / `favorites` toggle (search is applied separately). */
 export const filterPresetsByFavorite = <T extends { readonly name: string }>(
   presets: ReadonlyArray<T>,

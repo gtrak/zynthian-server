@@ -145,7 +145,10 @@ interaction language (drag, double-tap reset) as the Rack.
 
 The Surface depends on how the focused Deck's input is played:
 
-* **Keyboard** (LPK25, on-screen): canvas piano, 2–3 octaves. Touch: press =
+* **Keyboard** (LPK25, on-screen): canvas piano, up to 2.5 octaves. On narrow
+  portrait screens the visible range shrinks automatically (to about one
+  octave at 390px) so every white key stays at least 44px wide for reliable
+  touch playing; use the octave controls to move the window. Touch: press =
   note, Y position = velocity, two fingers = no accidental slide-off.
   Mouse: click/drag. Computer keyboard: `a w s e d f t g y h u j k o l p` =
   a 16-semitone chromatic run from the octave's C (velocity comes from the
@@ -391,7 +394,7 @@ The same state and components back both presentations.
 |---|---|---|
 | **Play** | Make sound with the focused deck | Full-height canvas surface; `keys │ pads` toggle; contextual strip (pads: Launchpad mode/scale/page and an explicit "Launchpad plays: *deck*" label since the hardware armed deck is independent of web focus; keys: octave ±). No rack, deck rail, mixer or sequencer; follow-focus lives in More → Devices. |
 | **Sound** | Shape the focused deck's sound | Sub-tabs `Presets │ Params │ FX`. **Presets:** bank/search/list, one-tap load & audition, change-instrument picker, preset ‹ ›. **Params:** full-height knob grid for the selected processor with Main/Env/All pages and large values. **FX:** synth + FX slots for the focused deck (bypass state shown), add effect (searchable Audio Effect catalog), remove with confirm; tap a slot to edit its params. |
-| **Seq** | Operate and edit the pattern | Header: play/stop, BPM, length, Clear (confirm; clears the focused deck in Roll, the whole pattern in Steps). `Steps │ Roll` sub-tabs: steps grid with deck rows and playhead; FL-style piano roll for the focused deck with draw/select tools, drag-move / edge-resize notes, marquee and ruler-range selection, copy/cut/paste/duplicate/delete, octave/range controls, new-note velocity and gate. Transport persists across tabs. |
+| **Seq** | Operate and edit the pattern | Header: play/stop, BPM, length, Clear (confirm; clears the focused deck in Roll, the whole pattern in Steps). `Steps │ Roll` sub-tabs: steps grid with deck rows and playhead; FL-style piano roll for the focused deck with draw/select tools, drag-move / edge-resize notes, marquee and ruler-range selection, copy/cut/paste/duplicate/delete, octave/range controls, new-note velocity and gate. On compact screens the scenes rail stays compact (arrangement controls share one row when empty), the roll toolbar scrolls horizontally as one touch-sized strip, and the grid gets the remaining height. Transport persists across tabs. |
 | **Mix** | Balance the decks | One channel strip per deck in a horizontal snap-scrolling carousel (peek of next): tall fader, pan, mute, solo, level readout, name/instrument. Double-tap fader resets. |
 | **More** | Orchestration / secondary pages | Push-list of full-screen pages with a back button: **Snapshots & ZS3**, **Screen (VNC)**, **Devices & routing**, **About/status**. |
 

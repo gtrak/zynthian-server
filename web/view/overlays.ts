@@ -18,6 +18,8 @@ import {
 } from "../core/decks.js"
 import {
   bankLabelOf,
+  favoriteDisplayContext,
+  favoriteDisplayName,
   favoriteEntryName,
   favoriteKey,
   favoritesForEngine,
@@ -144,7 +146,11 @@ const presetsOverlay = (h: H, model: AppModel) => {
           entries.map((f) =>
             h.button
               .class("browser-chip")
-              .attrs({ type: "button", "data-fav-key": favoriteKey(f) })
+              .attrs({
+                type: "button",
+                "data-fav-key": favoriteKey(f),
+                title: favoriteDisplayContext(f),
+              })
               .on("click", () =>
                 AppMessage.ClickedFavoritePreset({
                   deckId: overlay.deckId,
@@ -155,7 +161,7 @@ const presetsOverlay = (h: H, model: AppModel) => {
                   context: "overlay",
                 }),
               )
-              .children(f.name),
+              .children(favoriteDisplayName(f)),
           ),
         )
   const favNodes: unknown[] = []

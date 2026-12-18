@@ -8,7 +8,7 @@ import type { AppMessage } from "../domain/messages.js"
 import { AppMessage as AppMessageSchema } from "../domain/messages.js"
 import type { SurfaceScene } from "../core/surface.js"
 import { SurfaceScene as SurfaceSceneSchema } from "../core/surface.js"
-import { effectiveCanvasSize, padGeom, rightCenter, topCenter } from "../core/canvas.js"
+import { effectiveCanvasSize, keyGeometry, padGeom, rightCenter, topCenter } from "../core/canvas.js"
 import { isWhite, padNote as scalePadNote } from "../core/pitch.js"
 import { NOTE_NAMES } from "../domain/model.js"
 import {
@@ -278,20 +278,8 @@ const drawSurface = (canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, s
   ctx.clearRect(0, 0, w, h)
   ctx.fillStyle = "#10131a"
   ctx.fillRect(0, 0, w, h)
-  const base = scene.octave
-  const end = base + Math.round(2.5 * 12)
-  const whites: number[] = []
-  for (let n = base; n <= end; n++) if (isWhite(n)) whites.push(n)
-  const kw = w / Math.max(1, whites.length)
-  const pos = new Map<number, { readonly x: number; readonly w: number; readonly black: boolean }>()
-  whites.forEach((n, i) => pos.set(n, { x: i * kw, w: kw, black: false }))
-  for (let n = base; n <= end; n++) {
-    if (isWhite(n)) continue
-    const left = pos.get(n - 1)
-    if (left === undefined) continue
-    const bw = kw * 0.62
-    pos.set(n, { x: left.x + left.w - bw / 2, w: bw, black: true })
-  }
+  const geom = keyGeometry(scene.octave, w)
+  const pos = new Map(geom.map((g) => [g.note, g]))
   const activeUi = new Set(scene.activeUi)
   const activeHw = new Set(scene.activeHw)
   for (const [n, g] of pos) {

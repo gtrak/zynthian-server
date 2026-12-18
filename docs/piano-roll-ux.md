@@ -97,7 +97,9 @@ ghost notes, slides, colour groups or velocity lanes yet):
   undo restores the whole drag. Pointer-cancel, window blur, view change or
   scene change cancels the preview.
 - Touch grids use `touch-action: none`; scroll from the key column or edges as
-  before.
+  before. On compact screens the roll tools collapse into one horizontally
+  scrollable touch-sized strip so the grid keeps a usable height; the empty
+  arrangement controls share a single inline row instead of consuming the rail.
 
 ### Selection and clipboard
 

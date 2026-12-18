@@ -273,13 +273,6 @@ const toolbar = (
       .attrs({ type: "button", title: "timing controls" })
       .on("click", () => AppMessage.ClickedSeqTimingButton())
       .children("timing"),
-    h.button
-      .id("seq-scenes-refresh")
-      .class("btn tiny")
-      .attrs({ type: "button", title: "refresh scenes and timing" })
-      .disabled(busy)
-      .on("click", () => AppMessage.ClickedSeqSceneRefresh())
-      .children("↻"),
     recordControls(h, model),
     h.span
       .id("seq-hint")
@@ -487,6 +480,14 @@ const sceneBar = (h: H, model: AppModel) => {
   return h.div.id("seq-scenes").class("seq-scenes").children(
     h.div.class("seq-rail-head").children(
       h.span.class("seq-rail-title").children("Scenes"),
+      h.span.class("spacer"),
+      h.button
+        .id("seq-scenes-refresh")
+        .class("btn tiny")
+        .attrs({ type: "button", title: "refresh scenes and timing", "aria-label": "refresh scenes and timing" })
+        .disabled(busy)
+        .on("click", () => AppMessage.ClickedSeqSceneRefresh())
+        .children("↻"),
     ),
     h.div
       .class("seq-scene-list")
@@ -615,7 +616,7 @@ const arrangementPanel = (h: H, model: AppModel) => {
           .children("✕"),
       )
   })
-  return h.div.id("seq-arrangement").class("seq-arrangement").children(
+  return h.div.id("seq-arrangement").class("seq-arrangement", arrangement.items.length === 0 && "seq-arr-empty").children(
     h.div.class("seq-rail-head").children(
       h.span.class("seq-rail-title").children("Arrangement"),
       h.span.class("spacer"),

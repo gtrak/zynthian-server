@@ -312,6 +312,55 @@ describe("view accessibility names and rename focus", () => {
     )
   })
 
+  test("compact preset recents stay scoped to the focused engine and hide raw bank labels", async () => {
+    const base = baseModel()
+    const model: AppModel = {
+      ...base,
+      viewport: { width: 390, height: 844 },
+      favorites: {
+        loaded: true,
+        pending: false,
+        error: null,
+        favorites: [
+          { engine: "ZynAddSubFX", bank: "Brass", preset: "Trumpet", name: "Brass/Trumpet" },
+        ],
+        recents: [
+          { engine: "RipplerX", bank: "0", preset: "Bells", name: "0/Bells" },
+          { engine: "ZynAddSubFX", bank: "0", preset: "Horn", name: "0/Horn" },
+        ],
+      },
+      sound: {
+        ...base.sound,
+        tab: "presets",
+        engineMode: "presets",
+        presets: {
+          _tag: "Ready",
+          deckId: 2,
+          synthName: "ZynAddSubFX",
+          banks: [{ index: 0, name: "Brass" }],
+          presets: [{ index: 0, name: "Trumpet" }],
+          bank: 0,
+          query: "",
+        },
+      },
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const scene = yield* HtmlScene.make(harness(model, (h, m) => soundNode(h, m)), {})
+          const recentText = Locator.textOf(scene.get(Locator.attr("id", "sound-recent-list")))
+          expect(recentText).toContain("Horn")
+          expect(recentText).toContain("ZynAddSubFX")
+          expect(recentText).not.toContain("RipplerX")
+          expect(recentText).not.toContain("0/")
+          expect(Locator.textOf(scene.get(Locator.attr("id", "sound-fav-list")))).toContain(
+            "Brass/Trumpet",
+          )
+        }),
+      ),
+    )
+  })
+
   test("compact sheet and desktop overlays expose dialog semantics and focus mounts", async () => {
     const base = baseModel()
     const modalModel: AppModel = {

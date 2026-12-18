@@ -3,7 +3,7 @@
 // made here from plain model data.
 
 import type { CanvasSize, Surface } from "../domain/model.js"
-import { clamp, isWhite, keyboardEnd } from "./pitch.js"
+import { clamp, isWhite } from "./pitch.js"
 
 export interface KeyGeom {
   readonly note: number
@@ -28,6 +28,9 @@ export type SurfaceHit =
   | { readonly _tag: "Right"; readonly q: number }
 
 export const SURFACE_KEYS_OCTAVES = 2.5
+/** Narrow screens trade octave range for touch-sized keys. */
+export const SURFACE_KEY_MIN_WHITE_PX = 44
+const SURFACE_KEY_MIN_SPAN = 12
 
 /** Effective canvas size used by drawing and hit testing (matches old Keyboard). */
 export const effectiveCanvasSize = (cssWidth: number, cssHeight: number): CanvasSize => ({
@@ -35,9 +38,23 @@ export const effectiveCanvasSize = (cssWidth: number, cssHeight: number): Canvas
   height: Math.max(120, Math.round(cssHeight)),
 })
 
+/** Largest MIDI span (up to 2.5 octaves) whose white keys stay touch-sized. */
+export const keyboardSpanForWidth = (octave: number, width: number): number => {
+  const maxSpan = Math.round(SURFACE_KEYS_OCTAVES * 12)
+  if (!Number.isFinite(width) || width <= 0) return maxSpan
+  for (let span = maxSpan; span > SURFACE_KEY_MIN_SPAN; span--) {
+    // End on a white key so the rightmost key is never a clipped black sliver.
+    if (!isWhite(octave + span)) continue
+    let whites = 0
+    for (let n = octave; n <= octave + span; n++) if (isWhite(n)) whites++
+    if (width / Math.max(1, whites) >= SURFACE_KEY_MIN_WHITE_PX) return span
+  }
+  return SURFACE_KEY_MIN_SPAN
+}
+
 export const keyGeometry = (octave: number, width: number): ReadonlyArray<KeyGeom> => {
   const base = octave
-  const end = keyboardEnd(octave)
+  const end = base + keyboardSpanForWidth(octave, width)
   const whites: number[] = []
   for (let n = base; n <= end; n++) if (isWhite(n)) whites.push(n)
   const kw = width / Math.max(1, whites.length)

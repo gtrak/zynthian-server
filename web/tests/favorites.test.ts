@@ -4,6 +4,8 @@ import { AppMessage } from "../domain/messages.js"
 import { update } from "../core/update.js"
 import {
   bankLabelOf,
+  favoriteDisplayContext,
+  favoriteDisplayName,
   favoriteEntryName,
   favoriteKey,
   favoritesForEngine,
@@ -117,6 +119,16 @@ describe("favorites normalizer and pure helpers", () => {
     expect(favoritesForEngine([fav("A"), fav("B", "Other")], "ZynAddSubFX").map((f) => f.preset)).toEqual([
       "A",
     ])
+    // Raw bank labels (numeric indices / "None") don't leak into quick-recall labels.
+    const raw = { engine: "RipplerX", bank: "0", preset: "Bells", name: "0/Bells" }
+    expect(favoriteDisplayName(raw)).toBe("Bells")
+    expect(favoriteDisplayContext(raw)).toBe("RipplerX")
+    expect(favoriteDisplayName({ ...raw, bank: "None", name: "None/Bells" })).toBe("Bells")
+    expect(favoriteDisplayContext({ ...raw, bank: "None" })).toBe("RipplerX")
+    expect(favoriteDisplayName({ ...raw, bank: "Bank A", name: "Bank A/Bells" })).toBe(
+      "Bank A/Bells",
+    )
+    expect(favoriteDisplayContext({ ...raw, bank: "Bank A" })).toBe("RipplerX · Bank A")
   })
 })
 

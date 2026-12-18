@@ -14,8 +14,11 @@ import {
 } from "../core/decks.js"
 import {
   bankLabelOf,
+  favoriteDisplayContext,
+  favoriteDisplayName,
   favoriteEntryName,
   favoriteKey,
+  favoritesForEngine,
   filterPresetsByFavorite,
   isFavorite,
 } from "../core/favorites.js"
@@ -84,8 +87,10 @@ const enginesPane = (h: H, model: AppModel, deck: Deck, hasSynth: boolean) => {
   return nodes
 }
 
-const favoritesNodes = (h: H, model: AppModel): unknown[] => {
+const favoritesNodes = (h: H, model: AppModel, engineName: string): unknown[] => {
   const favs = model.favorites
+  const engineFavs = favoritesForEngine(favs.favorites, engineName)
+  const engineRecents = favoritesForEngine(favs.recents, engineName)
   const nodes: unknown[] = []
   if (favs.error !== null) {
     nodes.push(
@@ -140,23 +145,23 @@ const favoritesNodes = (h: H, model: AppModel): unknown[] => {
         }),
       )
       .children(
-        h.span.class("bi-name").children(f.name),
-        h.span.class("bi-cat").children(`${f.engine} · ${f.bank}`),
+        h.span.class("bi-name").children(favoriteDisplayName(f)),
+        h.span.class("bi-cat").children(favoriteDisplayContext(f)),
       )
   nodes.push(
     h.div.id("sound-fav-list").class("m-col").children(
-      favs.favorites.length === 0
+      engineFavs.length === 0
         ? h.div
             .class("m-empty")
             .children(favs.pending ? "loading favorites…" : "no favorites yet — tap ☆ on a preset")
-        : favs.favorites.map((f) => favButton(f)),
+        : engineFavs.map((f) => favButton(f)),
     ),
   )
-  if (favs.recents.length > 0) {
+  if (engineRecents.length > 0) {
     nodes.push(
       h.div.id("sound-recent-list").class("m-col").children(
         h.span.class("m-sub").children("recent"),
-        favs.recents.map((f) => favButton(f)),
+        engineRecents.map((f) => favButton(f)),
       ),
     )
   }
@@ -198,14 +203,14 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
   ]
   if (st._tag === "Idle" || st.deckId !== deck.id || st.synthName !== syn.name) {
     nodes.push(h.div.class("m-empty").children("loading presets…"))
-    nodes.push(...favoritesNodes(h, model))
+    nodes.push(...favoritesNodes(h, model, syn.name))
     return nodes
   }
   if (st._tag === "Failed") {
     nodes.push(presetErrorCard(h, st.message, () => AppMessage.ClickedSoundPresetRetry()))
   }
   if (st._tag === "Failed" && st.banks.length === 0) {
-    nodes.push(...favoritesNodes(h, model))
+    nodes.push(...favoritesNodes(h, model, syn.name))
     return nodes
   }
   if (st._tag === "Failed") {
@@ -232,7 +237,7 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
           .on("input", ({ value }) => AppMessage.UpdatedSoundPresetQuery({ query: value })),
       ),
     )
-    nodes.push(...favoritesNodes(h, model))
+    nodes.push(...favoritesNodes(h, model, syn.name))
     return nodes
   }
   const bankLabel = bankLabelOf(st.banks, st.bank)
@@ -266,7 +271,7 @@ const presetsPane = (h: H, model: AppModel): unknown[] => {
       })
       .value(st.query)
       .on("input", ({ value }) => AppMessage.UpdatedSoundPresetQuery({ query: value })),
-    ...(favoritesNodes(h, model) as never[]),
+    ...(favoritesNodes(h, model, syn.name) as never[]),
     h.div.id("m-sound-preset-list").class("m-col").children(
       st._tag === "Loading"
         ? h.div.class("m-empty").children("loading presets…")

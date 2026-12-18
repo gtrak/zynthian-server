@@ -53,22 +53,31 @@ const rollHasSelection = (model: AppModel): boolean => {
   return (seq.rollSelection?.length ?? 0) > 0 || (seq.rollTimeRange ?? null) !== null
 }
 
+const escapeOverlayMessage = (model: AppModel): AppMessage | undefined => {
+  if (model.sheet._tag !== "Closed") return AppMessage.ShortcutCloseSheet()
+  if (model.browserOverlay._tag !== "Closed") return AppMessage.ClickedCloseBrowserOverlay()
+  if (model.mixerOpen) return AppMessage.ClickedCloseMixer()
+  if (model.snapshot._tag !== "Closed") return AppMessage.ClickedCloseSnapshots()
+  if (model.healthOpen) return AppMessage.ClickedCloseHealth()
+  if (model.setlistOpen) return AppMessage.ClickedCloseSetlist()
+  if (model.seqSceneDialog._tag === "Rename") return AppMessage.ClickedSeqSceneRenameCancel()
+  if (model.seqSceneDialog._tag === "ConfirmRemove") return AppMessage.ClickedSeqSceneRemoveCancel()
+  return undefined
+}
+
 export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage | undefined => {
-  if (p.editable) return undefined
   const k = p.key.toLowerCase()
   const mod = p.ctrl === true || p.meta === true
   if (k === "escape") {
-    if (model.sheet._tag !== "Closed") return AppMessage.ShortcutCloseSheet()
-    if (model.browserOverlay._tag !== "Closed") return AppMessage.ClickedCloseBrowserOverlay()
-    if (model.mixerOpen) return AppMessage.ClickedCloseMixer()
-    if (model.snapshot._tag !== "Closed") return AppMessage.ClickedCloseSnapshots()
-    if (model.healthOpen) return AppMessage.ClickedCloseHealth()
-    if (model.setlistOpen) return AppMessage.ClickedCloseSetlist()
-    if (model.seqSceneDialog._tag === "Rename") return AppMessage.ClickedSeqSceneRenameCancel()
-    if (model.seqSceneDialog._tag === "ConfirmRemove") return AppMessage.ClickedSeqSceneRemoveCancel()
+    // Escape always leaves an open sheet/dialog, even when a select or input
+    // inside it owns focus (native selects otherwise swallow the key).
+    const closed = escapeOverlayMessage(model)
+    if (closed !== undefined) return closed
+    if (p.editable) return undefined
     if (rollActive(model) && rollHasSelection(model)) return AppMessage.ClickedSeqRollClearSelection()
     return undefined
   }
+  if (p.editable) return undefined
   // Space saves the active take while recording; otherwise it is the FL
   // Studio transport binding (Ctrl+H stops sound/panic).
   if (p.code === "Space") {
