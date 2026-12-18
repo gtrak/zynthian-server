@@ -506,6 +506,19 @@ browserTest("piano roll paints, moves, resizes, selects/copies/pastes and clears
       )
       await page.locator("#seq-roll-zoom-in").click()
       await H.waitText(page, "#seq-roll-zoom", "100%")
+      // Ctrl+wheel over the grid zooms without triggering browser page zoom.
+      const wheelCell = page.locator("#seq-grid .roll-cell").first()
+      const wheelBox = await wheelCell.boundingBox()
+      if (!wheelBox) throw new Error("roll cell has no box for wheel zoom")
+      await page.mouse.move(wheelBox.x + wheelBox.width / 2, wheelBox.y + wheelBox.height / 2)
+      await page.keyboard.down("Control")
+      await page.mouse.wheel(0, -100)
+      await page.keyboard.up("Control")
+      await H.waitText(page, "#seq-roll-zoom", "125%")
+      await page.keyboard.down("Control")
+      await page.mouse.wheel(0, 100)
+      await page.keyboard.up("Control")
+      await H.waitText(page, "#seq-roll-zoom", "100%")
 
       // Pitch octave +/- round-trip.
       const rangeBefore = await page.locator("#seq-roll-range").innerText()

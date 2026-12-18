@@ -462,10 +462,11 @@ which defaults a paint would use). Resize handles expose
 range (e.g. `C2–C5`, shown in `#seq-roll-range`).
 - **Horizontal zoom.** `− zoom` / `+ zoom` change the step column width over
 50%–200% (persisted as `seqRollZoom`, readout in `#seq-roll-zoom`, and also
-`PageDown` / `PageUp` while the Roll view is active). Zooming only changes the
-horizontal step scale; the grid scrolls inside its own scroller. The same
-controls are present on desktop and compact layouts and wrap without
-horizontal overflow.
+`PageDown` / `PageUp` while the Roll view is active). **Ctrl+wheel** (or
+meta+wheel / trackpad pinch) over the grid zooms in/out and is captured so the
+browser page does not zoom. Zooming only changes the horizontal step scale;
+the grid scrolls inside its own scroller. The same controls are present on
+desktop and compact layouts and wrap without horizontal overflow.
 
 ### Sequencer recording
 

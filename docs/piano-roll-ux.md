@@ -75,8 +75,10 @@ ghost notes, slides, colour groups or velocity lanes yet):
   and duplicate interval (the FL time-selection model).
 - **Horizontal zoom** — `− zoom` / `+ zoom` in the roll header (plus
   `PageDown` / `PageUp`) scale the step columns over 50%–200% with a percentage
-  readout; the level persists in `seqRollZoom`. The resize-handle hit zone is a
-  percentage of the column so it stays usable at every zoom.
+  readout; the level persists in `seqRollZoom`. **Ctrl+wheel** (and meta+wheel /
+  trackpad pinch) over the grid steps the zoom and is captured with
+  `preventDefault`, so the browser does not page-zoom. The resize-handle hit
+  zone is a percentage of the column so it stays usable at every zoom.
 - **Right-click** a note deletes it (or the selection when the clicked note is
   selected); right-click empty space clears the selection. On touch use the
   Delete button.
@@ -128,5 +130,5 @@ ghost notes, slides, colour groups or velocity lanes yet):
 | Free PPQ grid / zoom, slices, glue, slides, ghost notes, colour groups, mute | not implemented | engine is step-grid with note velocity/duration only |
 | Shift locks pitch / Ctrl locks timing while dragging | not implemented | step-grid movement is already discrete in both axes |
 | Ctrl+Alt resizing from the left | not implemented | keeps note starts fixed (right-edge resize only) |
-| Ctrl+right-drag zoom / quick zoom levels | header buttons + PageUp/PageDown, persisted | touch-friendly controls on both desktop and compact |
+| Ctrl+right-drag zoom / quick zoom levels | header buttons + PageUp/PageDown + captured Ctrl+wheel / pinch, persisted | touch-friendly controls on both desktop and compact |
 | Note properties pop-up / double-click | not implemented | velocity/gate are edited through defaults and the engine metadata |

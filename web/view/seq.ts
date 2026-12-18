@@ -31,7 +31,7 @@ import {
 } from "../core/prefs.js"
 import { isCompactViewport } from "../core/navigation.js"
 import { FocusInputMount } from "../mounts/focus.js"
-import { RollDragMount, rollDragEventToMessage } from "../mounts/roll.js"
+import { RollDragMount, rollEventToMessage } from "../mounts/roll.js"
 import { Mount } from "effect/ui"
 
 type H = Html.H<AppMessage>
@@ -1148,7 +1148,7 @@ export const seqNode = (h: H, model: AppModel) => {
           (focus !== null
             ? RollDragMount({ deckId: focus.id })
             : RollDragMount({ deckId: 0 })
-          ).pipe(Mount.map(rollDragEventToMessage)),
+          ).pipe(Mount.map(rollEventToMessage)),
         )
     : h.div
         .id("seq-grid")

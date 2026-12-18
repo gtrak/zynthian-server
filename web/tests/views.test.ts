@@ -19,7 +19,7 @@ import {
 import { mixerOverlayNode } from "../view/mixer.js"
 import { deckRail, padOptsNode, topbarNode } from "../view/chrome.js"
 import { rackNodes } from "../view/rack.js"
-import { RollDragMount } from "../mounts/roll.js"
+import { RollDragMount, wheelZoomStep } from "../mounts/roll.js"
 import { soundNode } from "../view/sound.js"
 import { baseModel, seqScenesFixture, seqStateFixture, seqTimingFixture } from "./fixtures.js"
 import { decksOf } from "../core/decks.js"
@@ -804,6 +804,17 @@ describe("desktop/compact parity controls", () => {
 })
 
 describe("roll editor controls and cells (issue 024)", () => {
+  test("ctrl-wheel zoom accumulator normalizes line/page deltas into zoom steps", () => {
+    expect(wheelZoomStep(-100, 0, 0)).toEqual({ delta: 1, accumulated: 0 })
+    expect(wheelZoomStep(100, 0, 0)).toEqual({ delta: -1, accumulated: 0 })
+    expect(wheelZoomStep(-10, 0, 0)).toEqual({ delta: 0, accumulated: -10 })
+    expect(wheelZoomStep(-10, 0, -10)).toEqual({ delta: 1, accumulated: 0 })
+    expect(wheelZoomStep(-1, 1, 0)).toEqual({ delta: 1, accumulated: 0 })
+    expect(wheelZoomStep(3, 1, 0)).toEqual({ delta: -1, accumulated: 0 })
+    expect(wheelZoomStep(-1, 2, 0)).toEqual({ delta: 1, accumulated: 0 })
+    expect(wheelZoomStep(Number.NaN, 0, 5)).toEqual({ delta: 0, accumulated: 0 })
+  })
+
   test("roll header exposes pitch window, velocity and gate controls on desktop and compact", () => {
     for (const viewport of [
       { width: 1280, height: 800 },
