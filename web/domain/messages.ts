@@ -183,6 +183,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   ShortcutCloseSheet: {},
   ShortcutPanic: {},
   ShortcutToggleSeqPlay: {},
+  ShortcutSaveSnapshot: {},
   ShortcutTogglePadMode: {},
   ShortcutOctaveShift: { delta: Schema.Int },
   ShortcutKeyDown: {

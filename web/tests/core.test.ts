@@ -69,6 +69,7 @@ import {
   monitorFloorFrames,
   monitorToggleIntent,
   monitorActive,
+  monitorPlaybackLatencyMs,
 } from "../core/monitor.js"
 import {
   initialSnapshotOpenState,
@@ -546,6 +547,26 @@ describe("monitor policy", () => {
     expect(monitorToggleIntent({ _tag: "Off" })).toBe("start")
     expect(monitorToggleIntent(on)).toBe("stop")
     expect(monitorToggleIntent({ _tag: "Starting" })).toBe("stop")
+    // Stable playback compensation uses the jitter target, not instantaneous fill.
+    expect(monitorPlaybackLatencyMs(on)).toBe(62)
+    expect(
+      monitorPlaybackLatencyMs({
+        _tag: "On",
+        stats: { bufferMs: 99, targetMs: 35, underruns: 0, dropped: 0, peak: 0 },
+        baseLatencyMs: 5,
+        deviceLatencyMs: 10,
+      }),
+    ).toBe(50)
+    expect(
+      monitorPlaybackLatencyMs({
+        _tag: "On",
+        stats: { bufferMs: 0, targetMs: 0, underruns: 0, dropped: 0, peak: 0 },
+        baseLatencyMs: 4,
+        deviceLatencyMs: 6,
+      }),
+    ).toBe(10)
+    expect(monitorPlaybackLatencyMs({ _tag: "Off" })).toBe(0)
+    expect(monitorPlaybackLatencyMs({ _tag: "Starting" })).toBe(0)
   })
 })
 
@@ -625,6 +646,21 @@ describe("global shortcuts", () => {
     expect(keyDownMessage(model({ sheet: { _tag: "Monitor" } }), { key: "Escape", code: "Escape", editable: false, repeat: false })?._tag).toBe("ShortcutCloseSheet")
     expect(keyDownMessage(model(), { key: " ", code: "Space", editable: false, repeat: false })?._tag).toBe("ShortcutToggleSeqPlay")
     expect(keyDownMessage(model(), { key: " ", code: "Space", editable: false, repeat: true })).toBeUndefined()
+    const snapshotOpen = model({
+      snapshot: {
+        _tag: "Open",
+        state: initialSnapshotOpenState({ snapshots: ["song.zss"], current: "song.zss", zs3: [], currentZs3: null }),
+      },
+    })
+    expect(keyDownMessage(snapshotOpen, { key: " ", code: "Space", editable: false, repeat: false })?._tag).toBe("ShortcutSaveSnapshot")
+    expect(
+      keyDownMessage(model({ snapshot: { _tag: "Loading" } }), {
+        key: " ",
+        code: "Space",
+        editable: false,
+        repeat: false,
+      })?._tag,
+    ).toBe("ShortcutSaveSnapshot")
     expect(
       keyDownMessage(model(), { key: "h", code: "KeyH", editable: false, repeat: false, ctrl: true })?._tag,
     ).toBe("ShortcutPanic")

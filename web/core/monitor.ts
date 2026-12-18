@@ -44,6 +44,18 @@ export const monitorTotalOutputMs = (state: MonitorState): number =>
 export const monitorTotalMs = (state: MonitorState): number =>
   state._tag === "On" ? state.stats.bufferMs + state.baseLatencyMs + state.deviceLatencyMs : 0
 
+/** Stable latency from the engine transport to the audio leaving the browser
+ * monitor output: the jitter buffer target (not the instantaneous fill, which
+ * oscillates block to block) plus Web Audio base/output latency. The playhead
+ * and recording timestamps subtract this so the cursor matches what is heard. */
+export const monitorPlaybackLatencyMs = (state: MonitorState): number => {
+  if (state._tag !== "On") return 0
+  const positive = (n: number): number => (Number.isFinite(n) && n > 0 ? n : 0)
+  const target = positive(state.stats.targetMs)
+  const buffer = target > 0 ? target : positive(state.stats.bufferMs)
+  return buffer + positive(state.baseLatencyMs) + positive(state.deviceLatencyMs)
+}
+
 export const monitorPillText = (state: MonitorState): string => {
   if (state._tag === "On") return `${Math.round(monitorTotalMs(state))}ms`
   if (state._tag === "Starting") return "starting…"

@@ -55,7 +55,7 @@ import {
   rulesForDev,
   validateRouteDraft,
 } from "./routes.js"
-import { monitorToggleIntent } from "./monitor.js"
+import { monitorPlaybackLatencyMs, monitorToggleIntent } from "./monitor.js"
 import {
   applySeqArrangementView,
   applySeqScenes,
@@ -336,7 +336,14 @@ const addUiNote = (
   const next: AppModel = {
     ...model,
     keyboard: { ...model.keyboard, activeUi: [...model.keyboard.activeUi, note] },
-    seq: seqRecordClientNoteOn(model.seq, chan, note, velocity, atMs),
+    seq: seqRecordClientNoteOn(
+      model.seq,
+      chan,
+      note,
+      velocity,
+      atMs,
+      monitorPlaybackLatencyMs(model.monitorState),
+    ),
   }
   return [next, [{ _tag: "MidiSynth", bytes: [0x90 | chan, note, clamp(velocity, 1, 127)] }]]
 }
@@ -1265,6 +1272,22 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
 
     case "ShortcutToggleSeqPlay": {
       return toggleSeqPlay(model)
+    }
+
+    case "ShortcutSaveSnapshot": {
+      if (model.snapshot._tag !== "Open") return noCmd(model)
+      const state = model.snapshot.state
+      if (state.busy !== "idle" || state.pending._tag === "Load") return noCmd(model)
+      if (state.pending._tag === "Overwrite") {
+        return update(model, AppMessage.ClickedSnapshotOverwriteConfirm())
+      }
+      const name = state.saveName.trim() !== "" ? state.saveName : (state.view.current ?? "")
+      if (name === "") return update(model, AppMessage.ClickedSnapshotSave())
+      const named: AppModel =
+        name === state.saveName
+          ? model
+          : { ...model, snapshot: { _tag: "Open", state: { ...state, saveName: name } } }
+      return update(named, AppMessage.ClickedSnapshotSave())
     }
 
     case "ClickedHealthButton": {

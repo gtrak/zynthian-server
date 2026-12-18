@@ -483,11 +483,16 @@ live deck sequences; `playing_sequences` is the engine-global count.
 `position` (root = first playing deck, and per deck) is the **fractional** engine
 step position (`getSequencePlayPosition / clocks_per_step`), plus `tempo`,
 `bpb` and `steps_per_beat`. The web client anchors a local transport clock from
-this fractional position (midpoint RTT-corrected on receipt) and then animates
-the playhead smoothly at frame rate with `performance.now()`/rAF; sparse polls
-only re-anchor on stop/start, tempo changes or drift > 0.25 step, so network
-jitter does not make the cursor jump. The same client clock drives keyboard
-recording quantization and live previews.
+this fractional position (midpoint RTT-corrected on receipt, with the
+correction clamped and outlying high-RTT polls ignored) and then animates the
+playhead smoothly at frame rate with `performance.now()`/rAF; sparse polls only
+re-anchor on stop/start, tempo changes, lane changes or a substantial drift
+(≥0.75 step, or ≥2 steps when a poll's RTT is noisy). Any small re-anchor
+correction is slewed by the playhead mount rather than snapped. When the
+browser monitor is on, the visual cursor and keyboard recording timestamps
+subtract the monitor's stable output latency (jitter target + base + device
+latency) so they match the sound actually heard. The same client clock drives
+keyboard recording quantization and live previews.
 
 ### `SeqSceneView` (`/api/seq/scenes`)
 

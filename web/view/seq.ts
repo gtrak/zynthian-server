@@ -31,6 +31,7 @@ import {
   seqRollZoomPercent,
 } from "../core/prefs.js"
 import { isCompactViewport } from "../core/navigation.js"
+import { monitorPlaybackLatencyMs } from "../core/monitor.js"
 import { FocusInputMount } from "../mounts/focus.js"
 import { RollDragMount, SeqPlayheadMount, rollEventToMessage } from "../mounts/roll.js"
 import { Mount } from "effect/ui"
@@ -1184,6 +1185,7 @@ export const seqNode = (h: H, model: AppModel) => {
             anchorAtMs: clock.atMs,
             stepMs: clock.stepMs,
             length: playheadAnchor?.len ?? steps,
+            latencyMs: monitorPlaybackLatencyMs(model.monitorState),
           }),
         ),
     )

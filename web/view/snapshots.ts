@@ -55,7 +55,17 @@ const openBody = (h: H, state: SnapshotOpenState) => {
                 spellcheck: "false",
               })
               .value(state.saveName)
-              .on("input", ({ value }) => AppMessage.UpdatedSnapshotSaveName({ value })),
+              .on("input", ({ value }) => AppMessage.UpdatedSnapshotSaveName({ value }))
+              .on(
+                "keydown",
+                ({ key }) =>
+                  key === "Enter"
+                    ? AppMessage.ClickedSnapshotSave()
+                    : key === "Escape"
+                      ? AppMessage.ClickedCloseSnapshots()
+                      : undefined,
+                { preventDefault: true },
+              ),
             h.button
               .id("snap-save-btn")
               .class("btn")

@@ -119,6 +119,8 @@ ghost notes, slides, colour groups or velocity lanes yet):
 
 - **Space** toggles sequencer play/stop anywhere the keyboard is not in a text
   field (FL's global transport binding); repeat key-down events are ignored.
+  While the Snapshots panel/page is open, Space saves the snapshot instead
+  (blank name saves the current snapshot; press again to confirm overwrite).
 - **Ctrl+H** is panic / all-notes-off (FL's "Stop sound"); the top-bar and
   health-panel Panic buttons remain.
 - **R** toggles sequencer recording while the Seq workspace is active
@@ -151,15 +153,18 @@ ghost notes, slides, colour groups or velocity lanes yet):
 - **Client-side clock & live preview** — the roll playhead is animated
   client-side: `/api/seq/playhead` supplies a fractional step + tempo +
   steps-per-beat, which anchors a local `performance.now()` clock; a
-  requestAnimationFrame overlay moves the cursor smoothly between sparse syncs
-  (small network-jitter drift is ignored to avoid twitching). Browser
-  keyboard/pointer notes use the same clock for note-on/off timestamps and
-  grid quantization, so quantized preview cells (including held notes) appear
-  immediately and stay aligned with the visible cursor. On stop the client
-  sends its notes with the request; the server merges them with
-  hardware-captured notes and commits one undoable take. Hardware/routed MIDI
-  remains server-captured and reported through the status preview. Held notes
-  are finalized at stop/CC/blur instead of being dropped.
+  requestAnimationFrame overlay moves the cursor smoothly between sparse syncs.
+  High-RTT/jittery polls do not re-anchor, small phase corrections are slewed
+  rather than snapped, and the cursor subtracts the browser monitor's stable
+  output latency (jitter target + base + device latency) so it matches the
+  audible beat. Browser keyboard/pointer notes use the same latency-compensated
+  clock for note-on/off timestamps and grid quantization, so quantized preview
+  cells (including held notes) appear immediately and stay aligned with the
+  visible cursor. On stop the client sends its notes with the request; the
+  server merges them with hardware-captured notes and commits one undoable
+  take. Hardware/routed MIDI remains server-captured and reported through the
+  status preview. Held notes are finalized at stop/CC/blur instead of being
+  dropped.
 - **Overdub / replace and undo** — takes overdub by default (or clear the lane
   first / use the API `replace` flag); each finalized take is one undoable
   engine snapshot.

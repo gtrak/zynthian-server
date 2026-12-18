@@ -19,7 +19,7 @@ import {
 import { mixerOverlayNode } from "../view/mixer.js"
 import { deckRail, padOptsNode, topbarNode } from "../view/chrome.js"
 import { rackNodes } from "../view/rack.js"
-import { RollDragMount, wheelZoomStep } from "../mounts/roll.js"
+import { RollDragMount, SeqPlayheadMount, playheadDisplayStep, wheelZoomStep } from "../mounts/roll.js"
 import { soundNode } from "../view/sound.js"
 import { baseModel, seqScenesFixture, seqStateFixture, seqTimingFixture } from "./fixtures.js"
 import { decksOf } from "../core/decks.js"
@@ -813,6 +813,37 @@ describe("roll editor controls and cells (issue 024)", () => {
     expect(wheelZoomStep(3, 1, 0)).toEqual({ delta: -1, accumulated: 0 })
     expect(wheelZoomStep(-1, 2, 0)).toEqual({ delta: 1, accumulated: 0 })
     expect(wheelZoomStep(Number.NaN, 0, 5)).toEqual({ delta: 0, accumulated: 0 })
+    // Playhead slew: small phase corrections move gradually, seeks snap.
+    const slew = playheadDisplayStep({
+      target: 4.5,
+      previous: 4,
+      lastNowMs: 1000,
+      nowMs: 1016,
+      stepMs: 125,
+      len: 16,
+    })
+    expect(slew).toBeGreaterThan(4.128)
+    expect(slew).toBeLessThan(4.3)
+    expect(
+      playheadDisplayStep({
+        target: 10,
+        previous: 4,
+        lastNowMs: 1000,
+        nowMs: 1016,
+        stepMs: 125,
+        len: 16,
+      }),
+    ).toBe(10)
+    const wrapped = playheadDisplayStep({
+      target: 0.3,
+      previous: 15.95,
+      lastNowMs: 1000,
+      nowMs: 1016,
+      stepMs: 125,
+      len: 16,
+    })
+    expect(wrapped).toBeGreaterThan(0)
+    expect(wrapped).toBeLessThan(0.3)
   })
 
   test("roll header exposes pitch window, velocity and gate controls on desktop and compact", () => {
@@ -938,6 +969,42 @@ describe("roll editor controls and cells (issue 024)", () => {
           expect(attrsOf(secondTail)["aria-label"]).toContain("tail on velocity 110 duration 2")
         }),
       ),
+    )
+  })
+
+  test("roll playhead mount receives the monitor output-latency compensation", () => {
+    const base = rollModel()
+    const model: AppModel = {
+      ...base,
+      monitorState: {
+        _tag: "On",
+        stats: { bufferMs: 20, targetMs: 35, underruns: 0, dropped: 0, peak: 0 },
+        baseLatencyMs: 10,
+        deviceLatencyMs: 15,
+      },
+      seq: {
+        ...base.seq,
+        playing: true,
+        clock: {
+          playing: true,
+          synced: true,
+          atMs: 1000,
+          stepMs: 125,
+          anchors: [{ chan: 0, step: 2, len: 16 }],
+          length: 16,
+        },
+      },
+    }
+    const s = HtmlScene.start(recordHarness(model, (h, m) => seqNode(h, m), []), {})
+    s.expectMount(
+      SeqPlayheadMount({
+        playing: true,
+        anchorStep: 2,
+        anchorAtMs: 1000,
+        stepMs: 125,
+        length: 16,
+        latencyMs: 60,
+      }),
     )
   })
 

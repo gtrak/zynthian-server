@@ -69,9 +69,12 @@ export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage |
     if (rollActive(model) && rollHasSelection(model)) return AppMessage.ClickedSeqRollClearSelection()
     return undefined
   }
-  // FL Studio transport: Space starts/stops playback, Ctrl+H stops sound (panic).
+  // Space saves while the snapshots panel/page is open; otherwise it is the
+  // FL Studio transport binding (Ctrl+H stops sound/panic).
   if (p.code === "Space") {
-    return p.repeat ? undefined : AppMessage.ShortcutToggleSeqPlay()
+    if (p.repeat) return undefined
+    if (model.snapshot._tag !== "Closed") return AppMessage.ShortcutSaveSnapshot()
+    return AppMessage.ShortcutToggleSeqPlay()
   }
   if (mod && k === "h") {
     return p.repeat ? undefined : AppMessage.ShortcutPanic()

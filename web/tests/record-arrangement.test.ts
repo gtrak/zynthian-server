@@ -711,6 +711,62 @@ describe("record update transitions", () => {
     expect(stopped.seq.record.held).toEqual([])
   })
 
+  test("monitor output latency shifts client-recorded key timestamps back to the heard beat", () => {
+    const base = loadedModel()
+    const decks = decksOf(base)
+    const playing = applySeqPlayhead(
+      applySeqState(base.seq, seqStateFixture(), decks),
+      {
+        ok: true,
+        beat: 0,
+        playing: true,
+        playingSequences: 1,
+        step: 0,
+        position: 0,
+        tempo: 120,
+        bpb: 4,
+        stepsPerBeat: 4,
+        decks: [{ chan: 0, playState: 1, playStep: 0, position: 0 }],
+      },
+      1000,
+      0,
+    )
+    const recording: AppModel = {
+      ...base,
+      seqView: "roll",
+      location: { hash: "#/seq", historySheet: null, from: null },
+      monitorState: {
+        _tag: "On",
+        stats: { bufferMs: 35, targetMs: 35, underruns: 0, dropped: 0, peak: 0 },
+        baseLatencyMs: 10,
+        deviceLatencyMs: 15,
+      },
+      seq: {
+        ...playing,
+        record: {
+          ...playing.record,
+          recording: true,
+          phrase: 0,
+          quantize: 4,
+          clientCapture: true,
+          takeStartedAtMs: 1000,
+        },
+      },
+    }
+    // At +300 ms the heard clock is 60 ms earlier: raw 1.92 instead of 2.4,
+    // so the quantized start snaps to step 0 rather than step 4.
+    const [down] = step(
+      recording,
+      AppMessage.ShortcutKeyDown({ key: "a", semitone: 0, atMs: 1300 }),
+    )
+    expect(down.seq.record.held[0]).toMatchObject({ step: 0, duration: 4 })
+    expect(down.seq.record.held[0]?.rawStart).toBeCloseTo(1.92, 6)
+    const [up] = step(down, AppMessage.ShortcutKeyUp({ key: "a", atMs: 2300 }))
+    expect(up.seq.record.clientNotes).toEqual([
+      { chan: 0, step: 0, note: 48, velocity: 100, duration: 8 },
+    ])
+  })
+
   test("count-in/quantize selects guard recording and surface failures", () => {
     const m = loadedModel()
     const [countIn] = step(m, AppMessage.UpdatedSeqRecordCountIn({ value: "4" }))

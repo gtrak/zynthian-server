@@ -116,9 +116,46 @@ export const RollDragMount = Mount.makeStream(
 )
 
 
+const positiveMod = (value: number, mod: number): number =>
+  mod > 0 ? ((value % mod) + mod) % mod : 0
+
+/** Advance the displayed playhead one rAF step toward the freshly anchored
+ * clock target. Small phase corrections (poll drift, monitor-latency changes)
+ * are slewed over `tauMs` so the cursor never jumps; only real seeks beyond
+ * `snapSteps` snap immediately. */
+export const playheadDisplayStep = (params: {
+  readonly target: number
+  readonly previous: number | null
+  readonly lastNowMs: number
+  readonly nowMs: number
+  readonly stepMs: number
+  readonly len: number
+  readonly tauMs?: number
+  readonly snapSteps?: number
+}): number => {
+  const len = params.len > 0 ? params.len : 1
+  const stepMs = params.stepMs > 0 && Number.isFinite(params.stepMs) ? params.stepMs : 125
+  const target = positiveMod(params.target, len)
+  if (params.previous === null || !Number.isFinite(params.previous)) return target
+  const dt =
+    Number.isFinite(params.lastNowMs) && Number.isFinite(params.nowMs) && params.nowMs > params.lastNowMs
+      ? Math.min(params.nowMs - params.lastNowMs, 250)
+      : 0
+  const advanced = positiveMod(params.previous + dt / stepMs, len)
+  let diff = positiveMod(target - advanced, len)
+  if (diff > len / 2) diff -= len
+  const snapSteps = params.snapSteps ?? 3
+  if (Math.abs(diff) > snapSteps) return target
+  const tau = params.tauMs && params.tauMs > 0 ? params.tauMs : 160
+  const alpha = dt > 0 ? 1 - Math.exp(-dt / tau) : 0
+  return positiveMod(advanced + diff * alpha, len)
+}
+
 /** Smooth client-side playhead overlay.  Tracks the engine transport clock
  * completely client-side between sparse server sync polls; the mount reads
- * the rendered step columns so it stays aligned through scrolling and zoom. */
+ * the rendered step columns so it stays aligned through scrolling and zoom,
+ * subtracts the monitor output latency so it matches the sound heard, and
+ * slews small re-anchor corrections rather than jumping. */
 export const SeqPlayheadMount = Mount.make(
   "SeqPlayhead",
   {
@@ -128,14 +165,19 @@ export const SeqPlayheadMount = Mount.make(
       anchorAtMs: Schema.Number,
       stepMs: Schema.Number,
       length: Schema.Int,
+      latencyMs: Schema.Number,
     },
   },
   (node: HTMLElement, initial, changes) =>
     Effect.gen(function*() {
       let cfg = initial
+      let display: number | null = null
+      let lastNow = -1
       const render = (now: number): void => {
         if (!cfg.playing) {
           node.style.opacity = "0"
+          display = null
+          lastNow = now
           return
         }
         const grid = node.parentElement
@@ -150,8 +192,18 @@ export const SeqPlayheadMount = Mount.make(
         const stride = r1 !== null ? r1.left - r0.left : r0.width + 2
         const len = cfg.length > 0 ? cfg.length : 1
         const stepMs = cfg.stepMs > 0 && Number.isFinite(cfg.stepMs) ? cfg.stepMs : 125
-        const raw = cfg.anchorStep + (now - cfg.anchorAtMs) / stepMs
-        const wrapped = ((raw % len) + len) % len
+        const latency = Number.isFinite(cfg.latencyMs) && cfg.latencyMs > 0 ? cfg.latencyMs : 0
+        const target = cfg.anchorStep + (now - cfg.anchorAtMs) / stepMs - latency / stepMs
+        const wrapped = playheadDisplayStep({
+          target,
+          previous: display,
+          lastNowMs: lastNow,
+          nowMs: now,
+          stepMs,
+          len,
+        })
+        display = wrapped
+        lastNow = now
         node.style.opacity = "1"
         node.style.transform = `translateX(${x0 + wrapped * stride}px)`
       }

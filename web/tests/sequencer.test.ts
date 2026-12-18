@@ -519,6 +519,51 @@ describe("drag piano roll pure core", () => {
     expect(quantizeRecordNote(31.0, 34.0, 4, 32)).toEqual({ step: 0, duration: 4 })
   })
 
+  test("playhead poll jitter does not yank the free-running clock", () => {
+    const model = baseModel()
+    const decks = decksOf(model)
+    let seq = applySeqState(EMPTY_SEQ, seqStateFixture(), decks)
+    const playhead = (position: number, step: number, extra: Partial<Record<string, unknown>> = {}) => ({
+      ok: true,
+      beat: 0,
+      playing: true,
+      playingSequences: 1,
+      step,
+      position,
+      tempo: 120,
+      bpb: 4,
+      stepsPerBeat: 4,
+      decks: [{ chan: 0, playState: 1, playStep: step, position }],
+      ...extra,
+    })
+    seq = applySeqPlayhead(seq, playhead(1, 1) as never, 1000, 20)
+    const anchored = seq.clock
+    expect(anchored.synced).toBe(true)
+    expect(anchored.anchors[0]?.step).toBeCloseTo(1.08, 6)
+
+    // 1 s later the local clock predicts raw 9.08 (wrapped 9.08), but a slow
+    // 166 ms poll reports 9.2 (wrapped 9.2). Its noisy half-RTT correction
+    // would jump the anchor; the high-RTT guard keeps the free-running clock.
+    const noisy = applySeqPlayhead(seq, playhead(9.2, 9) as never, 2000, 166)
+    expect(noisy.clock).toEqual(anchored)
+    // Even a clean poll with sub-threshold drift leaves the anchor alone.
+    const small = applySeqPlayhead(seq, playhead(9.2, 9) as never, 2000, 20)
+    expect(small.clock).toEqual(anchored)
+
+    // A genuine seek re-anchors; RTT correction is clamped to avoid spikes.
+    const seek = applySeqPlayhead(seq, playhead(5, 5) as never, 2000, 166)
+    expect(seek.clock.atMs).toBe(2000)
+    expect(seek.clock.anchors[0]?.step).toBeCloseTo(5.32, 6)
+    // Initial high-RTT anchor also clamps the half-RTT correction.
+    const fresh = applySeqPlayhead(
+      applySeqState(EMPTY_SEQ, seqStateFixture(), decks),
+      playhead(4, 4) as never,
+      3000,
+      400,
+    )
+    expect(fresh.clock.anchors[0]?.step).toBeCloseTo(4.32, 6)
+  })
+
   test("move drag previews locally then commits one atomic Notes batch", () => {
     const { decks, seq } = applyMeta({
       0: [

@@ -183,7 +183,9 @@ bar on desktop; More → Screen on compact screens).
 
 Keyboard: `a w s e d f t g y h u j k o l p` play chromatic notes on the
 focused deck (there are no `c`/`v` velocity keys) · `z`/`x` octave down/up ·
-**`Space` play/stop** (FL Studio transport binding; ignored while typing) ·
+**`Space` play/stop** (FL Studio transport binding; ignored while typing; while the
+Snapshots panel/page is open, `Space` saves the snapshot — press twice to confirm
+overwriting the current name) ·
 **`Ctrl+H` panic** (all notes off) · `Escape` closes the active sheet/modal
 overlay (decks, health, setlist, Launchpad help, preset/engine/device
 browsers, mixer, snapshots, and the sequencer's scene rename/remove dialogs),
@@ -487,14 +489,17 @@ off the transport playhead.
 The playhead is tracked **client-side**: a sparse `/api/seq/playhead` poll
 supplies the fractional engine step plus tempo/steps-per-beat and anchors a
 local `performance.now()` clock, and a requestAnimationFrame overlay animates
-the cursor continuously between syncs (small network-jitter drift is ignored
-so it never twitches). Browser keyboard/on-screen key input uses that same
-local clock for note-on/off timestamps and quantization, so the quantized live
-preview cells (including held notes) appear immediately and stay visually
-aligned with the cursor; stopping sends the client take with the existing
-server-captured hardware notes and finalizes them together. The roll preview
-is therefore live rather than waiting on the 250 ms recorder poll, and held
-notes are finalized on stop/blur too.
+the cursor continuously between syncs. Jittery or high-RTT polls are ignored
+for re-anchoring, small phase corrections are slewed instead of snapped, and
+when the browser monitor is on the cursor subtracts the monitor's stable
+output latency (jitter target + base + device latency) so it matches the sound
+actually heard. Browser keyboard/on-screen key input uses that same
+latency-compensated local clock for note-on/off timestamps and quantization,
+so the quantized live preview cells (including held notes) appear immediately
+and stay visually aligned with the cursor; stopping sends the client take with
+the existing server-captured hardware notes and finalizes them together. The
+roll preview is therefore live rather than waiting on the 250 ms recorder
+poll, and held notes are finalized on stop/blur too.
 
 **Stop recording** (`■ stop` or `R`) finalizes the take and keeps the transport
 playing — DAW-style, so you can audition the recorded pattern straight away;
@@ -513,8 +518,11 @@ notes this while a take is active, and the finalized take is one undoable edit.
 
 ### More pages and navigation rules
 
-- **Snapshots & ZS3** — current snapshot, save with inline overwrite confirm,
-  snapshot list with two-step load confirm, ZS3 prev/next/save/load.
+- **Snapshots & ZS3** — current snapshot, save with inline overwrite confirm
+  (`Space` while the panel/page is open saves the typed name, or the current
+  snapshot when the field is blank; `Enter` in the name field also saves; a
+  second `Space` confirms overwrite), snapshot list with two-step load confirm,
+  ZS3 prev/next/save/load.
 - **Screen (VNC)** — full-bleed RFB view with a floating `← back` chip; closing
   destroys the VNC client; top nav/header are hidden while open.
 - **Devices & routing** — physical inputs with follow state, follow-focus

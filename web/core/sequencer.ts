@@ -1431,7 +1431,12 @@ export const applySeqPlayhead = (
     }
   }
   const length = seq.length > 0 ? seq.length : DEFAULT_STEPS
-  const rttSteps = Number.isFinite(rttMs) && rttMs > 0 && stepMs > 0 ? rttMs / 2 / stepMs : 0
+  // Half-RTT is only a rough server-sample estimate; a queue/server stall can
+  // make one poll's RTT spike. Clamp its correction and treat high-RTT polls
+  // as noisy so they never yank the free-running clock.
+  const rttMsClamped = Number.isFinite(rttMs) && rttMs > 0 ? Math.min(rttMs, 80) : 0
+  const rttSteps = stepMs > 0 ? rttMsClamped / 2 / stepMs : 0
+  const noisyRtt = Number.isFinite(rttMs) && rttMs > 120
   const anchors: SeqClockAnchor[] = playhead.decks.map((d) => ({
     chan: d.chan,
     step:
@@ -1461,9 +1466,10 @@ export const applySeqPlayhead = (
       prev.anchors.length === anchors.length &&
       anchors.every((a) => prev.anchors.some((b) => b.chan === a.chan && b.len === a.len))
     // The local clock free-runs smoothly between polls; only re-anchor on a
-    // real seek/tempo/lane change or substantial drift. This avoids the cursor
-    // twitching by a few ms every poll from network jitter.
-    if (tempoSame && sameChannels && Math.abs(drift) < 0.25) {
+    // real seek/tempo/lane change or substantial drift. A single noisy poll
+    // (high RTT) gets a wider pass, and the playhead mount slews even the
+    // genuine re-anchor corrections instead of snapping the cursor.
+    if (tempoSame && sameChannels && (Math.abs(drift) < 0.75 || (noisyRtt && Math.abs(drift) < 2))) {
       return {
         ...seq,
         error: null,
@@ -1910,6 +1916,7 @@ export const seqRecordClientNoteOn = (
   note: number,
   velocity: number,
   atMs?: number,
+  latencyMs = 0,
 ): SeqModel => {
   const record = seq.record
   if (!record.recording || !record.clientCapture) return seq
@@ -1921,8 +1928,9 @@ export const seqRecordClientNoteOn = (
   }
   const pitch = clampNote(note)
   const clock = seq.clock
+  const latency = Number.isFinite(latencyMs) && latencyMs > 0 ? latencyMs : 0
   const rawStart =
-    clock.playing && clock.synced ? seqClockPosition(clock, chan, at).raw : seq.step
+    clock.playing && clock.synced ? seqClockPosition(clock, chan, at - latency).raw : seq.step
   const laneSteps = laneStepsForChan(seq, chan)
   const q = quantizeRecordNote(rawStart, rawStart, record.quantize, laneSteps)
   const held: SeqClientHeldNote = {
