@@ -10,6 +10,36 @@ keep their module docs (`main.rs`, `favorites_api.rs`, `health_api.rs`,
 MPK profile endpoints are documented below.  Access control, backup/restore
 and the version endpoint are documented first.
 
+## Push channel (`/ws/events`)
+
+The SPA receives server changes over one JSON WebSocket (`GET /ws/events`)
+instead of polling `/api/state`, `/api/lp/state`, `/api/mpk/state`,
+`/api/seq/*`, record or arrangement endpoints. The server sends initial
+snapshots on connect and then pushes only changes:
+
+| frame `type` | payload | trigger |
+|---|---|---|
+| `state` | `state`: full `/api/state` object | `/tmp/zynthian-webui/state.json` changed (inotify), JACK port graph changed, monitor listener count changed |
+| `lp` | `state`: full `/api/lp/state` view | Launchpad surface view changed (hardware tap/action/engine or metadata event) |
+| `mpk` | `state`: full `/api/mpk/state` view | MPK view changed (hardware tap/action/state change) |
+| `seq` | `phrase`, `state`: `SeqStateView` **or** `error` | bridge mutation/state-change event; computed per watched phrase from one shared `getState()` snapshot |
+| `playhead` | `phrase`, `view`: `SeqPlayheadView` | transport change and ~8 Hz while playing |
+| `record` | `status`: `/api/seq/record` status object | take start/stop/cancel or captured note event |
+| `arrangement` | `view`: arrangement view | arrangement save/play/stop and runner scene transitions |
+| `scenes` | `{}` | scene metadata file changed (rename/add/remove/play) |
+
+Clients send `{"type":"watch","phrase":N}` on the same socket to select which
+sequence phrase row they need; the server ref-counts watched phrases and pushes
+`seq`/`playhead` for each. A reconnect triggers a resync (`EventsReconnected` in
+the SPA) which refetches REST resources missed while disconnected. `rev` fields
+on `SeqStateView`/`SeqPlayheadView` are monotonically assigned under the bridge
+RPC lock so an older push can never overwrite a newer action reply in the SPA.
+
+The bridge itself exposes a matching `subscribe` push connection over its Unix
+socket (`addons/zynthian-bridge/PROTOCOL.md`): coalesced `change` and ~8 Hz
+`playhead` events. The SPA's launchpad/MPK tasks also consume the server event
+bus, so they update in response to pushes instead of fixed polling timers.
+
 ## Optional access control (`WEBUI_TOKEN`)
 
 `WEBUI_TOKEN` is opt-in.  **Unset or empty** → auth is disabled: there is no
@@ -343,10 +373,10 @@ Always `{"ok":true, ...}`:
   channels (`null` when no deck uses the channel).  Focused fields, titles,
   bank and engine are `null` when no deck exists.
 * `rev` is a monotonic view revision: every rendered view (hardware tap,
-  action/CC injection, periodic tick) increments it, and `/api/mpk/state`
-  serves the last rendered view.  An action reply therefore always carries a
-  strictly greater `rev` than any snapshot polled before it, which is how the
-  UI discards out-of-order polls.
+  action/CC injection, state/graph push, startup) increments it, and
+  `/api/mpk/state` serves the last rendered view.  An action reply therefore
+  always carries a strictly greater `rev` than any snapshot rendered before it,
+  which is how the UI discards out-of-order snapshots.
 * `knobValues` is the last raw CC value (0..127) seen per knob since start
   (`null` before the first CC); `lastAction` is a short human string for the
   last executed knob/API action (e.g. `preset +1 -> Bells`, `focus -> JC303`,
@@ -432,6 +462,7 @@ mutation cannot interleave with another webui handler.
 ```json
 {
   "ok": true,
+  "rev": 1,
   "scene": 0,
   "phrase": 0,
   "tempo": 120.0,
@@ -463,13 +494,16 @@ mutation cannot interleave with another webui handler.
 `playing`/`step`/deck `play_state`/`play_step` are for the requested phrase's
 live deck sequences; `playing_sequences` is the engine-global count.  Each note
 carries `offset` (sub-step start offset, fraction of one engine step in
-`[0, 1)`; engine events store it in the pattern's offset field).
+`[0, 1)`; engine events store it in the pattern's offset field). `rev` is a
+monotonic snapshot revision (the SPA ignores a snapshot older than the last
+applied `rev`).
 
 ### `SeqPlayheadView` (`/api/seq/playhead`)
 
 ```json
 {
   "ok": true,
+  "rev": 2,
   "beat": 1,
   "playing": false,
   "playing_sequences": 0,
@@ -485,16 +519,17 @@ carries `offset` (sub-step start offset, fraction of one engine step in
 `position` (root = first playing deck, and per deck) is the **fractional** engine
 step position (`getSequencePlayPosition / clocks_per_step`), plus `tempo`,
 `bpb` and `steps_per_beat`. The web client anchors a local transport clock from
-this fractional position (midpoint RTT-corrected on receipt, with the
-correction clamped and outlying high-RTT polls ignored) and then animates the
-playhead smoothly at frame rate with `performance.now()`/rAF; sparse polls only
+this fractional position (receipt time, midpoint RTT-corrected for HTTP polls
+with outlying high-RTT polls ignored) and animates the playhead smoothly at
+frame rate with `performance.now()`/rAF; the server pushes anchors on transport
+changes and at ~8 Hz while playing over `/ws/events`, and sparse syncs only
 re-anchor on stop/start, tempo changes, lane changes or a substantial drift
-(≥0.75 step, or ≥2 steps when a poll's RTT is noisy). Any small re-anchor
-correction is slewed by the playhead mount rather than snapped. When the
-browser monitor is on, the visual cursor and keyboard recording timestamps
-subtract the monitor's stable output latency (jitter target + base + device
-latency) so they match the sound actually heard. The same client clock drives
-keyboard recording quantization and live previews.
+(≥0.75 step, or ≥2 steps when noisy). `rev` orders snapshots against action
+replies. Any small re-anchor correction is slewed by the playhead mount rather
+than snapped. When the browser monitor is on, the visual cursor and keyboard
+recording timestamps subtract the monitor's stable output latency (jitter
+target + base + device latency) so they match the sound actually heard. The
+same client clock drives keyboard recording quantization and live previews.
 
 ### `SeqSceneView` (`/api/seq/scenes`)
 
@@ -600,8 +635,8 @@ Mutation replies are computed after the change (fresh engine state).
 (default 0; the no-query route is unchanged and takes the cheap scalar-only
 path without `getState()`).  For `phrase > 0` existence is probed cheaply via
 `getTracksInSequence(0, phrase, first deck channel)`; a nonexistent phrase
-answers 400.  The UI can poll `GET /api/seq/playhead?phrase=<selected>` while
-playing.
+answers 400.  The SPA receives playhead views over `/ws/events` push (watching
+its selected phrase); this endpoint remains for API clients and resync.
 
 ### `POST /api/seq/scene/add {"name"?:string}`
 

@@ -88,7 +88,8 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   bars, overdub or replace, and undoable takes.
 * **Song arrangement**: chain scenes with repeat counts and optional loop; play/stop
   hands-free with automatic scene advances, persisted in `webui-seq.json`.
-* Tempo, transport, pattern length, note add/remove, two-step clear and playhead polling.
+* Tempo, transport, pattern length, note add/remove, two-step clear and pushed
+  playhead/state updates (no browser polling).
 * Step/roll edits made in the browser are visible in the native Zynthian UI and vice
   versa, because both drive the same engine through the `zynseq` shim.
 
@@ -108,10 +109,11 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   bottom sheets, landscape support), and **desktop workspace** for at-a-glance control.
 * **Health panel** (`/api/health`): bounded checks for JACK, bridge, controller driver,
   decks, routes, audio listeners and Pi power throttling, with retry and panic actions.
-* **Stale-poll protection**: `/api/state` carries the driver snapshot timestamp and MPK
-  views carry a revision; out-of-order responses are ignored and optimistic knob/fader
-  values hold until the debounced server write confirms, so values never visually snap
-  back after a turn.
+* **Push updates / stale-snapshot protection**: `/ws/events` pushes state, Launchpad,
+  MPK, sequencer, playhead, record and arrangement changes in place of polling; `/api/state`
+  carries the driver timestamp, MPK views and sequencer/playhead snapshots carry revisions;
+  out-of-order snapshots are ignored and optimistic knob/fader values hold until the
+  debounced server write confirms, so values never visually snap back after a turn.
 * **Box stability ops**: an idempotent XRUN-logging guard + ZynAddSubFX pty drain patch
   and a bounded safe recovery script (`ops/upsert-zynthian-xrun-guard.sh`,
   `ops/recover-box.sh`) keep the box responsive during XRUN bursts.
@@ -120,7 +122,7 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   that clears and refreshes state when the box is reachable again.
 * **Optional access token** (`WEBUI_TOKEN`): off by default for a trusted LAN; when set,
   a self-contained login page issues an HttpOnly session cookie (or API clients use
-  `Authorization: Bearer`), all `/api/*`, `/ws/*` (MIDI/audio/VNC) and static assets are
+  `Authorization: Bearer`), all `/api/*`, `/ws/*` (MIDI/events/audio/VNC) and static assets are
   protected, and a `GET /api/version` endpoint identifies the running build.
 * **Deck recovery**: decks persist as minimal channel/title/engine topology; a hidden
   real Zynthian snapshot (`webui-deck-recovery.zss`) is saved debounced and on clean
@@ -132,9 +134,9 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   through a validated, confirmed, atomic flow with pre-restore backups.
 * **Hardware-independent integration suite**: checked-in API + Playwright tests run
   against either the live box or a stateful Docker simulator (`just integration-sim`,
-  `just integration-live`), covering desktop/compact parity, stale-poll races, drag
-  piano roll, presets/FX/mixer/MPK/Launchpad API and cleanup without requiring any
-  physical MIDI hardware.
+  `just integration-live`), covering desktop/compact parity, push updates/stale-snapshot
+  guards, drag piano roll, presets/FX/mixer/MPK/Launchpad API and cleanup without requiring
+  any physical MIDI hardware.
 * **Launchpad help** in-app: connection state, current mode/armed deck, and the complete
   button reference; the MPK mini play profile panel covers routing, knob actions,
   preset/focus control and verified hardware notes.
@@ -157,7 +159,7 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 ┌──────────────────────────── Browser (strict TypeScript SPA) ───────────────────────────┐
 │  canvas keys/pads · knob rack · sequencer/roll · mixer · snapshots · VNC · monitor      │
 └───────┬───────────────┬──────────────────┬────────────────────┬──────────────────────┘
-        │ /ws/midi      │ /ws/audio        │ /ws/vnc            │ /api/*
+        │ /ws/midi      │ /ws/audio · /ws/events │ /ws/vnc       │ /api/*
         ▼               ▼                  ▼                    ▼
 ┌──────────────────────────────── zynthian-webui (MIT, Rust) ────────────────────────────┐
 │  JACK bridge (MIDI taps/transform/output, master-bus PCM tap)                           │

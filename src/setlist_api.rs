@@ -54,7 +54,7 @@ pub const MAX_ITEMS: usize = 128;
 /// Longest title kept in the document (matches the ZS3 title limit).
 const MAX_TITLE_CHARS: usize = 120;
 
-fn setlist_path() -> PathBuf {
+pub(crate) fn setlist_path() -> PathBuf {
     match std::env::var("WEBUI_SETLIST_FILE") {
         Ok(path) if !path.trim().is_empty() => PathBuf::from(path.trim()),
         _ => PathBuf::from(SETLIST_FILE),

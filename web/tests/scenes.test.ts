@@ -541,12 +541,15 @@ describe("sequencer v2 update transitions", () => {
     expect(real.seq.error).toBe("engine down")
   })
 
-  test("poll-seq subscription is gated on no scene mutation/load and no pending edit", () => {
+  test("sequencer updates arrive through the push channel, not polling subscriptions", () => {
     const app = readFileSync(new URL("../app.ts", import.meta.url), "utf8")
-    expect(app).toContain("!model.seq.scenesBusy &&")
-    expect(app).toContain("model.seq.rollDrag === null &&")
-    expect(app).toContain("!model.seq.playing")
-    expect(app).toContain('Subscription.make("poll-seq", model.seqScene')
+    expect(app).toContain('Subscription.make("server-events", serverEventsStream)')
+    expect(app).toContain('Subscription.make("watch-seq", model.seqScene')
+    expect(app).not.toContain("pollStream")
+    expect(app).not.toContain("poll-seq")
+    expect(app).not.toContain("poll-state")
+    expect(app).not.toContain("poll-lp")
+    expect(app).not.toContain("poll-mpk")
   })
 
   test("edits on a selected scene carry phrase and polling uses the selected scene", () => {

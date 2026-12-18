@@ -998,7 +998,6 @@ struct MpkInner {
     last_action: Option<String>,
     /// Monotonic revision of the rendered view (see `next_rev`).
     rev: u64,
-    ticks: u32,
 }
 
 impl MpkInner {
@@ -1079,6 +1078,7 @@ impl MpkInner {
         if let Ok(mut slot) = self.view.lock() {
             *slot = view.clone();
         }
+        crate::events::publish(json!({"type": "mpk", "state": view.clone()}));
         view
     }
 
@@ -1436,25 +1436,40 @@ impl MpkInner {
         eprintln!("mpk: released MPK mini play");
     }
 
-    async fn on_tick(&mut self) {
-        self.ticks = self.ticks.wrapping_add(1);
-        // At most one queued hardware effect per 100 ms tick.
-        let mut dirty = self.process_pending_effect().await;
-        // The browser polls /api/mpk/state at 2 Hz; refreshing the state file
-        // and rebuilding the view at 2 Hz is enough (reads are mtime-cached).
-        if self.ticks % 5 == 0 {
-            self.refresh_state();
-            dirty = true;
-        }
-        if self.ticks % 10 == 0 && self.refresh_devices() {
-            self.publish_transform();
-            dirty = true;
-        }
-        if self.ticks % 20 == 0 && !self.devices.is_empty() {
-            self.send_mpk_own();
-        }
-        if dirty {
-            self.render_view();
+    fn has_pending_effect(&self) -> bool {
+        self.pending_steps.presets != 0
+            || self.pending_steps.focus != 0
+            || self.pending_abs.iter().any(|v| v.is_some())
+    }
+
+    fn handle_event(&mut self, value: &Value) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("state") => {
+                let Some(z) = value.get("state").and_then(|state| state.get("zynthian")) else {
+                    return;
+                };
+                let before = Snapshot {
+                    decks: self.decks.clone(),
+                    focused: self.focused,
+                };
+                let after = parse_snapshot(z);
+                if before == after {
+                    return;
+                }
+                self.apply_state(z);
+                self.publish_transform();
+                self.render_view();
+            }
+            Some("graph") => {
+                if self.refresh_devices() {
+                    self.publish_transform();
+                }
+                if !self.devices.is_empty() {
+                    self.send_mpk_own();
+                }
+                self.render_view();
+            }
+            _ => {}
         }
     }
 }
@@ -1535,7 +1550,6 @@ pub fn spawn(bridge: Arc<JackBridge>, cmd_seq: Arc<AtomicUsize>) -> Arc<MpkHandl
         pending_abs: [None; KNOB_COUNT],
         last_action: None,
         rev: 0,
-        ticks: 0,
     };
     inner.refresh_devices();
     inner.refresh_state();
@@ -1550,9 +1564,9 @@ pub fn spawn(bridge: Arc<JackBridge>, cmd_seq: Arc<AtomicUsize>) -> Arc<MpkHandl
 
     tokio::spawn(async move {
         inner.startup().await;
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut bus = crate::events::subscribe();
         loop {
+            let pending = inner.has_pending_effect();
             tokio::select! {
                 msg = rx.recv() => {
                     let Some(msg) = msg else { break };
@@ -1569,7 +1583,16 @@ pub fn spawn(bridge: Arc<JackBridge>, cmd_seq: Arc<AtomicUsize>) -> Arc<MpkHandl
                         }
                     }
                 }
-                _ = tick.tick() => inner.on_tick().await,
+                ev = bus.recv() => match ev {
+                    Ok(value) => inner.handle_event(&value),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(100)), if pending => {
+                    if inner.process_pending_effect().await {
+                        inner.render_view();
+                    }
+                }
             }
         }
     });

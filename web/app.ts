@@ -14,6 +14,7 @@ import { mtabOfModel, vncVisible } from "./core/selectors.js"
 import { Api } from "./services/api.js"
 import { Platform } from "./services/platform.js"
 import { Midi } from "./services/midi.js"
+import { Events } from "./services/events.js"
 import { MonitorEnvironment, MonitorService } from "./services/monitor.js"
 import {
   CoreCommand,
@@ -44,54 +45,6 @@ const offlineBannerNode = (h: Html.H<AppMessage>, model: AppModel) =>
         .attrs({ role: "status", "aria-live": "polite" })
         .children("offline — showing cached app; will reconnect when the box is reachable")
 
-const pollStream = <R>(
-  interval: Duration.Duration,
-  effect: Effect.Effect<AppMessage, never, R>,
-): Stream.Stream<AppMessage, never, R> =>
-  Stream.tick(interval).pipe(Stream.mapEffect(() => effect))
-
-const statePoll = Effect.gen(function*() {
-  const api = yield* Api
-  return yield* api.state.pipe(
-    Effect.match({
-      onSuccess: (state) => AppMessage.StatePolled({ state }),
-      onFailure: (e) => AppMessage.StatePollFailed({ message: e.message }),
-    }),
-  )
-})
-
-const lpPoll = Effect.gen(function*() {
-  const api = yield* Api
-  return yield* api.lpState.pipe(
-    Effect.match({
-      onSuccess: (lp) => AppMessage.LpPolled({ lp }),
-      onFailure: (e) => AppMessage.LpRefreshFailed({ message: e.message }),
-    }),
-  )
-})
-
-const mpkPoll = Effect.gen(function*() {
-  const api = yield* Api
-  return yield* api.mpkState.pipe(
-    Effect.match({
-      onSuccess: (mpk) => AppMessage.MpkPolled({ mpk }),
-      onFailure: (e) => AppMessage.MpkRefreshFailed({ message: e.message }),
-    }),
-  )
-})
-
-const seqPoll = (scene: number) =>
-  Effect.gen(function*() {
-    const api = yield* Api
-    const state = scene === 0 ? api.seqState : api.seqSceneState(scene)
-    return yield* state.pipe(
-      Effect.match({
-        onSuccess: (state) => AppMessage.SeqStatePolled({ state }),
-        onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message, phrase: scene }),
-      }),
-    )
-  })
-
 const nowMs = (): number => (typeof performance !== "undefined" ? performance.now() : 0)
 
 /** Event.timeStamp is normally the same performance-clock origin as
@@ -104,45 +57,47 @@ const eventAtMs = (timeStamp: number | undefined): number => {
     : now
 }
 
-const seqPlayheadPoll = (phrase: number) =>
+const serverEventsStream = Stream.unwrap(
   Effect.gen(function*() {
-    const api = yield* Api
-    const startedAt = nowMs()
-    return yield* api.seqPlayheadAt(phrase).pipe(
-      Effect.match({
-        onSuccess: (playhead) => {
-          const atMs = nowMs()
-          return AppMessage.SeqPlayheadPolled({
-            phrase,
-            playhead,
-            atMs,
-            rttMs: Math.max(0, atMs - startedAt),
-          })
-        },
-        onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message, phrase }),
+    const events = yield* Events
+    return events.events.pipe(
+      Stream.map((event): AppMessage => {
+        switch (event._tag) {
+          case "State":
+            return AppMessage.StatePolled({ state: event.state })
+          case "Lp":
+            return AppMessage.LpPolled({ lp: event.lp })
+          case "Mpk":
+            return AppMessage.MpkPolled({ mpk: event.mpk })
+          case "Seq":
+            return event.state === null
+              ? AppMessage.SeqPollFailed({
+                  message: event.error ?? "sequencer unavailable",
+                  phrase: event.phrase,
+                })
+              : AppMessage.SeqStatePolled({ state: event.state })
+          case "Playhead":
+            return AppMessage.SeqPlayheadPolled({
+              phrase: event.phrase,
+              playhead: event.playhead,
+              atMs: nowMs(),
+              rttMs: 0,
+            })
+          case "Record":
+            return AppMessage.SeqRecordPushed({ status: event.status })
+          case "Arrangement":
+            return AppMessage.SeqArrangementPolled({ view: event.view })
+          case "Scenes":
+            return AppMessage.SeqScenesPushed()
+          case "Reconnected":
+            return AppMessage.EventsReconnected()
+          case "Disconnected":
+            return AppMessage.StatePollFailed({ message: "connection lost" })
+        }
       }),
     )
-  })
-
-const seqRecordPoll = Effect.gen(function*() {
-  const api = yield* Api
-  return yield* api.seqRecord.pipe(
-    Effect.match({
-      onSuccess: (status) => AppMessage.SeqRecordFetched({ status }),
-      onFailure: (e) => AppMessage.SeqRecordFailed({ message: e.message }),
-    }),
-  )
-})
-
-const seqArrangementPoll = Effect.gen(function*() {
-  const api = yield* Api
-  return yield* api.seqArrangement.pipe(
-    Effect.match({
-      onSuccess: (view) => AppMessage.SeqArrangementPolled({ view }),
-      onFailure: (e) => AppMessage.SeqArrangementPollFailed({ message: e.message }),
-    }),
-  )
-})
+  }),
+)
 
 const midiStream = Stream.unwrap(
   Effect.gen(function*() {
@@ -227,9 +182,16 @@ export const AppNoDeps = Html.component({
   ],
   subscriptions: ({ model }) => {
     const subs = [
-      Subscription.make("poll-state", pollStream(Duration.millis(1500), statePoll)),
-      Subscription.make("poll-lp", pollStream(Duration.millis(500), lpPoll)),
-      Subscription.make("poll-mpk", pollStream(Duration.millis(500), mpkPoll)),
+      Subscription.make("server-events", serverEventsStream),
+      Subscription.make("watch-seq", model.seqScene, (scene) =>
+        Stream.fromEffect(
+          Effect.gen(function*() {
+            const events = yield* Events
+            yield* events.watch(scene)
+            return AppMessage.SeqWatchSynced({ phrase: scene })
+          }),
+        ),
+      ),
       Subscription.make("midi", midiStream),
       Subscription.make("monitor", monitorStream),
       Subscription.make("platform-history", historyStream),
@@ -264,40 +226,6 @@ export const AppNoDeps = Html.component({
         }),
       ),
     ]
-    // Scene polling stops while a scene mutation/load or an edit is in flight
-    // so a poll tick can never race the selected scene's removal/replacement.
-    // While playing, the cheap playhead poll carries transport/tempo updates;
-    // the full state poll resumes when the transport stops.
-    if (
-      !model.seq.scenesBusy &&
-      model.seq.pending === 0 &&
-      model.seq.rollDrag === null &&
-      !model.seq.playing
-    ) {
-      subs.push(
-        Subscription.make("poll-seq", model.seqScene, (scene) =>
-          pollStream(Duration.millis(2000), seqPoll(scene)),
-        ),
-      )
-    }
-    if (model.seq.playing && model.seq.pending === 0) {
-      subs.push(
-        Subscription.make("poll-seq-playhead", model.seqScene, (phrase) =>
-          Stream.concat(
-            Stream.fromEffect(seqPlayheadPoll(phrase)),
-            pollStream(Duration.millis(1000), seqPlayheadPoll(phrase)),
-          ),
-        ),
-      )
-    }
-    if (model.seq.record.recording && model.seq.record.pending === 0) {
-      subs.push(Subscription.make("poll-seq-record", pollStream(Duration.millis(250), seqRecordPoll)))
-    }
-    if (model.seq.arrangement.playing && model.seq.arrangement.pending === 0) {
-      subs.push(
-        Subscription.make("poll-seq-arrangement", pollStream(Duration.millis(800), seqArrangementPoll)),
-      )
-    }
     if (model.seqClearArmed) {
       subs.push(
         Subscription.make(
@@ -359,6 +287,7 @@ const BaseServices = Layer.mergeAll(
   Api.layer,
   Platform.layer,
   Midi.layer,
+  Events.layer,
   MonitorService.layer.pipe(Layer.provide(MonitorEnvironment.live)),
 )
 

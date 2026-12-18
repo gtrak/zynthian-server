@@ -8,7 +8,7 @@ import { decksOf } from "../core/decks.js"
 import { applySeqState, laneOr, seqLaneNotes } from "../core/sequencer.js"
 import { hitSurface, padCenter, padGeom, topCenter } from "../core/canvas.js"
 import { mtabOfModel } from "../core/selectors.js"
-import { baseModel, bootstrappedMsg, deck, seqScenesFixture, seqStateFixture } from "./fixtures.js"
+import { baseModel, bootstrappedMsg, deck, seqRecordStatusFixture, seqScenesFixture, seqStateFixture } from "./fixtures.js"
 
 const tags = (cmds: ReadonlyArray<CoreCmd>) => cmds.map((c) => c._tag)
 const step = (m: AppModel, msg: AppMessage) => update(m, msg)
@@ -1571,5 +1571,50 @@ describe("desktop overlays and presets", () => {
     expect(press({ sheet: { _tag: "Monitor" } }).sheet).toEqual({ _tag: "Closed" })
     const idle = baseModel()
     expect(press()).toEqual(idle)
+  })
+})
+
+describe("server push messages", () => {
+  test("SeqRecordPushed ignores status that races a pending action", () => {
+    const m = { ...baseModel(), seq: { ...baseModel().seq, record: { ...baseModel().seq.record, pending: 1 } } }
+    const status = seqRecordStatusFixture({ recording: true, phrase: 0, quantize: 0.5 })
+    expect(step(m, AppMessage.SeqRecordPushed({ status }))).toEqual([m, []])
+    const idle = baseModel()
+    const [next] = step(idle, AppMessage.SeqRecordPushed({ status }))
+    expect(next.seq.record.recording).toBe(true)
+    expect(next.seq.record.quantize).toBe(0.5)
+  })
+
+  test("SeqScenesPushed refreshes scenes unless a scene mutation is loading", () => {
+    const m = baseModel()
+    const [next, cmds] = step(m, AppMessage.SeqScenesPushed())
+    expect(next).toBe(m)
+    expect(tags(cmds)).toEqual(["FetchSeqScenes"])
+    const busy = { ...m, seq: { ...m.seq, scenesBusy: true } }
+    expect(step(busy, AppMessage.SeqScenesPushed())).toEqual([busy, []])
+  })
+
+  test("EventsReconnected resyncs pushed resources", () => {
+    const m = baseModel()
+    const [next, cmds] = step(m, AppMessage.EventsReconnected())
+    expect(next).toBe(m)
+    expect(tags(cmds)).toEqual([
+      "RefreshAll",
+      "FetchSeqScenes",
+      "FetchSeqTiming",
+      "FetchSeqRecord",
+      "FetchSeqArrangement",
+    ])
+  })
+
+  test("stale seq snapshots cannot overwrite a newer applied revision", () => {
+    const base = baseModel()
+    const state = { ...base.seq, ...seqStateFixture(), stateRev: 0 }
+    const m = { ...base, seq: state }
+    const newer = applySeqState(m.seq, { ...seqStateFixture({ tempo: 99 }), rev: 10 }, decksOf(m))
+    expect(newer.stateRev).toBe(10)
+    const older = applySeqState(newer, { ...seqStateFixture({ tempo: 120 }), rev: 9 }, decksOf(m))
+    expect(older).toBe(newer)
+    expect(older.tempo).toBe(99)
   })
 })

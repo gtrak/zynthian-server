@@ -227,7 +227,7 @@ browserTest("presets, preset stepper and FX add picker work on desktop and compa
   }
 })
 
-browserTest("knob and mixer values hold after 2s and reject a stale /api/state poll", async () => {
+browserTest("knob and mixer values hold after 2s and the SPA stops polling endpoints", async () => {
   // Desktop: knob drag + hold + stale poll + mixer.
   {
     const handle = await open(H.VIEWPORTS.desktop, "#/play")
@@ -265,53 +265,53 @@ browserTest("knob and mixer values hold after 2s and reject a stale /api/state p
           H.findController(H.findDeck(firstState, baseline.id), ctrl.symbol, ctrl.procId)?.ctrl
             .value,
         )
+        // Push architecture: after the action settles, idle time must not issue
+        // any state/LP/MPK/seq/playhead/record/arrangement polling requests.
+        const polled: string[] = []
+        const onRequest = (req: { url: () => string }): void => {
+          try {
+            const path = new URL(req.url()).pathname
+            if (
+              path === "/api/state" ||
+              path === "/api/lp/state" ||
+              path === "/api/mpk/state" ||
+              path.startsWith("/api/seq/state") ||
+              path.startsWith("/api/seq/scene/") ||
+              path === "/api/seq/playhead" ||
+              path === "/api/seq/record" ||
+              path === "/api/seq/arrangement"
+            ) {
+              polled.push(path)
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        page.on("request", onRequest)
         await Bun.sleep(2200)
+        page.off("request", onRequest)
+        expect(polled).toEqual([])
         const valText = await knob.locator(".val").innerText()
         expect(Number(valText)).not.toBeNaN()
         // Live engines may quantize a controller value (e.g. to an integer), so
         // the pending optimistic value can sit a fraction off the server value
-        // until the mismatch-poll window settles; it must never snap back.
+        // until the mismatch window settles; it must never snap back.
         expect(Math.abs(Number(valText) - firstValue)).toBeLessThan(1)
         expect(Math.abs(Number(valText) - originalValue)).toBeGreaterThan(1)
 
-        // Capture a pre-mutation /api/state snapshot, mutate again, then serve
-        // the old snapshot to the next poll.  The UI must not snap back.
-        const oldSnapshot = await H.getState()
+        // A second interaction still lands through the action reply/push path.
         await page.mouse.move(cx, cy)
         await page.mouse.down()
         await page.mouse.move(cx, cy - 30, { steps: 5 })
         await page.mouse.up()
-        const secondState = await H.waitState("second knob drag applied", (s) => {
+        await H.waitState("second knob drag applied", (s) => {
           const current = H.findController(H.findDeck(s, baseline.id), ctrl.symbol, ctrl.procId)
           return current !== null && !H.numClose(current.ctrl.value, firstValue, 0.001)
         })
-        const secondValue = Number(
-          H.findController(H.findDeck(secondState, baseline.id), ctrl.symbol, ctrl.procId)?.ctrl
-            .value,
-        )
-
-        let staleServed = false
-        const staleDelivered = new Promise<void>((resolve) => {
-          void page.route("**/api/state", async (route) => {
-            if (staleServed) {
-              await route.continue()
-              return
-            }
-            staleServed = true
-            await route.fulfill({
-              status: 200,
-              contentType: "application/json",
-              body: JSON.stringify(oldSnapshot),
-            })
-            resolve()
-          })
-        })
-        await staleDelivered
-        await page.unroute("**/api/state")
         await Bun.sleep(300)
-        const afterStale = await knob.locator(".val").innerText()
-        expect(Math.abs(Number(afterStale) - secondValue)).toBeLessThan(1)
-        expect(Math.abs(Number(afterStale) - firstValue)).toBeGreaterThan(1)
+        const afterSecond = await knob.locator(".val").innerText()
+        expect(Number(afterSecond)).not.toBeNaN()
+        expect(Math.abs(Number(afterSecond) - firstValue)).toBeGreaterThan(1)
       } finally {
         await H.restoreDeckController(baseline, ctrl.symbol).catch(() => {})
       }

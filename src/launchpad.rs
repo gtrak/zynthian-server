@@ -705,7 +705,6 @@ struct LpInner {
     step: u32,
     play_steps: Vec<(u8, u32)>,
     last_play_step: Option<u32>,
-    ticks: u32,
 }
 
 impl LpInner {
@@ -1075,8 +1074,17 @@ impl LpInner {
                 }
             }
         }
-        if let Ok(mut slot) = self.view.lock() {
-            *slot = view.clone();
+        let changed = if let Ok(mut slot) = self.view.lock() {
+            let changed = *slot != view;
+            if changed {
+                *slot = view.clone();
+            }
+            changed
+        } else {
+            false
+        };
+        if changed {
+            crate::events::publish(json!({"type": "lp", "state": view.clone()}));
         }
         view
     }
@@ -1817,169 +1825,99 @@ impl LpInner {
         self.sync_leds();
     }
 
-    async fn refresh_periodic(&mut self) {
-        let dev_changed = self.refresh_devices();
-        let old_sig = deck_sig(&self.decks);
-        self.decks = read_decks();
-        let decks_changed = old_sig != deck_sig(&self.decks);
-        if !self.playing {
-            self.refresh_engine().await;
+    // ---- push event handlers ---------------------------------------------
+
+    fn handle_event(&mut self, value: &Value) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("state") => self.handle_state_event(value),
+            Some("graph") => self.handle_graph_event(),
+            Some("setlist") => self.handle_setlist_event(),
+            Some("seq") => self.handle_seq_event(value),
+            Some("playhead") => self.handle_playhead_event(value),
+            _ => {}
         }
-        if dev_changed || decks_changed {
+    }
+
+    fn handle_state_event(&mut self, value: &Value) {
+        let Some(z) = value
+            .get("state")
+            .and_then(|state| state.get("zynthian"))
+        else {
+            return;
+        };
+        let old_sig = deck_sig(&self.decks);
+        self.decks = parse_decks(z);
+        if old_sig != deck_sig(&self.decks) {
+            self.publish_transform();
+            self.render_view();
+        }
+    }
+
+    fn handle_graph_event(&mut self) {
+        let dev_changed = self.refresh_devices();
+        if dev_changed {
             self.publish_transform();
         }
-        // Pick up browser edits / external changes to the setlist file; the
-        // unconditional sync_leds below repaints the setlist page from the
-        // refreshed cache.
-        self.refresh_setlist_cache();
         if !self.devices.is_empty() {
             self.send_lp_own();
-            // The Zynthian UI can restart (or a device can be replugged) and its
-            // built-in LPX driver resets the device to Live mode; re-assert
-            // Programmer mode and the whole LED surface resiliently.
             self.send_programmer_mode(true);
         }
         self.sync_leds();
     }
 
-    async fn poll_playhead(&mut self) {
-        let mut chans: Vec<u8> = Vec::new();
-        for d in &self.decks {
-            if let Some(chan) = d.chan {
-                if !chans.contains(&chan) {
-                    chans.push(chan);
-                }
-            }
+    fn handle_setlist_event(&mut self) {
+        if self.refresh_setlist_cache() {
+            self.render_view();
         }
-        if chans.is_empty() {
+    }
+
+    fn handle_seq_event(&mut self, value: &Value) {
+        if value.get("phrase").and_then(Value::as_u64) != Some(u64::from(seq_api::SEQ_PHRASE)) {
             return;
         }
-        let seq = self.seq.clone();
-        let mut calls: Vec<(&str, Value)> = Vec::with_capacity(chans.len() * 2 + 2);
-        for &chan in &chans {
-            calls.push((
-                "getPlayState",
-                json!([seq_api::SEQ_SCENE, seq_api::SEQ_PHRASE, chan]),
-            ));
-            calls.push((
-                "getSequencePlayPosition",
-                json!([seq_api::SEQ_SCENE, seq_api::SEQ_PHRASE, chan]),
-            ));
-        }
-        let mut cps_by_chan: Vec<(u8, u32)> = chans
-            .iter()
-            .map(|&chan| {
-                (
-                    chan,
-                    self.deck_engine(chan)
-                        .map(|e| e.clocks_per_step)
-                        .unwrap_or(0),
-                )
-            })
-            .collect();
-        let missing: Vec<u8> = cps_by_chan
-            .iter()
-            .filter(|(_, cps)| *cps == 0)
-            .map(|(chan, _)| *chan)
-            .collect();
-        for &chan in &missing {
-            calls.push((
-                "getPattern",
-                json!([
-                    seq_api::SEQ_SCENE,
-                    seq_api::SEQ_PHRASE,
-                    chan,
-                    seq_api::SEQ_TRACK,
-                    seq_api::SEQ_PATTERN_POSITION
-                ]),
-            ));
-        }
-        let replies = match seq.call_batch(&calls).await {
-            Ok(r) => r,
-            Err(_) => return,
+        let Some(state) = value.get("state") else {
+            return;
         };
-        let mut states: Vec<(u8, u8, u32, u32)> = Vec::with_capacity(chans.len());
-        let mut patterns: Vec<(usize, u32)> = Vec::new();
-        for (index, &chan) in chans.iter().enumerate() {
-            let play_state = match replies
-                .get(index * 2)
-                .and_then(|r| u8::try_from(r.result.as_u64()?).ok())
-            {
-                Some(v) => v,
-                None => return,
-            };
-            let position = match replies.get(index * 2 + 1).and_then(|r| r.result.as_u64()) {
-                Some(v) => v.min(u64::from(u32::MAX)) as u32,
-                None => return,
-            };
-            states.push((chan, play_state, position, 0));
+        let Ok(view) = serde_json::from_value::<SeqStateView>(state.clone()) else {
+            return;
+        };
+        self.apply_engine_state(&view);
+        if !self.devices.is_empty() {
+            self.sync_leds();
+        } else {
+            self.render_view();
         }
-        let missing_base = chans.len() * 2;
-        for (slot, &chan) in missing.iter().enumerate() {
-            let pattern_id = match replies
-                .get(missing_base + slot)
-                .and_then(|r| r.result.as_u64())
-            {
-                Some(v) => v.min(u64::from(u32::MAX)) as u32,
-                None => return,
-            };
-            if pattern_id != crate::seq_rpc::PATTERN_NONE {
-                if let Some(index) = chans.iter().position(|c| *c == chan) {
-                    patterns.push((index, pattern_id));
-                }
+    }
+
+    fn handle_playhead_event(&mut self, value: &Value) {
+        if value.get("phrase").and_then(Value::as_u64) != Some(u64::from(seq_api::SEQ_PHRASE)) {
+            return;
+        }
+        let Some(view) = value.get("view") else {
+            return;
+        };
+        let playing = view.get("playing").and_then(Value::as_bool).unwrap_or(false);
+        let step = view.get("step").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let mut states: Vec<(u8, u32)> = Vec::new();
+        if let Some(decks) = view.get("decks").and_then(Value::as_array) {
+            for deck in decks {
+                let chan = deck.get("chan").and_then(Value::as_u64).unwrap_or(0) as u8;
+                let play_step = deck.get("play_step").and_then(Value::as_u64).unwrap_or(0) as u32;
+                states.push((chan, play_step));
             }
         }
-        if !patterns.is_empty() {
-            let mut unique: Vec<u32> = Vec::new();
-            for &(_, pat) in &patterns {
-                if !unique.contains(&pat) {
-                    unique.push(pat);
-                }
-            }
-            let clock_calls: Vec<(&str, Value)> = unique
-                .iter()
-                .map(|&pat| ("getClocksPerStep", json!([pat])))
-                .collect();
-            if let Ok(clock_replies) = seq.call_batch(&clock_calls).await {
-                for (slot, &pat) in unique.iter().enumerate() {
-                    let cps = clock_replies
-                        .get(slot)
-                        .and_then(|r| r.result.as_u64())
-                        .map(|v| v.min(u64::from(u32::MAX)) as u32)
-                        .unwrap_or(0);
-                    for &(index, pat_idx) in &patterns {
-                        if pat_idx == pat {
-                            cps_by_chan[index].1 = cps;
-                        }
-                    }
-                }
-            }
-        }
-        for state in &mut states {
-            let cps = cps_by_chan
-                .iter()
-                .find(|(chan, _)| *chan == state.0)
-                .map(|(_, cps)| *cps)
-                .unwrap_or(0);
-            state.3 = seq_api::clock_to_step(state.2, cps);
-        }
-        let states: Vec<(u8, u8, u32)> = states
-            .into_iter()
-            .map(|(chan, play_state, _, step)| (chan, play_state, step))
-            .collect();
-        // Keep the shape uniform: (chan, play_state, step)
-        let playing = states.iter().any(|(_, st, _)| seq_api::play_state_is_playing(*st));
-        let step = states
-            .iter()
-            .find(|(_, st, _)| seq_api::play_state_is_playing(*st))
-            .map(|(_, _, step)| *step)
-            .unwrap_or(0);
         let playing_changed = playing != self.playing;
         self.playing = playing;
         self.step = step;
-        self.play_steps = states.iter().map(|(c, _, s)| (*c, *s)).collect();
+        if !states.is_empty() {
+            self.play_steps = states;
+        }
         if playing_changed {
-            self.sync_leds();
+            if !self.devices.is_empty() {
+                self.sync_leds();
+            } else {
+                self.render_view();
+            }
             return;
         }
         if self.playhead_active() && self.last_play_step != Some(self.step) {
@@ -1989,23 +1927,6 @@ impl LpInner {
             self.last_play_step = None;
         }
         self.render_view();
-    }
-
-    async fn on_tick(&mut self) {
-        self.ticks = self.ticks.wrapping_add(1);
-        // With hardware attached keep the 10 Hz LED playhead; the browser
-        // mirror alone only needs a slower, still batched poll.
-        let poll_every = if self.playing {
-            if self.devices.is_empty() { 2 } else { 1 }
-        } else {
-            20
-        };
-        if self.ticks % poll_every == 0 {
-            self.poll_playhead().await;
-        }
-        if self.ticks % 20 == 0 {
-            self.refresh_periodic().await;
-        }
     }
 
     fn shutdown(&mut self) {
@@ -2109,7 +2030,6 @@ pub fn spawn(
         step: 0,
         play_steps: Vec::new(),
         last_play_step: None,
-        ticks: 0,
     };
     inner.refresh_devices();
     inner.publish_transform();
@@ -2124,8 +2044,7 @@ pub fn spawn(
 
     tokio::spawn(async move {
         inner.startup().await;
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut bus = crate::events::subscribe();
         loop {
             tokio::select! {
                 msg = rx.recv() => {
@@ -2143,7 +2062,14 @@ pub fn spawn(
                         }
                     }
                 }
-                _ = tick.tick() => inner.on_tick().await,
+                ev = bus.recv() => match ev {
+                    Ok(value) => inner.handle_event(&value),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        crate::events::request_seq_refresh();
+                        crate::events::request_playhead_refresh();
+                    }
+                    Err(_) => break,
+                },
             }
         }
     });

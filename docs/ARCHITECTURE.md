@@ -38,6 +38,10 @@ or served to the browser.
     `0x04` SysEx to devices;
   * server → browser: `0x10 <device-index> <midi...>` tapped hardware input.
 * `/ws/audio` streams the master-bus PCM tap to the monitor.
+* `/ws/events` is the JSON push channel: state, Launchpad, MPK, sequencer,
+  playhead, record, arrangement and scenes changes (`rev`-ordered snapshots). The
+  browser sends `{"type":"watch","phrase":N}` to subscribe to a scene phrase. It
+  replaces the SPA's former polling loops.
 * `/ws/vnc` exposes an RFB proxy so the browser can view/control the real Zynthian UI.
 
 ### Frontend architecture (Effect UI / Elm)
@@ -49,22 +53,23 @@ or served to the browser.
 * `web/core/` — pure transitions: `update.ts` maps `(model, message) -> [model, commands]`;
   sequencer reconciliation, deck rules, Launchpad state, canvas hit-testing, monitor
   jitter/buffer, snapshot state and the RFB/VNC decoder are pure modules covered by tests.
-* `web/app.ts` — root `Html.component` (`init`, `update`, `view`, `subscriptions`). Polling
+* `web/app.ts` — root `Html.component` (`init`, `update`, `view`, `subscriptions`). Push
   streams, WebSockets, timers and global window events are Subscriptions; all state
   changes go through `update`.
 * `web/services/` — Effect `Context.Service`/`Layer` boundaries: typed `Api` over
   `HttpClient` with Schema decoding at the edge, Command services (message / queue for
-  ordered sequence edits / switch-group for knob-mixer debounce), MIDI and monitor
-  WebSockets, AudioWorklet PCM player, platform APIs.
+  ordered sequence edits / switch-group for knob-mixer debounce), MIDI, `/ws/events`
+  push and monitor WebSockets, AudioWorklet PCM player, platform APIs.
 * `web/view/` and `web/mounts/` — pure Html view builders and canvas mounts (surface,
   knobs, roll drag hit-testing, VNC) for the desktop workspace and compact shell;
   presentation is derived from the model only.  Shared builders keep desktop/compact
   capabilities aligned (octave ±/help on the keys surface, FX-add picker, preset
   steppers, mixer strips, sequencer workspace, MPK profile).
 * State convergence: `web/core/update.ts` ignores stale `/api/state` snapshots by
-  `zynthian.ts`, ignores stale MPK views by `rev`, follows external `active_chain_id`
-  changes, and holds optimistic parameter/mixer values over pre-mutation polls until
-  the server confirms them (bounded mismatch fallback).  The piano roll keeps per-note
+  `zynthian.ts`, ignores stale MPK views by `rev`, ignores stale sequencer state and
+  playhead snapshots by their monotonically assigned revision, follows external
+  `active_chain_id` changes, and holds optimistic parameter/mixer values over
+  pre-mutation pushes until the server confirms them (bounded mismatch fallback).  The piano roll keeps per-note
   velocity/duration metadata from the engine, renders sustain tails, and supports
   pointer drag paint/erase on desktop and touch (grid pointermove hit-testing).
 * Tests (`web/tests/`, `bun test web/tests`) exercise the pure core, Schema normalisation,
@@ -125,6 +130,12 @@ or served to the browser.
   `401` for protected API/WS/static paths when enabled; pass-through when unset).
 * **`backup_api.rs`** — allowlisted config backup export, validated atomic restore with
   pre-restore copies and live route table reload, and `/api/version`.
+* **`events.rs` / `seq_events.rs` / `file_watch.rs`** — process-wide push event bus,
+  bridge `subscribe` consumer (pushes `rev`-ordered seq state and playhead views for
+  watched phrases), and an inotify watcher for the ctrldev state snapshot, scene
+  metadata, setlist and snapshots directory. `main.rs` wires the beats/state/metadata
+  events to `/ws/events`, JACK port callbacks to state refreshes, and RT lock-free queues
+  to async task wakeups via eventfd/AsyncFd instead of polling timers.
 * **`main.rs`** — topcoat HTTP/WebSocket server, state assembly (`/api/state`), ctrldev
   SysEx command/reply plumbing, JSON persistence of decks and routes, and service routines
   to restore saved decks on boot.
@@ -186,11 +197,12 @@ uses a maintenance window) and provide a `--revert` path.
   armed deck's MIDI channel and writes them to `webui:midi_out` in the same cycle with the
   original timestamp. No HTTP, WebSocket, browser timer or Python process is in that path.
 * **Sequencer**: scheduling and timing are owned by the `zynseq` engine on the box; the
-  API only edits patterns and transport state. State/playhead polls batch their bridge
-  RPCs (state views derive deck pattern/play/shape data from one `getState` snapshot),
-  roll paint/move/resize/erase gestures commit one atomic `/api/seq/notes` batch on
-  release, and background loops share an mtime-cached Zynthian state file instead of
-  re-reading it per tick.
+  API only edits patterns and transport state. The server subscribes to bridge change
+  events and pushes state/playhead updates over `/ws/events`; bridge/API reads batch
+  their RPCs (state views derive deck pattern/play/shape data from one `getState`
+  snapshot with a monotonic `rev`), roll paint/move/resize/erase gestures commit one
+  atomic `/api/seq/notes` batch on release, and background loops share an mtime-cached
+  Zynthian state file instead of re-reading it per tick.
 * **MIDI routing**: hardware input taps are wired to `webui:midi_out` → a free
   `ZynMidiRouter:devN_in`; per-device rules can remap note ranges and channels in the
   realtime transform table.
@@ -268,8 +280,9 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
   `#offline-banner` at the top of the shell ("offline — showing cached app;
   will reconnect when the box is reachable"); coming back online removes it and
   emits `RefreshAll` so state, sequencer and Launchpad views catch up.  A failed
-  box state poll also flips `online` false (covers offline reloads where
-  `navigator.onLine` is misleading) and the next successful poll clears it.
+  box state fetch, or a dropped `/ws/events` push connection, also flips
+  `online` false (covers offline reloads where `navigator.onLine` is
+  misleading); reconnect resyncs all pushed resources and clears it.
 
 ## Backup, restore and version (`src/backup_api.rs`)
 
@@ -321,8 +334,8 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
   `mpk.rs` handles those CCs asynchronously.  Unmapped CCs, pitch bend,
   aftertouch and sustain pass through on their target channel.
 * **Targets & actions.** `keysChan`/`padsChan` settings are stable MIDI
-  channels (`null` = follow focused deck / follow keys); the task polls
-  `state.json` (using `active_chain_id` added by the ctrldev driver) and
+  channels (`null` = follow focused deck / follow keys); the task is driven by
+  push events (state file changes, JACK graph changes, hardware taps) and
   republishes the transform when targets change.  Old `keysDeck`/`padsDeck`
   files are migrated once to channels.  The 8 Q-Link knobs map to relative
   `presets`/`focusDeck` (first CC baseline, ±4 CC per step) or absolute
@@ -330,9 +343,9 @@ For the HTTP/WS contract see [API.md](API.md); for deployment and rollback see
   `preset_step`/`focus`/`set_param`/`mixer`; `none` passes through.  Settings
   are atomic in `webui-mpk.json` with a `.bak` fallback.  `GET /api/mpk/state`
   and `POST /api/mpk/action` mirror and remote the task; every view carries a
-  monotonic `rev` so out-of-order polls cannot overwrite a newer action reply.
-  The SPA polls the state every 500 ms and renders the shared profile panel on
-  compact and desktop.
+  monotonic `rev` so out-of-order snapshots cannot overwrite a newer action
+  reply. The server pushes MPK view changes over `/ws/events` and the shared
+  profile panel renders on compact and desktop without polling.
 
 ## Deck persistence and recovery snapshot
 

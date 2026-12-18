@@ -498,11 +498,12 @@ durations snap to grid multiples and wrap into the lane, and count-in bars gate
 input without shifting timestamps off the transport playhead. Fractional
 notes render as partial fills inside their piano-roll cells.
 
-The playhead is tracked **client-side**: a sparse `/api/seq/playhead` poll
-supplies the fractional engine step plus tempo/steps-per-beat and anchors a
-local `performance.now()` clock, and a requestAnimationFrame overlay animates
-the cursor continuously between syncs. Jittery or high-RTT polls are ignored
-for re-anchoring, small phase corrections are slewed instead of snapped, and
+The playhead is tracked **client-side**: the server pushes fractional engine
+step anchors plus tempo/steps-per-beat on transport changes and ~8 Hz while
+playing over `/ws/events`, anchoring a local `performance.now()` clock, and a
+requestAnimationFrame overlay animates the cursor continuously between syncs.
+Jittery or high-RTT update timing is ignored for re-anchoring, small phase
+corrections are slewed instead of snapped, and
 when the browser monitor is on the cursor subtracts the monitor's stable
 output latency (jitter target + base + device latency) so it matches the sound
 actually heard. Browser keyboard/on-screen key input uses that same
@@ -510,8 +511,8 @@ latency-compensated local clock for note-on/off timestamps and quantization,
 so the quantized live preview cells (including held notes) appear immediately
 and stay visually aligned with the cursor; stopping sends the client take with
 the existing server-captured hardware notes and finalizes them together. The
-roll preview is therefore live rather than waiting on the 250 ms recorder
-poll, and held notes are finalized on stop/blur too.
+roll preview is therefore live rather than waiting on recorder polling, and
+held notes are finalized on stop/blur too.
 
 **Save/stop recording** (`■ stop`, `R`, or **Space** while recording)
 finalizes the take and keeps the transport playing — DAW-style, so you can

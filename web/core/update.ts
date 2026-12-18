@@ -3296,6 +3296,38 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       })
     }
 
+    case "SeqRecordPushed": {
+      // A push that races an in-flight start/stop must not clobber the
+      // optimistic/pending action; the action reply reconciles it.
+      if (model.seq.record.pending > 0) return noCmd(model)
+      return noCmd({
+        ...model,
+        seq: { ...model.seq, record: seqRecordFetched(model.seq.record, msg.status) },
+      })
+    }
+
+    case "SeqScenesPushed": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      return [model, [{ _tag: "FetchSeqScenes" }]]
+    }
+
+    case "SeqWatchSynced": {
+      return noCmd(model)
+    }
+
+    case "EventsReconnected": {
+      return [
+        model,
+        [
+          { _tag: "RefreshAll", reason: "restore" },
+          { _tag: "FetchSeqScenes" },
+          { _tag: "FetchSeqTiming" },
+          { _tag: "FetchSeqRecord" },
+          { _tag: "FetchSeqArrangement" },
+        ],
+      ]
+    }
+
     case "SeqRecordStarted": {
       const nextRecord = seqRecordStarted(model.seq.record, msg.status, msg.atMs ?? 0)
       const nextSeq = {
@@ -4722,6 +4754,10 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (msg.state !== null) {
         const applied = applyApiState(next, msg.state.zynthian, msg.state.devices)
         next = applied.model
+        if (!next.online) next = { ...next, online: true }
+        if (next.status.tone === "err" && next.status.text === "box unreachable") {
+          next = withStatus(next, next.midiConnected ? "ready" : "connecting…", next.midiConnected ? "ok" : "neutral")
+        }
       }
       if (msg.seq !== null) {
         next = { ...next, seq: seqPollState(next.seq, msg.seq, decksOf(next), next.seqScene) }

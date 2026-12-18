@@ -270,24 +270,41 @@ impl ArrangementHandle {
     }
 
     fn set_current(&self, generation: u64, index: usize, repeat: u8) -> bool {
-        let mut rt = self.lock();
-        if rt.generation != generation || !rt.playing {
-            return false;
+        {
+            let mut rt = self.lock();
+            if rt.generation != generation || !rt.playing {
+                return false;
+            }
+            rt.current_index = Some(index.min(usize::from(u8::MAX)) as u8);
+            rt.current_repeat = repeat;
         }
-        rt.current_index = Some(index.min(usize::from(u8::MAX)) as u8);
-        rt.current_repeat = repeat;
+        self.publish_view();
         true
     }
 
     fn finish(&self, generation: u64) {
-        let mut rt = self.lock();
-        if rt.generation != generation {
-            return;
+        let was_playing = {
+            let mut rt = self.lock();
+            if rt.generation != generation {
+                return;
+            }
+            rt.runner = None;
+            let was = rt.playing;
+            rt.playing = false;
+            rt.current_index = None;
+            rt.current_repeat = 0;
+            was
+        };
+        if was_playing {
+            self.publish_view();
         }
-        rt.runner = None;
-        rt.playing = false;
-        rt.current_index = None;
-        rt.current_repeat = 0;
+    }
+
+    /// Broadcast the current arrangement view to push clients.
+    pub(crate) fn publish_view(&self) {
+        if let Ok(view) = serde_json::to_value(self.view()) {
+            crate::events::publish(serde_json::json!({"type": "arrangement", "view": view}));
+        }
     }
 
     fn remember_runner(&self, generation: u64, task: &tokio::task::JoinHandle<()>) {
@@ -563,6 +580,7 @@ pub async fn save(handle: &Arc<ArrangementHandle>, body: &str) -> Result<Value, 
         meta.arrangement_loop = loop_play;
         Ok(())
     })?;
+    handle.publish_view();
     to_value(&handle.view()).map_err(SeqApiError::Seq)
 }
 
@@ -602,6 +620,7 @@ pub async fn play(handle: &Arc<ArrangementHandle>, body: &str) -> Result<Value, 
         first_started_at,
     ));
     handle.remember_runner(generation, &task);
+    handle.publish_view();
     to_value(&handle.view()).map_err(SeqApiError::Seq)
 }
 
@@ -611,6 +630,7 @@ pub async fn stop(handle: &Arc<ArrangementHandle>) -> Result<Value, SeqApiError>
     let _op = handle.op_lock.lock().await;
     handle.abort_runtime();
     seq_scenes::stop_playback(&handle.rpc).await?;
+    handle.publish_view();
     to_value(&handle.view()).map_err(SeqApiError::Seq)
 }
 
@@ -627,6 +647,7 @@ mod tests {
     fn state_view(tempo: f64, steps: u32, steps_per_beat: u32) -> SeqStateView {
         SeqStateView {
             ok: true,
+            rev: 0,
             scene: 0,
             phrase: 0,
             tempo,

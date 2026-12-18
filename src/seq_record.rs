@@ -817,6 +817,8 @@ pub struct RecordHandle {
     bridge: Arc<JackBridge>,
     seq: Arc<SeqRpc>,
     inner: Mutex<RecordInner>,
+    /// Last status pushed to browser subscribers (dedupe).
+    published: Mutex<Option<Value>>,
     /// Serializes start/stop/cancel requests across engine awaits; the
     /// background task only ever takes `inner` for short sync sections.
     op_lock: tokio::sync::Mutex<()>,
@@ -834,6 +836,7 @@ impl RecordHandle {
                 status: RecordStatus::default(),
                 take: None,
             }),
+            published: Mutex::new(None),
             op_lock: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
         }
@@ -850,6 +853,24 @@ impl RecordHandle {
     fn is_recording(&self) -> bool {
         let inner = self.lock();
         inner.status.recording && inner.take.is_some()
+    }
+
+    /// Push the current status when it changed (start/stop/cancel, captured
+    /// note event) so browsers no longer poll `/api/seq/record`.
+    fn publish_status(&self) {
+        let Ok(view) = self.get() else {
+            return;
+        };
+        let mut last = self
+            .published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() == Some(&view) {
+            return;
+        }
+        *last = Some(view.clone());
+        drop(last);
+        crate::events::publish(json!({"type": "record", "status": view}));
     }
 
     /// `GET /api/seq/record`.
@@ -925,6 +946,7 @@ impl RecordHandle {
         self.bridge
             .set_recording_mode(true, !config.client_capture);
         self.wake.notify_one();
+        self.publish_status();
         self.get()
     }
 
@@ -937,6 +959,7 @@ impl RecordHandle {
                 drop(inner);
                 self.bridge.set_recording(false);
                 self.wake.notify_one();
+                self.publish_status();
                 let mut reply = status_json(true, &status);
                 if let Some(obj) = reply.as_object_mut() {
                     obj.insert("recorded".into(), json!(0));
@@ -980,15 +1003,19 @@ impl RecordHandle {
         let channels = channels_with_notes(&notes);
 
         if let Err(err) = self.finalize(&take, &notes).await {
-            let mut inner = self.lock();
-            inner.status.recorded = 0;
-            inner.status.elapsed_secs = 0.0;
+            {
+                let mut inner = self.lock();
+                inner.status.recorded = 0;
+                inner.status.elapsed_secs = 0.0;
+            }
+            self.publish_status();
             return Err(err);
         }
         {
             let mut inner = self.lock();
             inner.status.recorded = recorded;
         }
+        self.publish_status();
         let view = seq_api::state_view_for_phrase(&self.seq, phrase)
             .await
             .map_err(SeqApiError::Seq)?;
@@ -1014,6 +1041,7 @@ impl RecordHandle {
             inner.status.elapsed_secs = 0.0;
             status_locked(&inner)
         };
+        self.publish_status();
         Ok(status_json(true, &status))
     }
 
@@ -1043,13 +1071,16 @@ impl RecordHandle {
     /// Observe a parsed event (called from the background task only while a
     /// take is active).
     fn observe(&self, event: NoteEvent, now: Instant) {
-        let mut inner = self.lock();
-        if !inner.status.recording {
-            return;
+        {
+            let mut inner = self.lock();
+            if !inner.status.recording {
+                return;
+            }
+            if let Some(take) = inner.take.as_mut() {
+                take.apply(event, now);
+            }
         }
-        if let Some(take) = inner.take.as_mut() {
-            take.apply(event, now);
-        }
+        self.publish_status();
     }
 }
 
@@ -1071,20 +1102,27 @@ fn raw_tap_eligible(kind: DeviceKind, has_rt_rule: bool, is_mpk: bool) -> bool {
 }
 
 fn drain_record_queue(handle: &RecordHandle, bridge: &Arc<JackBridge>) {
-    let mut inner = handle.lock();
-    let recording = inner.status.recording && inner.take.is_some();
-    if !recording {
-        drop(inner);
-        while bridge.poll_record().is_some() {}
-        return;
-    }
-    while let Some(pkt) = bridge.poll_record() {
-        let now = Instant::now();
-        if let Some(event) = parse_midi_event(pkt.as_slice()) {
-            if let Some(take) = inner.take.as_mut() {
-                take.apply(event, now);
+    let mut changed = false;
+    {
+        let mut inner = handle.lock();
+        let recording = inner.status.recording && inner.take.is_some();
+        if !recording {
+            drop(inner);
+            while bridge.poll_record().is_some() {}
+            return;
+        }
+        while let Some(pkt) = bridge.poll_record() {
+            let now = Instant::now();
+            if let Some(event) = parse_midi_event(pkt.as_slice()) {
+                if let Some(take) = inner.take.as_mut() {
+                    take.apply(event, now);
+                    changed = true;
+                }
             }
         }
+    }
+    if changed {
+        handle.publish_status();
     }
 }
 
@@ -1117,14 +1155,20 @@ pub fn spawn(state: Arc<crate::AppState>) {
     tokio::spawn(async move {
         loop {
             let armed = state.record.is_recording();
-            let wait = if armed {
-                DRAIN_INTERVAL
-            } else {
-                Duration::from_millis(100)
-            };
+            if !armed {
+                tokio::select! {
+                    _ = state.record.wake.notified() => {}
+                    msg = taps.recv() => match msg {
+                        Ok(ev) => process_tap(&state, ev, Instant::now()),
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => {}
+                    },
+                }
+                continue;
+            }
             tokio::select! {
                 _ = state.record.wake.notified() => {}
-                _ = tokio::time::sleep(wait) => {
+                _ = tokio::time::sleep(DRAIN_INTERVAL) => {
                     drain_record_queue(&state.record, &state.bridge);
                 }
                 msg = taps.recv() => match msg {

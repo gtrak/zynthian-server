@@ -19,8 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossbeam_queue::ArrayQueue;
-use serde_json::{Number, Value};
+use serde_json::{Number, Value, json};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Notify, broadcast};
 
 use crate::ffi;
 use crate::protocol;
@@ -470,13 +472,48 @@ impl Default for ConnQueue {
 
 pub struct Server {
     conns: Mutex<Vec<Arc<ConnQueue>>>,
+    /// Unsolicited push frames (`{"event":"change"|"playhead",...}`) for
+    /// `subscribe` connections.  Receivers that fall behind coalesce on the
+    /// next event; nothing here touches libzynseq.
+    events: broadcast::Sender<Value>,
+    dirty: AtomicBool,
+    changed: Notify,
+    rev: AtomicU64,
 }
 
 impl Server {
     pub fn new() -> Arc<Self> {
+        let (events, _) = broadcast::channel(64);
         Arc::new(Server {
             conns: Mutex::new(Vec::new()),
+            events,
+            dirty: AtomicBool::new(false),
+            changed: Notify::new(),
+            rev: AtomicU64::new(0),
         })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+
+    pub fn has_subscribers(&self) -> bool {
+        self.events.receiver_count() > 0
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.rev.load(Ordering::SeqCst)
+    }
+
+    pub fn publish(&self, event: Value) {
+        let _ = self.events.send(event);
+    }
+
+    /// Flag an engine mutation; the notifier task coalesces a short burst
+    /// (paint batches, multi-call edits) into one `change` event.
+    pub fn mark_changed(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
+        self.changed.notify_one();
     }
 
     fn lock_conns(&self) -> std::sync::MutexGuard<'_, Vec<Arc<ConnQueue>>> {
@@ -525,15 +562,43 @@ fn drain_state_changes(buf: &mut [u32]) -> usize {
     ffi::call(|| unsafe { ffi::getStateChange(buf.as_mut_ptr(), buf.len() as u32) as usize })
 }
 
+/// Coalesce mutation notifications into one `change` event per burst.
+pub fn spawn_notifier(server: Arc<Server>) {
+    tokio::spawn(async move {
+        loop {
+            server.changed.notified().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            if server.dirty.swap(false, Ordering::SeqCst) {
+                let rev = server.rev.fetch_add(1, Ordering::SeqCst) + 1;
+                server.publish(json!({"event": "change", "rev": rev}));
+            }
+        }
+    });
+}
+
 /// Start the 10 ms state-change pump (the server is libzynseq's only consumer).
+/// Mutations seen by the pump wake push subscribers; while any subscriber is
+/// connected and the transport is running, a 4 Hz `playhead` tick keeps
+/// clients' free-running clocks aligned without client polling.
 pub fn spawn_pump(server: Arc<Server>) {
     tokio::spawn(async move {
         let mut buf = vec![0u32; STATE_CHANGE_BUF];
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticks: u32 = 0;
         loop {
             tick.tick().await;
-            pump_once(&server, &mut buf, drain_state_changes);
+            let n = pump_once(&server, &mut buf, drain_state_changes);
+            if n > 0 {
+                server.mark_changed();
+            }
+            ticks = ticks.wrapping_add(1);
+            if ticks % 12 == 0 && server.has_subscribers() {
+                let playing = ffi::call(|| unsafe { ffi::getPlayingSequences() });
+                if playing > 0 {
+                    server.publish(json!({"event": "playhead", "rev": server.revision()}));
+                }
+            }
         }
     });
 }
@@ -1290,6 +1355,63 @@ pub async fn accept_loop(server: Arc<Server>, listener: UnixListener) {
     }
 }
 
+/// Read-only RPCs never trigger a push `change` event.  Everything else
+/// (pattern/sequence/transport/timing edits) does.
+pub fn is_mutating(func: &str) -> bool {
+    if func.starts_with("get") || func.starts_with("is") {
+        return false;
+    }
+    !matches!(
+        func,
+        "ping"
+            | "init"
+            | "freeState"
+            | "convertPattern"
+            | "convertToJson"
+            | "subscribe"
+            | "selectPattern"
+            | "updateJackPosition"
+            | "print_mimalloc_stats"
+    )
+}
+
+/// Push frames on a connection that sent `subscribe`: seeded with a `change`
+/// event, then every coalesced mutation and playhead tick until disconnect.
+async fn serve_events(
+    server: Arc<Server>,
+    mut rd: OwnedReadHalf,
+    mut wr: OwnedWriteHalf,
+) {
+    let mut rx = server.subscribe();
+    let initial = format!(
+        "{{\"event\":\"change\",\"rev\":{},\"initial\":true}}",
+        server.revision()
+    );
+    if protocol::write_frame(&mut wr, initial.as_bytes()).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(value) => {
+                    let Ok(payload) = serde_json::to_vec(&value) else {
+                        continue;
+                    };
+                    if protocol::write_frame(&mut wr, &payload).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            frame = protocol::read_frame(&mut rd) => match frame {
+                Ok(None) | Err(_) => break,
+                Ok(Some(_)) => {}
+            },
+        }
+    }
+}
+
 async fn serve_conn(server: Arc<Server>, stream: UnixStream) {
     let queue = Arc::new(ConnQueue::new());
     server.register(&queue);
@@ -1303,20 +1425,35 @@ async fn serve_conn(server: Arc<Server>, stream: UnixStream) {
                 break;
             }
         };
+        let mut subscribed = false;
+        let mut mutating = false;
         let resp = match serde_json::from_slice::<protocol::Request>(&payload) {
             Ok(req) => {
                 let id = req.id.clone();
-                match req.decoded_blobs() {
-                    Err(e) => protocol::Response::err(id, e),
-                    Ok(blobs) => match dispatch(&queue, &req.func, &req.args, &blobs) {
-                        Ok((result, out)) => protocol::Response::ok(id, result, out),
+                if req.func == "subscribe" {
+                    subscribed = true;
+                    protocol::Response::ok(id, json!(true), vec![])
+                } else {
+                    mutating = is_mutating(&req.func);
+                    match req.decoded_blobs() {
                         Err(e) => protocol::Response::err(id, e),
-                    },
+                        Ok(blobs) => match dispatch(&queue, &req.func, &req.args, &blobs) {
+                            Ok((result, out)) => protocol::Response::ok(id, result, out),
+                            Err(e) => protocol::Response::err(id, e),
+                        },
+                    }
                 }
             }
             Err(e) => protocol::Response::err(Value::Null, format!("bad request: {e}")),
         };
+        if mutating {
+            server.mark_changed();
+        }
         if write_response(&mut wr, &resp).await.is_err() {
+            break;
+        }
+        if subscribed {
+            serve_events(server.clone(), rd, wr).await;
             break;
         }
     }
@@ -1336,6 +1473,40 @@ async fn write_response<W: tokio::io::AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mutation_classifier_separates_readers_from_writers() {
+        for name in ["getState", "getTempo", "isPatternEmpty", "isMuted", "ping", "subscribe", "selectPattern"] {
+            assert!(!is_mutating(name), "{name} should be read-only");
+        }
+        for name in ["addNote", "removeNote", "setTempo", "transportStart", "insertPhrase", "setState"] {
+            assert!(is_mutating(name), "{name} should be mutating");
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesces_mutations_into_change_events() {
+        let srv = Server::new();
+        let mut rx = srv.subscribe();
+        spawn_notifier(srv.clone());
+        srv.mark_changed();
+        srv.mark_changed();
+        srv.mark_changed();
+        let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev["event"], "change");
+        let rev = ev["rev"].as_u64().unwrap();
+        // The burst coalesced into one event (no second rev queued by it).
+        srv.mark_changed();
+        let ev2 = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev2["event"], "change");
+        assert!(ev2["rev"].as_u64().unwrap() > rev);
+    }
 
     #[test]
     fn progress_length_is_the_engine_array_size() {

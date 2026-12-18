@@ -61,6 +61,7 @@ async fn main() {
 
     let server = server::Server::new();
     server::spawn_pump(server.clone());
+    server::spawn_notifier(server.clone());
     println!(
         "zynthian-bridge {} listening on {path}",
         env!("CARGO_PKG_VERSION")

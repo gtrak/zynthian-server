@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import socket
 import struct
 import sys
 import threading
@@ -392,6 +393,25 @@ def build_seed() -> dict:
 
 SIM = build_seed()
 LOCK = threading.RLock()
+EVENTS_COND = threading.Condition()
+EVENTS_VERSION = 0
+SEQ_STATE_REV = 0
+SEQ_STATE_REV_LOCK = threading.Lock()
+
+
+def next_seq_rev() -> int:
+    global SEQ_STATE_REV
+    with SEQ_STATE_REV_LOCK:
+        SEQ_STATE_REV += 1
+        return SEQ_STATE_REV
+
+
+def notify_events() -> None:
+    """Wake `/ws/events` pusher threads (simulates server push)."""
+    global EVENTS_VERSION
+    with EVENTS_COND:
+        EVENTS_VERSION += 1
+        EVENTS_COND.notify_all()
 
 
 def deep(value):
@@ -407,6 +427,7 @@ def touch(sim: dict) -> None:
     z["active_chain"] = next(
         (i for i, c in enumerate(z["chains"]) if c.get("id") == active), None
     )
+    notify_events()
 
 
 def non_main_chains(sim: dict) -> list[dict]:
@@ -1179,6 +1200,7 @@ def seq_state_view(sim: dict, phrase: int) -> dict:
     step = next((d["play_step"] for d in decks if d["play_state"] != 0), 0)
     return {
         "ok": True,
+        "rev": next_seq_rev(),
         "scene": 0,
         "phrase": phrase,
         "tempo": float(sim["seq"]["tempo"]),
@@ -1187,6 +1209,45 @@ def seq_state_view(sim: dict, phrase: int) -> dict:
         "playing": playing,
         "playing_sequences": playing_sequences,
         "step": step,
+        "decks": decks,
+    }
+
+
+def seq_playhead_view(sim: dict, phrase: int) -> dict:
+    if phrase < 0 or phrase >= len(sim["seq"]["scenes"]):
+        raise ApiError(400, f"phrase {phrase} does not exist")
+    view = seq_state_view(sim, phrase)
+    channels = live_deck_channels(sim)
+    clock = seq_transport_clock(sim) if view["playing"] else None
+    decks = []
+    for chan, d in zip(channels, view["decks"]):
+        steps = max(1, int(d.get("steps", DEFAULT_STEPS) or DEFAULT_STEPS))
+        pos = (
+            float(clock["step_float"]) % steps
+            if clock is not None and int(d["play_state"]) != 0
+            else 0.0
+        )
+        decks.append(
+            {
+                "chan": chan,
+                "play_state": d["play_state"],
+                "play_step": int(pos),
+                "position": pos,
+            }
+        )
+    root = next((d for d in decks if int(d["play_state"]) != 0), None)
+    root_pos = float(root["position"]) if root else 0.0
+    return {
+        "ok": True,
+        "rev": next_seq_rev(),
+        "beat": view["beat"],
+        "playing": view["playing"],
+        "playing_sequences": view["playing_sequences"],
+        "step": int(root["play_step"]) if root else 0,
+        "position": root_pos,
+        "tempo": float(sim["seq"]["tempo"]),
+        "bpb": int(sim["seq"].get("bpb", 4)),
+        "steps_per_beat": STEPS_PER_BEAT,
         "decks": decks,
     }
 
@@ -1799,6 +1860,7 @@ def record_ws_midi(sim: dict, raw: bytes, now: float) -> None:
         elif kind == 0xB0 and (raw[i + 1] & 0x7F) in (120, 123):
             record_finish_held(sim, rec, elapsed, chan)
         i += length
+    notify_events()
 
 
 def record_ws_release_all(sim: dict, now: float) -> None:
@@ -1806,6 +1868,7 @@ def record_ws_release_all(sim: dict, now: float) -> None:
     if not rec.get("recording"):
         return
     record_finish_held(sim, rec, record_elapsed(sim, rec, now))
+    notify_events()
 
 
 def parse_client_notes_sim(raw, default_chan: int | None = None) -> list[dict]:
@@ -3066,10 +3129,141 @@ class Handler(BaseHTTPRequestHandler):
             payload = bytes(p ^ mask[i % 4] for i, p in enumerate(payload))
         return opcode, payload
 
+    @staticmethod
+    def _ws_encode_text(text: str) -> bytes:
+        data = text.encode("utf-8")
+        n = len(data)
+        if n < 126:
+            header = bytes([0x81, n])
+        elif n < 65536:
+            header = bytes([0x81, 126]) + struct.pack("!H", n)
+        else:
+            header = bytes([0x81, 127]) + struct.pack("!Q", n)
+        return header + data
+
+    def ws_events_loop(self) -> None:
+        closed = threading.Event()
+        watches = {0}
+        watch_lock = threading.Lock()
+        send_lock = threading.Lock()
+
+        def send_obj(obj: dict) -> None:
+            frame = self._ws_encode_text(json.dumps(obj))
+            with send_lock:
+                try:
+                    self.connection.sendall(frame)
+                except OSError:
+                    closed.set()
+
+        def sender() -> None:
+            known: dict[str, str] = {}
+            while not closed.is_set():
+                phrases = []
+                snapshots = []
+                with LOCK:
+                    phrases = sorted(watches)
+                    state = {"type": "state", "state": api_state_payload(SIM)}
+                    lp = {"type": "lp", "state": lp_view(SIM)}
+                    mpk = {"type": "mpk", "state": mpk_view(SIM, bump=False)}
+                    arrangement = {"type": "arrangement", "view": arrangement_view(SIM)}
+                    record = {"type": "record", "status": record_status(SIM)}
+                    scenes_sig = json.dumps(seq_scenes_reply(SIM), sort_keys=True)
+                    seq_events = []
+                    for phrase in phrases:
+                        try:
+                            seq_events.append(
+                                {
+                                    "type": "seq",
+                                    "phrase": phrase,
+                                    "state": seq_state_view(SIM, phrase),
+                                }
+                            )
+                        except ApiError as err:
+                            seq_events.append(
+                                {"type": "seq", "phrase": phrase, "error": err.message}
+                            )
+                    playhead_events = []
+                    for phrase in phrases:
+                        try:
+                            playhead_events.append(
+                                {
+                                    "type": "playhead",
+                                    "phrase": phrase,
+                                    "view": seq_playhead_view(SIM, phrase),
+                                }
+                            )
+                        except ApiError:
+                            pass
+                frames = [
+                    ("state", state),
+                    ("lp", lp),
+                    ("mpk", mpk),
+                    ("arrangement", arrangement),
+                    ("record", record),
+                ]
+                for key, payload in frames:
+                    text = json.dumps(payload, sort_keys=True)
+                    if known.get(key) != text:
+                        known[key] = text
+                        send_obj(payload)
+                if known.get("scenes") != scenes_sig:
+                    known["scenes"] = scenes_sig
+                    send_obj({"type": "scenes"})
+                for payload in seq_events:
+                    key = f"seq:{payload['phrase']}"
+                    text = json.dumps(payload, sort_keys=True)
+                    if known.get(key) != text:
+                        known[key] = text
+                        send_obj(payload)
+                for payload in playhead_events:
+                    key = f"playhead:{payload['phrase']}"
+                    text = json.dumps(payload, sort_keys=True)
+                    if known.get(key) != text:
+                        known[key] = text
+                        send_obj(payload)
+                with EVENTS_COND:
+                    ver = EVENTS_VERSION
+                    if not closed.is_set():
+                        EVENTS_COND.wait(timeout=0.15)
+                    # If another notification raced in, loop immediately;
+                    # otherwise the timeout refreshes clock/playhead state.
+
+        thread = threading.Thread(target=sender, daemon=True)
+        thread.start()
+        self.connection.settimeout(1.0)
+        try:
+            while not closed.is_set():
+                try:
+                    frame = self._ws_read_frame()
+                except (TimeoutError, socket.timeout):
+                    continue
+                except OSError:
+                    break
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == 0x8:
+                    break
+                if opcode != 0x1 or not payload:
+                    continue
+                try:
+                    msg = json.loads(payload.decode("utf-8"))
+                except Exception:
+                    continue
+                if isinstance(msg, dict) and msg.get("type") == "watch":
+                    phrase = msg.get("phrase")
+                    if isinstance(phrase, int) and not isinstance(phrase, bool) and 0 <= phrase <= 255:
+                        with watch_lock:
+                            watches.add(phrase)
+                        notify_events()
+        finally:
+            closed.set()
+            notify_events()
+
     def handle_websocket(self, path: str) -> bool:
         if self.headers.get("Upgrade", "").lower() != "websocket":
             return False
-        if path not in ("/ws/midi", "/ws/audio", "/ws/vnc"):
+        if path not in ("/ws/midi", "/ws/audio", "/ws/vnc", "/ws/events"):
             return False
         key = self.headers.get("Sec-WebSocket-Key", "")
         accept = base64.b64encode(
@@ -3101,6 +3295,8 @@ class Handler(BaseHTTPRequestHandler):
                     elif code == 0x03:
                         with LOCK:
                             record_ws_release_all(SIM, time.time())
+            elif path == "/ws/events":
+                self.ws_events_loop()
             else:
                 while True:
                     data = self.connection.recv(4096)
@@ -3264,43 +3460,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not raw.isdigit():
                         raise ApiError(400, f"invalid phrase query '{raw}' (expected an integer 0..255)")
                     phrase = int(raw)
-                if phrase >= len(SIM["seq"]["scenes"]):
-                    raise ApiError(400, f"phrase {phrase} does not exist")
-                view = seq_state_view(SIM, phrase)
-                channels = live_deck_channels(SIM)
-                clock = seq_transport_clock(SIM) if view["playing"] else None
-                decks = []
-                for chan, d in zip(channels, view["decks"]):
-                    steps = max(1, int(d.get("steps", DEFAULT_STEPS) or DEFAULT_STEPS))
-                    pos = (
-                        float(clock["step_float"]) % steps
-                        if clock is not None and int(d["play_state"]) != 0
-                        else 0.0
-                    )
-                    decks.append(
-                        {
-                            "chan": chan,
-                            "play_state": d["play_state"],
-                            "play_step": int(pos),
-                            "position": pos,
-                        }
-                    )
-                root = next((d for d in decks if int(d["play_state"]) != 0), None)
-                root_pos = float(root["position"]) if root else 0.0
-                self.send_json(
-                    {
-                        "ok": True,
-                        "beat": view["beat"],
-                        "playing": view["playing"],
-                        "playing_sequences": view["playing_sequences"],
-                        "step": int(root["play_step"]) if root else 0,
-                        "position": root_pos,
-                        "tempo": float(SIM["seq"]["tempo"]),
-                        "bpb": int(SIM["seq"].get("bpb", 4)),
-                        "steps_per_beat": STEPS_PER_BEAT,
-                        "decks": decks,
-                    }
-                )
+                self.send_json(seq_playhead_view(SIM, phrase))
             elif path == "/api/seq/timing":
                 self.send_json(seq_timing(SIM))
             elif path == "/api/seq/record":

@@ -94,9 +94,12 @@ subset of the Rust API contract:
   render/action, stable channel settings, target resolution, relative/absolute
   knob CC actions and validation (invalid channel, legacy `keysDeck`/`padsDeck`,
   bad `knobActions`, unknown actions → 400).
-- **`/ws/midi`** (and `/ws/audio`, `/ws/vnc`) — minimal RFC6455 handshake kept
-  open until the client closes, so the browser MIDI bridge reports connected
-  without console errors.
+- **`/ws/midi`** (and `/ws/audio`, `/ws/events`, `/ws/vnc`) — minimal RFC6455
+  handshake kept open until the client closes, so the browser MIDI bridge
+  reports connected without console errors. `/ws/events` emulates the push
+  stream (initial state/lp/mpk/seq/record/arrangement/scenes snapshots, change-
+  driven updates on every mutation, playhead ticks while playing, and
+  `{"type":"watch","phrase":N}` handling).
 
 The simulator seeds **no hardware devices**: `/api/state.devices`,
 `zynthian.devices`, `lp.devices` and `mpk.devices` are all empty.  The seed has
@@ -110,7 +113,7 @@ deck.  This proves the suite is hardware-independent.
 |---|---|
 | `POST /__sim/reset` | deep-copy the seed state; reset timestamps, revisions, delay and injected devices |
 | `GET /__sim/state` | optional debug dump of simulator state |
-| `POST /__sim/delay_state {"ms": int, "times"?: int}` | snapshot the next `/api/state` response **before** sleeping `ms` (tests stale-poll ordering) |
+| `POST /__sim/delay_state {"ms": int, "times"?: int}` | snapshot the next `/api/state` response **before** sleeping `ms` (tests stale-response ordering) |
 | `POST /__sim/devices {"mpk"?: bool, "launchpad"?: bool}` | inject fake MPK mini play / Launchpad X devices for simulator-only UI assertions |
 | `DELETE /__sim/devices` | remove injected devices |
 | `POST /__sim/state` | optional state injection helper (chains/active chain) |
@@ -120,7 +123,7 @@ Unknown `/__sim/*` routes answer 404.
 ## Test files
 
 - `ops/integration/tests/helpers.ts` — target config, HTTP/WebSocket-ready
-  helpers, polling, Chromium resolution/launch, baseline capture/restore
+  helpers, wait helpers, Chromium resolution/launch, baseline capture/restore
   (preset, mixer, controller/param, focus/active chain, MPK settings, LP
   settings) and temp-scene helpers.
 - `ops/integration/tests/api.test.ts` — hardware-independent API round-trips:
@@ -132,8 +135,9 @@ Unknown `/__sim/*` routes answer 404.
   `destructiveAllowed` (simulator-only by default).
 - `ops/integration/tests/ui.test.ts` — desktop 1280×800, 1024×768, compact
   390×844 and landscape 844×390 smoke/overflow/console checks, octave ±/help,
-  focus sync, presets/FX picker, knob/mixer hold after 2.2 s and stale-poll
-  injection (`page.route` serves a pre-mutation `/api/state` snapshot once),
+  focus sync, presets/FX picker, knob/mixer hold after 2.2 s with a no-polling
+  assertion (no `/api/state`, `/api/lp/state`, `/api/mpk/state` or sequencer
+  polling requests during idle time),
   piano-roll drag paint/erase + velocity/gate + octave + undo/redo + clear deck
   on a temp scene (desktop + compact), snapshots/setlist/health overlays,
   compact More pages, conditional MPK/Launchpad device pages and the backup
@@ -172,11 +176,11 @@ Covered without hardware:
   routes, favorites, snapshots/ZS3, setlist, backup/restore, recovery, health,
   version, sequencer, Launchpad/MPK mirrors);
 - browser rendering, layout/overflow, console-error freedom, focus sync,
-  presets/FX pickers, knob/mixer stale-poll guards, piano-roll pointer drag
-  paint/erase + metadata/tails/undo/redo/clear, overlays/pages and the
-  desktop/compact capability matrix;
-- simulator fault injection for stale `/api/state` ordering and optional fake
-  device injection.
+  presets/FX pickers, knob/mixer hold with push updates (no idle polling),
+  piano-roll pointer drag paint/erase + metadata/tails/undo/redo/clear,
+  overlays/pages and the desktop/compact capability matrix;
+- simulator fault injection for stale response ordering, push event simulation
+  and optional fake device injection.
 
 **Not covered** (use the live hardware checklist on the box): physical MIDI
 keys/pads/knob ADC and velocity curves, Launchpad LED SysEx timing/visuals,

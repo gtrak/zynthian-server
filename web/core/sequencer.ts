@@ -1438,11 +1438,17 @@ export const applySeqState = (
   state: SeqState,
   decks: ReadonlyArray<Deck>,
 ): SeqModel => {
+  const incomingRev = state.rev ?? 0
+  // An HTTP action reply and a WebSocket push can race; snapshots carry a
+  // monotonic revision so an older one never reverts newer notes/transport.
+  if (incomingRev > 0 && (seq.stateRev ?? 0) > incomingRev) return seq
+  const stateRev = incomingRev > (seq.stateRev ?? 0) ? incomingRev : (seq.stateRev ?? 0)
   const lanes = lanesFromState(seq, state, decks)
   return {
     ...seq,
     loaded: true,
     phrase: state.phrase,
+    stateRev,
     error: null,
     tempo: state.tempo,
     bpb: state.bpb,
@@ -1466,6 +1472,9 @@ export const applySeqPlayhead = (
   atMs = 0,
   rttMs = 0,
 ): SeqModel => {
+  // A playhead snapshot computed before a newer seq state must not revert
+  // transport state (start/stop) or yank the clock backward.
+  if ((playhead.rev ?? 0) > 0 && (playhead.rev ?? 0) < (seq.stateRev ?? 0)) return seq
   const playSteps = playhead.decks.map((d) => ({ chan: d.chan, step: d.playStep }))
   const wasPlaying = seq.playing
   const tempo =

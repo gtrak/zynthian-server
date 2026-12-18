@@ -173,6 +173,17 @@ bash ops/check.sh                # health report
   starts the bridge before the Zynthian UI, and restarts the UI. `--revert` restores
   `zynseq.py.orig`, removes the drop-in, disables the bridge and starts the UI with the
   local library. A backup of the original `zynseq.py` is kept as `zynseq.py.orig`.
+  * **Bridge-only upgrade without losing the live sequence:** `libzynseq` state is
+    in-memory. Save the old bridge's `getState` blob first; briefly `SIGSTOP` the
+    Zynthian Python UI process while restarting `zynthian-bridge` (stopping the bridge
+    alone does not stop `zynthian.service`), restore the blob with `setState`, then call
+    `enableChannel(chan, true)` for every live deck channel (`setState` does not restore
+    the channel-enable table, so newly inserted phrases would otherwise get `repeat=0`
+    and ignore play state), reconnect the `zynseq` JACK ports (`zynseq:output` →
+    `ZynMidiRouter:step_in`, `ZynMidiRouter:step_out` → `zynseq:input`, metronome →
+    `zynmixer_bus:input_01a/b`) if the graph lost them, and resume the UI. Alternatively
+    run the full `upsert-zynseq-shim.sh` maintenance restart and restore from the UI's
+    snapshot.
 * **`upsert-zynthian-xrun-guard.sh`** — idempotently patches the box's `cb_jack_xrun`
   callback (bounded logging under XRUN bursts) and adds the ZynAddSubFX pty drain;
   `--revert` restores both files, `--restart` applies with the safe warm restart order.

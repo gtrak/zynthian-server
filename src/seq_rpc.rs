@@ -40,6 +40,14 @@ const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// `getPattern()` / `getPatternAt()` answer this when the slot is empty.
 pub const PATTERN_NONE: u32 = u32::MAX;
 
+/// Monotonic revision assigned to each engine-state/playhead snapshot.  Used
+/// by push clients to discard snapshots older than an action reply.
+static SNAPSHOT_REV: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_snapshot_rev() -> u64 {
+    SNAPSHOT_REV.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 /// Why a bridge call failed.  Mapped onto HTTP status codes by the routes:
 /// `Unavailable` -> 503 (the engine host is down), `Rpc` -> 502 (the bridge
 /// answered a domain error or a bad frame).
@@ -151,8 +159,45 @@ impl SeqRpc {
 
     /// `getState` -> the engine's state JSON (`patns` holds pattern events).
     pub async fn get_state(&self) -> Result<Value, SeqError> {
-        let reply = self.call("getState", json!([])).await?;
-        state_from_reply(&reply)
+        self.get_state_rev().await.map(|(state, _)| state)
+    }
+
+    /// `getState` plus the snapshot revision assigned under the RPC lock so
+    /// concurrent views are ordered by when they read engine state.
+    pub async fn get_state_rev(&self) -> Result<(Value, u64), SeqError> {
+        let _serial = self.lock.lock().await;
+        let rev = next_snapshot_rev();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let socket = self.socket.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            call_blocking(&socket, id, "getState", json!([]))
+        })
+        .await
+        .map_err(|e| SeqError::Rpc(format!("rpc worker failed: {e}")))??;
+        Ok((state_from_reply(&reply)?, rev))
+    }
+
+    /// Ordered batch that begins with `getState`, returning the shared
+    /// snapshot revision assigned under the RPC lock.
+    pub async fn call_batch_rev(
+        &self,
+        calls: &[(&str, Value)],
+    ) -> Result<(Vec<SeqReply>, u64), SeqError> {
+        if calls.is_empty() {
+            return Ok((Vec::new(), next_snapshot_rev()));
+        }
+        let _serial = self.lock.lock().await;
+        let rev = next_snapshot_rev();
+        let base = self.next_id.fetch_add(calls.len() as u64, Ordering::Relaxed) + 1;
+        let socket = self.socket.clone();
+        let owned: Vec<(String, Value)> = calls
+            .iter()
+            .map(|(func, args)| ((*func).to_string(), args.clone()))
+            .collect();
+        let replies = tokio::task::spawn_blocking(move || batch_blocking(&socket, base, &owned))
+            .await
+            .map_err(|e| SeqError::Rpc(format!("rpc worker failed: {e}")))??;
+        Ok((replies, rev))
     }
 
     pub async fn get_tempo(&self) -> Result<f64, SeqError> {

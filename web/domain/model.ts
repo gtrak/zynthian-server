@@ -520,6 +520,8 @@ export type SeqDeckState = typeof SeqDeckState.Type
 
 export const SeqState = Schema.Struct({
   ok: Schema.Boolean,
+  /** Monotonic snapshot revision (stale pushes are ignored). */
+  rev: Schema.optional(Schema.Number),
   scene: Schema.Int,
   phrase: Schema.Int,
   tempo: Schema.Number,
@@ -543,6 +545,7 @@ export type SeqPlayheadDeck = typeof SeqPlayheadDeck.Type
 
 export const SeqPlayhead = Schema.Struct({
   ok: Schema.Boolean,
+  rev: Schema.optional(Schema.Number),
   beat: Schema.Int,
   playing: Schema.Boolean,
   playingSequences: Schema.Int,
@@ -906,6 +909,8 @@ export const SeqModel = Schema.Struct({
   playSteps: Schema.Array(SeqPlayStep),
   /** Client-side smooth transport clock anchored from fractional playhead polls. */
   clock: SeqClock,
+  /** Highest seq snapshot revision applied (orders pushes vs action replies). */
+  stateRev: Schema.Number,
   notePrefs: Schema.Array(SeqNotePref),
   pending: Schema.Int,
   scenes: Schema.Array(SeqSceneSummary),
@@ -947,6 +952,7 @@ export const EMPTY_SEQ: SeqModel = {
   rollDrag: null,
   playSteps: [],
   clock: EMPTY_SEQ_CLOCK,
+  stateRev: 0,
   notePrefs: [],
   pending: 0,
   scenes: [],

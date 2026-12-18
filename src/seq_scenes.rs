@@ -60,6 +60,10 @@ pub const MAX_ARRANGEMENT_REPEATS: u8 = 32;
 /// scene metadata writes and arrangement writes never clobber each other.
 static SEQ_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub(crate) fn metadata_path() -> PathBuf {
+    seq_file_path()
+}
+
 fn seq_file_path() -> PathBuf {
     match std::env::var("WEBUI_SEQ_FILE") {
         Ok(path) if !path.trim().is_empty() => PathBuf::from(path.trim()),
@@ -462,12 +466,12 @@ fn mutation_reply(
 /// `GET /api/seq/scene/{index}`: the same `SeqStateView` shape as
 /// `/api/seq/state`, computed for `index`.
 pub async fn scene_state(rpc: &SeqRpc, index: u8) -> Result<Value, SeqApiError> {
-    let engine_state = rpc.get_state().await?;
+    let (engine_state, rev) = rpc.get_state_rev().await?;
     let count = phrase_count(&engine_state);
     if usize::from(index) >= count {
         return Err(scene_out_of_range(usize::from(index), count));
     }
-    let view = seq_api::state_view_for_phrase_from_state(rpc, index, &engine_state)
+    let view = seq_api::state_view_for_phrase_from_state(rpc, index, &engine_state, rev)
         .await
         .map_err(SeqApiError::Seq)?;
     to_value(&view).map_err(SeqApiError::Seq)

@@ -283,6 +283,7 @@ export const RawSeqDeck = Schema.Struct({
 export type RawSeqDeck = typeof RawSeqDeck.Type
 export const RawSeqState = Schema.Struct({
   ok: Opt(Schema.Boolean),
+  rev: Opt(Schema.Number),
   error: Opt(Null(Schema.String)),
   scene: Opt(Schema.Number),
   phrase: Opt(Schema.Number),
@@ -305,6 +306,7 @@ export const RawSeqPlayheadDeck = Schema.Struct({
 })
 export const RawSeqPlayhead = Schema.Struct({
   ok: Opt(Schema.Boolean),
+  rev: Opt(Schema.Number),
   error: Opt(Null(Schema.String)),
   beat: Opt(Schema.Number),
   playing: Opt(Schema.Boolean),
@@ -834,6 +836,7 @@ export const normalizeSeqDeck = (raw: RawSeqDeck): SeqDeckState => ({
 
 export const normalizeSeqState = (raw: RawSeqState): SeqState => ({
   ok: raw.ok !== false,
+  rev: typeof raw.rev === "number" && Number.isFinite(raw.rev) ? Math.max(0, Math.round(raw.rev)) : 0,
   scene: Math.round(raw.scene ?? 0),
   phrase: Math.round(raw.phrase ?? 0),
   tempo: typeof raw.tempo === "number" && Number.isFinite(raw.tempo) ? raw.tempo : 120,
@@ -866,6 +869,7 @@ export const normalizeSeqPlayhead = (raw: RawSeqPlayhead): SeqPlayhead => {
   const spbRaw = finiteNumberOr(raw.steps_per_beat ?? raw.stepsPerBeat, 4)
   return {
     ok: raw.ok !== false,
+    rev: typeof raw.rev === "number" && Number.isFinite(raw.rev) ? Math.max(0, Math.round(raw.rev)) : 0,
     beat: Math.max(0, Math.round(raw.beat ?? 0)),
     playing: raw.playing === true,
     playingSequences: Math.max(0, Math.round(raw.playing_sequences ?? 0)),

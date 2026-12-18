@@ -332,6 +332,10 @@ export const AppMessage = UiSchema.TaggedEnum({
   UpdatedSeqRecordCountIn: { value: Schema.String },
   UpdatedSeqRecordQuantize: { value: Schema.String },
   SeqRecordFetched: { status: SeqRecordStatus },
+  SeqRecordPushed: { status: SeqRecordStatus },
+  SeqScenesPushed: {},
+  SeqWatchSynced: { phrase: Schema.Int },
+  EventsReconnected: {},
   SeqRecordStarted: { status: SeqRecordStatus, atMs: Schema.optional(Schema.Number) },
   SeqRecordStopped: {
     status: SeqRecordStatus,

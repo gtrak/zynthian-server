@@ -521,6 +521,7 @@ describe("server normalization", () => {
     const ph = normalizeSeqPlayhead({ ok: true, playing: true, step: 5, decks: [{ chan: 3, play_state: 1, play_step: 5 }] })
     expect(ph).toEqual({
       ok: true,
+      rev: 0,
       beat: 0,
       playing: true,
       playingSequences: 0,

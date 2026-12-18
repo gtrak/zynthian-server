@@ -490,6 +490,8 @@ struct JackMidiEvent {
 }
 
 type JackProcessCallback = extern "C" fn(c_uint, *mut c_void) -> c_int;
+type JackPortRegistrationCallback = extern "C" fn(c_uint, c_int, *mut c_void);
+type JackPortConnectCallback = extern "C" fn(c_uint, c_uint, c_int, *mut c_void);
 
 const JACK_DEFAULT_MIDI_TYPE: &str = "8 bit raw midi";
 const JACK_DEFAULT_AUDIO_TYPE: &str = "32 bit float mono audio";
@@ -519,6 +521,16 @@ unsafe extern "C" {
     fn jack_set_process_callback(
         client: *mut JackClient,
         callback: JackProcessCallback,
+        arg: *mut c_void,
+    ) -> c_int;
+    fn jack_set_port_registration_callback(
+        client: *mut JackClient,
+        callback: JackPortRegistrationCallback,
+        arg: *mut c_void,
+    ) -> c_int;
+    fn jack_set_port_connect_callback(
+        client: *mut JackClient,
+        callback: JackPortConnectCallback,
         arg: *mut c_void,
     ) -> c_int;
     fn jack_port_register(
@@ -607,6 +619,12 @@ struct Shared {
     record_synth: std::sync::atomic::AtomicBool,
     record_q: ArrayQueue<MidiPacket>,
     record_dropped: std::sync::atomic::AtomicU32,
+    /// eventfd signaled by the RT callback when an audio block is queued.
+    audio_event: c_int,
+    /// eventfd signaled by the RT callback when a MIDI tap is queued.
+    tap_event: c_int,
+    /// Notified by JACK when ports are registered/unregistered or connected.
+    port_changes: tokio::sync::Notify,
 }
 
 unsafe impl Sync for Shared {}
@@ -697,6 +715,16 @@ impl JackBridge {
         let audio_l = reg_audio("audio_l")?;
         let audio_r = reg_audio("audio_r")?;
 
+        let audio_event = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if audio_event < 0 {
+            return Err("eventfd(audio) failed".into());
+        }
+        let tap_event = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if tap_event < 0 {
+            unsafe { libc::close(audio_event) };
+            return Err("eventfd(tap) failed".into());
+        }
+
         let shared = Arc::new(Shared {
             midi_out,
             dev_out,
@@ -718,6 +746,9 @@ impl JackBridge {
             record_synth: std::sync::atomic::AtomicBool::new(true),
             record_q: ArrayQueue::new(2048),
             record_dropped: std::sync::atomic::AtomicU32::new(0),
+            audio_event,
+            tap_event,
+            port_changes: tokio::sync::Notify::new(),
         });
 
         let rc = unsafe {
@@ -729,6 +760,11 @@ impl JackBridge {
         };
         if rc != 0 {
             return Err("jack_set_process_callback failed".into());
+        }
+        let arg = Arc::as_ptr(&shared) as *mut c_void;
+        unsafe {
+            let _ = jack_set_port_registration_callback(client, port_registration_callback, arg);
+            let _ = jack_set_port_connect_callback(client, port_connect_callback, arg);
         }
         if unsafe { jack_activate(client) } != 0 {
             return Err("jack_activate failed".into());
@@ -860,6 +896,21 @@ impl JackBridge {
     /// Pop one captured audio block.
     pub fn poll_audio(&self) -> Option<AudioBlock> {
         self.shared.audio_q.pop()
+    }
+
+    /// Duplicate the audio eventfd for an `AsyncFd` waiter in the server task.
+    pub fn audio_event_dup(&self) -> Option<std::os::fd::OwnedFd> {
+        dup_fd(self.shared.audio_event)
+    }
+
+    /// Duplicate the MIDI-tap eventfd for an `AsyncFd` waiter.
+    pub fn tap_event_dup(&self) -> Option<std::os::fd::OwnedFd> {
+        dup_fd(self.shared.tap_event)
+    }
+
+    /// Resolves when JACK reports a port registration or connection change.
+    pub async fn port_change_notified(&self) {
+        self.shared.port_changes.notified().await;
     }
 
     /// Arm or disarm the RT MIDI record capture.  Disarming (and arming)
@@ -1097,6 +1148,46 @@ fn is_channel_midi(pkt: &MidiPacket) -> bool {
 
 /// Push a copy into the lock-free record queue; full means the async
 /// recorder fell behind, which is never a reason to block the RT thread.
+fn dup_fd(fd: c_int) -> Option<std::os::fd::OwnedFd> {
+    if fd < 0 {
+        return None;
+    }
+    let dup = unsafe { libc::dup(fd) };
+    if dup < 0 {
+        return None;
+    }
+    Some(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(dup) })
+}
+
+/// Wake the async eventfd waiter without blocking the realtime callback.
+unsafe fn signal_eventfd(fd: c_int) {
+    if fd >= 0 {
+        let one: u64 = 1;
+        let _ = unsafe { libc::write(fd, (&one as *const u64).cast(), 8) };
+    }
+}
+
+extern "C" fn port_registration_callback(_port: c_uint, _registered: c_int, arg: *mut c_void) {
+    if arg.is_null() {
+        return;
+    }
+    let shared = unsafe { &*(arg as *const Shared) };
+    shared.port_changes.notify_one();
+}
+
+extern "C" fn port_connect_callback(
+    _src: c_uint,
+    _dst: c_uint,
+    _connected: c_int,
+    arg: *mut c_void,
+) {
+    if arg.is_null() {
+        return;
+    }
+    let shared = unsafe { &*(arg as *const Shared) };
+    shared.port_changes.notify_one();
+}
+
 fn push_record(shared: &Shared, pkt: MidiPacket) {
     if shared.record_q.push(pkt).is_err() {
         shared
@@ -1185,7 +1276,9 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
             }
             // If the queue is full a slow consumer loses a block: better than
             // blocking the realtime thread.
-            let _ = shared.audio_q.push(blk);
+            if shared.audio_q.push(blk).is_ok() {
+                signal_eventfd(shared.audio_event);
+            }
         }
     }
 
@@ -1254,7 +1347,9 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
                                 rt_count += 1;
                             }
                         }
-                        let _ = shared.rx.push(TapEvent { dev: capture, pkt });
+                        if shared.rx.push(TapEvent { dev: capture, pkt }).is_ok() {
+                            signal_eventfd(shared.tap_event);
+                        }
                     }
                 }
             }

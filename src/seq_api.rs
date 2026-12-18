@@ -169,7 +169,7 @@ pub struct LengthReq {
 // ---------------------------------------------------------------------------
 // Views
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct SeqNoteView {
     pub step: u32,
     pub note: u8,
@@ -179,7 +179,7 @@ pub struct SeqNoteView {
     pub offset: f32,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct SeqDeckView {
     pub chan: u8,
     pub scene: u8,
@@ -196,9 +196,11 @@ pub struct SeqDeckView {
     pub notes: Vec<SeqNoteView>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct SeqStateView {
     pub ok: bool,
+    /// Monotonic snapshot revision (stale pushes are discarded client-side).
+    pub rev: u64,
     pub scene: u8,
     pub phrase: u8,
     pub tempo: f64,
@@ -211,7 +213,7 @@ pub struct SeqStateView {
     pub decks: Vec<SeqDeckView>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct SeqPlayDeckView {
     pub chan: u8,
     pub play_state: u8,
@@ -221,9 +223,11 @@ pub struct SeqPlayDeckView {
     pub position: f32,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct SeqPlayheadView {
     pub ok: bool,
+    /// Monotonic snapshot revision (matches SeqStateView ordering).
+    pub rev: u64,
     pub beat: u32,
     pub playing: bool,
     pub playing_sequences: u64,
@@ -589,6 +593,7 @@ async fn state_view_from_parts(
     playing_sequences: u64,
     ppqn: u32,
     position_replies: &[SeqReply],
+    rev: u64,
 ) -> Result<SeqStateView, SeqError> {
     let mut decks = Vec::with_capacity(channels.len());
     let mut missing: Vec<(usize, u32, u32)> = Vec::new();
@@ -698,6 +703,7 @@ async fn state_view_from_parts(
         .unwrap_or(0);
     Ok(SeqStateView {
         ok: true,
+        rev,
         scene: SEQ_SCENE,
         phrase,
         tempo,
@@ -768,7 +774,7 @@ pub async fn state_view_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<SeqStateV
     let mut calls: Vec<(&str, Value)> = Vec::with_capacity(6 + channels.len());
     calls.push(("getState", json!([])));
     state_view_global_calls(&mut calls, &channels, phrase);
-    let replies = rpc.call_batch(&calls).await?;
+    let (replies, rev) = rpc.call_batch_rev(&calls).await?;
     let reply = |i: usize, what: &str| -> Result<&SeqReply, SeqError> {
         replies
             .get(i)
@@ -792,6 +798,7 @@ pub async fn state_view_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<SeqStateV
         playing_sequences,
         ppqn,
         &replies[6..],
+        rev,
     )
     .await
 }
@@ -802,6 +809,7 @@ pub(crate) async fn state_view_for_phrase_from_state(
     rpc: &SeqRpc,
     phrase: u8,
     engine_state: &Value,
+    rev: u64,
 ) -> Result<SeqStateView, SeqError> {
     let channels = deck_channels();
     let mut calls: Vec<(&str, Value)> = Vec::with_capacity(5 + channels.len());
@@ -829,6 +837,7 @@ pub(crate) async fn state_view_for_phrase_from_state(
         playing_sequences,
         ppqn,
         &replies[5..],
+        rev,
     )
     .await
 }
@@ -870,6 +879,7 @@ pub async fn playhead(rpc: &SeqRpc) -> Result<Value, SeqApiError> {
 /// scalars travel in one ordered batch (plus one batched clock lookup for the
 /// attached patterns) instead of ~30 separate socket round trips.
 pub async fn playhead_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<Value, SeqApiError> {
+    let rev = crate::seq_rpc::next_snapshot_rev();
     let channels = deck_channels();
     let probe_tracks = phrase != SEQ_PHRASE;
     let mut calls: Vec<(&str, Value)> = Vec::with_capacity(6 + channels.len() * 3);
@@ -1000,6 +1010,7 @@ pub async fn playhead_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<Value, SeqA
     let steps_per_beat = playing_spb.unwrap_or(fallback_spb);
     let view = SeqPlayheadView {
         ok: true,
+        rev,
         beat,
         playing,
         playing_sequences,

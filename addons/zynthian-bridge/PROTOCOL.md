@@ -41,6 +41,21 @@ response := {"id": <same>, "ok": true,  "result": <scalar|array|null>, "blobs": 
   part is accepted where C wants an integer; anything else is an error rather
   than a silent truncation.  Out-of-range integers (`u8` > 255, ...) are
   rejected with `ok:false`.
+* After a successful `subscribe` request, that connection switches to push
+  mode: the server sends unsolicited frames (same 4-byte length prefix) with no
+  request id:
+
+```json
+{"event":"change","rev":17}
+{"event":"playhead","rev":17}
+```
+
+`change` is emitted (coalesced over a short window) after any mutating RPC and
+after the 10 ms state-change pump drains engine play-state words. `playhead` is
+emitted at ~8 Hz while the transport is running and at least one subscriber is
+connected. A newly subscribed connection immediately receives a `change` frame
+with `initial:true` so it can resync. The server ignores additional requests on
+a subscribed connection and stops sending when the client closes.
 
 ## Argument mapping
 
@@ -87,6 +102,10 @@ result for `getPatternSelectionKeys`).
 ## Functions
 
 `ping` -> `result: "pong"`.  Health check for ops and tests.
+
+`subscribe` -> `result: true`, then this connection receives push frames (see
+*Framing* above).  Connections are independent: one subscribed client never
+consumes another client's state-change queue or push stream.
 
 The remaining functions mirror `libzynseq`'s C API one to one (names are the C
 names).  The set is the complete surface the native UI reaches through
@@ -397,6 +416,20 @@ where `lane` is 0..31 for a sequence or 32 (`PHRASE_CHANNEL`) for the phrase
 launcher, and `state` carries the play state in its low byte, the play mode in
 bits 8..15.
 
+### Push subscriptions (`subscribe`)
+
+Besides the per-connection change-word queue, clients can subscribe for
+unsolicited JSON frames. Mutating RPCs (everything except `get*`/`is*`
+queries, `ping`, `init`, `freeState`, `convertPattern`, `convertToJson`,
+`selectPattern`, `updateJackPosition`, `print_mimalloc_stats` and `subscribe`)
+mark the server dirty; the notifier coalesces a burst into one `change` frame
+with a monotonically increasing `rev`. The pump also marks a change whenever
+it drains non-empty state-change words. While at least one client is
+subscribed and `getPlayingSequences() > 0`, the pump emits a `playhead` frame
+every ~120 ms. The web client uses these events to push state/playhead updates
+to browsers without polling; the native Python shim continues to use the
+request/response API unchanged.
+
 ## Errors
 
 `{"id": <id>, "ok": false, "err": "<message>"}`.  Malformed JSON or a bad
@@ -414,4 +447,5 @@ error; only a bad frame length or an I/O error closes it.
   against the daemon, and compares the results.
 * Rust unit tests (`server.rs` / `ffi.rs`) cover dispatch coverage, the
   missing-function domain errors, the pattern-buffer guard, framing, the
-  `StepEvent` layout and the state-change fan-out.
+  `StepEvent` layout, the state-change fan-out and the mutation classifier /
+  coalesced push notifier.

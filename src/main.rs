@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,7 +17,9 @@ use topcoat::{
 
 mod auth;
 mod backup_api;
+mod events;
 mod favorites_api;
+mod file_watch;
 mod health_api;
 mod jack;
 mod launchpad;
@@ -24,6 +27,7 @@ mod midi;
 mod mpk;
 mod seq_api;
 mod seq_arrangement;
+mod seq_events;
 mod seq_record;
 mod seq_rpc;
 mod seq_scenes;
@@ -67,6 +71,8 @@ pub struct AppState {
     pub arrangement: Arc<seq_arrangement::ArrangementHandle>,
     pub audio_tx: tokio::sync::broadcast::Sender<Arc<jack::AudioBlock>>,
     pub audio_listeners: AtomicUsize,
+    /// Wakes the audio drain task when a monitor listener connects.
+    pub audio_notify: tokio::sync::Notify,
     pub tap_tx: tokio::sync::broadcast::Sender<jack::TapEvent>,
     pub routes: std::sync::Mutex<Vec<RouteRule>>,
     /// Serializes setlist file read-modify-write cycles; never held across a
@@ -267,6 +273,7 @@ impl AppState {
     fn listener_added(&self) {
         self.audio_listeners.fetch_add(1, Ordering::SeqCst);
         self.bridge.set_audio_wanted(true);
+        self.audio_notify.notify_one();
     }
     fn listener_removed(&self) {
         let prev = self.audio_listeners.fetch_sub(1, Ordering::SeqCst);
@@ -339,6 +346,7 @@ async fn main() {
         arrangement,
         audio_tx: audio_tx.clone(),
         audio_listeners: AtomicUsize::new(0),
+        audio_notify: tokio::sync::Notify::new(),
         tap_tx: tap_tx.clone(),
         routes: std::sync::Mutex::new(initial_routes),
         setlist: tokio::sync::Mutex::new(()),
@@ -348,14 +356,32 @@ async fn main() {
     // setlist loads reuse `setlist_api` without a circular ownership cycle.
     state.lp.attach(&state);
     seq_record::spawn(state.clone());
+    seq_events::spawn(state.seq.clone());
 
-    // Pump captured audio from the RT queue into the broadcast channel.
+    // Native state file -> push snapshot (and graph maintenance) on change.
+    // The ctrldev driver replaces state.json atomically; inotify catches it
+    // without polling.  JACK port registration/connection callbacks share the
+    // same wake path.
+    let (state_dirty_tx, mut state_dirty_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    {
+        let tx = state_dirty_tx.clone();
+        file_watch::spawn_inotify(std::path::PathBuf::from(ZSTATE_FILE), move || {
+            let _ = tx.send(());
+        });
+    }
+    file_watch::spawn_inotify(seq_scenes::metadata_path(), || {
+        events::publish(serde_json::json!({"type": "scenes"}));
+    });
+    file_watch::spawn_inotify(setlist_api::setlist_path(), || {
+        events::publish(serde_json::json!({"type": "setlist"}));
+    });
+    file_watch::spawn_inotify_dir(std::path::PathBuf::from("/zynthian/zynthian-my-data/snapshots"), || {
+        events::publish(serde_json::json!({"type": "setlist"}));
+    });
     tokio::spawn({
-        let bridge = bridge.clone();
-        let tx = audio_tx.clone();
         let state = state.clone();
+        let bridge = bridge.clone();
         async move {
-            let mut taps_check = tokio::time::interval(std::time::Duration::from_secs(2));
             // nudge the driver once it has had time to come up (restores decks)
             let _ = tokio::spawn({
                 let bridge = bridge.clone();
@@ -368,32 +394,72 @@ async fn main() {
                     }
                 }
             });
+            let mut last_state: Option<String> = None;
             loop {
-                // Keep the master-bus taps alive across zynthian restarts.
-                // Idle without a monitor only needs a coarse poll; active
-                // monitoring keeps the 1 ms drain cadence.
-                let listen_ms = if state.audio_listeners.load(Ordering::Relaxed) > 0 {
-                    1
-                } else {
-                    10
-                };
+                let mut graph_changed = false;
                 tokio::select! {
-                    _ = taps_check.tick() => {
-                        bridge.ensure_audio_taps();
-                        let z = read_zynthian_state_arc();
-                        if let Some(zmip) = z.get("zmip").and_then(|v| v.as_u64()) {
-                            midi::ensure_router_slot(&bridge, zmip as u32);
+                    incoming = state_dirty_rx.recv() => {
+                        if incoming.is_none() {
+                            break;
                         }
-                        if reconcile_routes_now(&state) {
-                            let s = state.clone();
-                            tokio::spawn(async move { reapply_device_routes(&s).await; });
-                        }
-                        continue;
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(listen_ms)) => {}
+                    _ = bridge.port_change_notified() => {
+                        graph_changed = true;
+                    }
                 }
-                // Drain everything the RT thread produced this tick so a
-                // scheduling hiccup never becomes a latency backlog.
+                // Coalesce a burst of atomic writes / port callbacks.
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                while state_dirty_rx.try_recv().is_ok() {}
+                if graph_changed {
+                    events::publish(serde_json::json!({"type": "graph"}));
+                }
+                bridge.ensure_audio_taps();
+                let payload = api_state_payload(&state);
+                if let Some(zmip) = payload
+                    .pointer("/zynthian/zmip")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    midi::ensure_router_slot(&bridge, zmip as u32);
+                }
+                if reconcile_routes_now(&state) {
+                    let s = state.clone();
+                    tokio::spawn(async move { reapply_device_routes(&s).await; });
+                }
+                let text = payload.to_string();
+                if last_state.as_deref() != Some(text.as_str()) {
+                    last_state = Some(text);
+                    events::publish(serde_json::json!({"type": "state", "state": payload}));
+                }
+            }
+        }
+    });
+
+    // Captured audio: the RT callback signals an eventfd; drain the lock-free
+    // queue into the broadcast channel with zero idle timer wakeups.
+    tokio::spawn({
+        let bridge = bridge.clone();
+        let tx = audio_tx.clone();
+        async move {
+            let Some(fd) = bridge.audio_event_dup() else {
+                return;
+            };
+            let afd = match async_eventfd(fd) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("audio eventfd wait failed: {e}");
+                    return;
+                }
+            };
+            loop {
+                let mut guard = match afd.readable().await {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 8];
+                let _ = unsafe {
+                    libc::read(guard.get_ref().as_raw_fd(), buf.as_mut_ptr().cast(), 8)
+                };
+                guard.clear_ready();
                 while let Some(block) = bridge.poll_audio() {
                     let _ = tx.send(Arc::new(block));
                 }
@@ -401,25 +467,36 @@ async fn main() {
         }
     });
 
-    // Hardware MIDI taps: broadcast to browsers (visual feedback) and apply
-    // our routing rules (device/region -> deck channel).
+    // Hardware MIDI taps: the RT callback signals an eventfd; broadcast to
+    // browsers (visual feedback) and feed the Launchpad/MPK tasks.
     tokio::spawn({
         let state = state.clone();
         let bridge = bridge.clone();
         async move {
+            let Some(fd) = bridge.tap_event_dup() else {
+                return;
+            };
+            let afd = match async_eventfd(fd) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("midi tap eventfd wait failed: {e}");
+                    return;
+                }
+            };
             loop {
-                let mut any = false;
+                let mut guard = match afd.readable().await {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 8];
+                let _ = unsafe {
+                    libc::read(guard.get_ref().as_raw_fd(), buf.as_mut_ptr().cast(), 8)
+                };
+                guard.clear_ready();
                 while let Some(ev) = bridge.poll_tap() {
-                    any = true;
                     let _ = state.tap_tx.send(ev);
                     state.lp.on_tap(ev);
                     state.mpk.on_tap(ev);
-                }
-                if !any {
-                    // RT routing is immediate; this queue only feeds UI/state
-                    // machines, so a 5 ms idle poll is ample and avoids 1 kHz
-                    // timer wakeups on the box.
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
             }
         }
@@ -434,22 +511,42 @@ async fn main() {
             let mut last_try = std::time::Instant::now() - std::time::Duration::from_secs(120);
             // Zynthian's own session restore also runs after a UI start; wait
             // until the UI has stayed empty for a while before we step in.
+            // Event-driven: waits for a pushed state snapshot instead of
+            // polling the file; only a non-empty recovery wait uses a timer.
             let mut empty_since: Option<std::time::Instant> = None;
+            let mut bus = events::subscribe();
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 let z = read_zynthian_state_arc();
                 if d_count(&z) > 0 {
                     empty_since = None;
-                    continue;
+                } else if let Some(since) = empty_since {
+                    if since.elapsed() >= std::time::Duration::from_secs(12)
+                        && last_try.elapsed() > std::time::Duration::from_secs(30)
+                    {
+                        last_try = std::time::Instant::now();
+                        restore_decks_once(&state).await;
+                        empty_since = None;
+                    }
+                } else {
+                    empty_since = Some(std::time::Instant::now());
                 }
-                let since = *empty_since.get_or_insert_with(std::time::Instant::now);
-                if since.elapsed() < std::time::Duration::from_secs(12) {
-                    continue;
-                }
-                if last_try.elapsed() > std::time::Duration::from_secs(30) {
-                    last_try = std::time::Instant::now();
-                    restore_decks_once(&state).await;
-                    empty_since = None;
+                if empty_since.is_some() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                        ev = bus.recv() => match ev {
+                            Ok(value) if value.get("type").and_then(serde_json::Value::as_str) == Some("state") => {}
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(_) => break,
+                        },
+                    }
+                } else {
+                    match bus.recv().await {
+                        Ok(value) if value.get("type").and_then(serde_json::Value::as_str) == Some("state") => {}
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => break,
+                    }
                 }
             }
         }
@@ -775,6 +872,7 @@ async fn ws_audio(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
     upgrade.on_upgrade(move |mut socket| async move {
         let mut rx = state.audio_tx.subscribe();
         state.listener_added();
+        publish_api_state(&state);
         let mut buf: Vec<u8> = Vec::with_capacity(8 + jack::AUDIO_BLOCK * 4);
         loop {
             tokio::select! {
@@ -795,6 +893,7 @@ async fn ws_audio(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
             }
         }
         state.listener_removed();
+        publish_api_state(&state);
     })
 }
 
@@ -815,6 +914,77 @@ fn release_tracked_notes(bridge: &Arc<jack::JackBridge>, notes: &mut midi::Activ
     for msg in notes.drain_release() {
         bridge.send_synth(&msg);
     }
+}
+
+// Push channel for the SPA: state/LP/MPK/seq/playhead/record/arrangement
+// events plus per-connection sequence phrase watches.
+#[route(GET "/ws/events")]
+async fn ws_events(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    upgrade.on_upgrade(move |mut socket| async move {
+        let mut rx = events::subscribe();
+        let mut watches: Vec<u8> = Vec::new();
+        // Initial snapshots cover changes between bootstrap and this socket.
+        let initial = [
+            serde_json::json!({"type": "state", "state": api_state_payload(&state)}),
+            serde_json::json!({"type": "lp", "state": state.lp.view()}),
+            serde_json::json!({"type": "mpk", "state": state.mpk.view()}),
+            serde_json::json!({"type": "scenes"}),
+            serde_json::json!({
+                "type": "arrangement",
+                "view": serde_json::to_value(state.arrangement.view()).unwrap_or(serde_json::Value::Null),
+            }),
+        ];
+        for msg in initial {
+            if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                return;
+            }
+        }
+        if let Ok(status) = state.record.get() {
+            let msg = serde_json::json!({"type": "record", "status": status});
+            if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(value) => {
+                        if socket.send(Message::Text(value.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                incoming = socket.recv() => match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if value.get("type").and_then(serde_json::Value::as_str) == Some("watch") {
+                                if let Some(phrase) = value
+                                    .get("phrase")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|n| u8::try_from(n).ok())
+                                {
+                                    if !watches.contains(&phrase) {
+                                        watches.push(phrase);
+                                        events::add_watch(phrase);
+                                        events::request_seq_refresh();
+                                        events::request_playhead_refresh();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    _ => break,
+                },
+            }
+        }
+        for phrase in watches {
+            events::remove_watch(phrase);
+        }
+    })
 }
 
 #[route(GET "/ws/midi")]
@@ -1534,9 +1704,14 @@ async fn api_panic(cx: &Cx) -> Result<topcoat::router::content::Json<serde_json:
 // ---------------------------------------------------------------------------
 // State/inspection API
 
-#[route(GET "/api/state")]
-async fn api_state(cx: &Cx) -> Result<topcoat::router::content::Json<serde_json::Value>> {
-    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+#[allow(deprecated)]
+fn async_eventfd(
+    fd: std::os::fd::OwnedFd,
+) -> std::io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    tokio::io::unix::AsyncFd::new(fd)
+}
+
+fn api_state_payload(state: &Arc<AppState>) -> serde_json::Value {
     let devices = midi::devices(&state.bridge);
     let ports: Vec<String> = state
         .bridge
@@ -1544,13 +1719,28 @@ async fn api_state(cx: &Cx) -> Result<topcoat::router::content::Json<serde_json:
         .into_iter()
         .map(|p| p.name)
         .collect();
-    Ok(topcoat::router::content::Json(serde_json::json!({
+    serde_json::json!({
         "midi_slot": midi::current_slot(&state.bridge),
         "audio_listeners": state.audio_listeners.load(Ordering::SeqCst),
         "devices": devices,
         "ports": ports,
         "zynthian": read_zynthian_state(),
-    })))
+    })
+}
+
+/// Broadcast the full `/api/state` snapshot to push clients (state watcher,
+/// JACK graph callbacks, monitor listener changes).
+fn publish_api_state(state: &Arc<AppState>) {
+    events::publish(serde_json::json!({
+        "type": "state",
+        "state": api_state_payload(state),
+    }));
+}
+
+#[route(GET "/api/state")]
+async fn api_state(cx: &Cx) -> Result<topcoat::router::content::Json<serde_json::Value>> {
+    let state: Arc<AppState> = context::<Arc<AppState>>(cx).clone();
+    Ok(topcoat::router::content::Json(api_state_payload(&state)))
 }
 
 // ---------------------------------------------------------------------------
