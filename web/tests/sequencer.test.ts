@@ -335,7 +335,7 @@ describe("drag piano roll pure core", () => {
     const stepToggle = seqToggle(seq, decks, 2, 1)
     expect(stepToggle.requests[0]).toMatchObject({ _tag: "NoteAdd", velocity: 127, duration: 8 })
     const invalid = { ...EMPTY_SEQ, rollVelocity: 0, rollDuration: 3 }
-    const paint = seqRollDragStart(invalid, decks, 2, 0, 60, 1)
+    const paint = seqPaintNote(invalid, decks, 2, 0, 60)
     expect(paint.requests[0]).toMatchObject({ _tag: "NoteAdd", velocity: 1, duration: 1 })
   })
 
@@ -353,11 +353,15 @@ describe("drag piano roll pure core", () => {
       requests: [],
     })
     const painted = seqRollDragStart(empty, decks, 2, 3, 62, 7)
-    expect(painted.requests).toEqual([
-      { _tag: "NoteAdd", phrase: 0, chan: 0, step: 3, note: 62, velocity: 110, duration: 4 },
-    ])
-    expect(painted.seq.pending).toBe(1)
-    expect(painted.seq.rollDrag).toEqual({ _tag: "Paint", deckId: 2, pointerId: 7 })
+    expect(painted.requests).toEqual([])
+    expect(painted.seq.pending).toBe(0)
+    expect(painted.seq.rollDrag).toEqual({
+      _tag: "Paint",
+      deckId: 2,
+      pointerId: 7,
+      base: [],
+      baseSelection: [],
+    })
     expect(seqLaneNotes(laneOr(painted.seq, decks, 0))).toEqual([
       { step: 3, note: 62, velocity: 110, duration: 4 },
     ])
@@ -377,7 +381,13 @@ describe("drag piano roll pure core", () => {
     const decks = decksOf(baseModel())
     const empty = { ...EMPTY_SEQ, rollVelocity: 110, rollDuration: 4 }
     const started = seqRollDragStart(empty, decks, 2, 3, 62, 7)
-    expect(started.seq.rollDrag).toEqual({ _tag: "Paint", deckId: 2, pointerId: 7 })
+    expect(started.seq.rollDrag).toEqual({
+      _tag: "Paint",
+      deckId: 2,
+      pointerId: 7,
+      base: [],
+      baseSelection: [],
+    })
 
     // Re-entering the same cell (or its own tail) is a no-op.
     const again = seqRollDragEnter(started.seq, decks, 2, 3, 62, 7)
@@ -389,10 +399,8 @@ describe("drag piano roll pure core", () => {
 
     // Another pitch in a covered step is still a distinct note.
     const next = seqRollDragEnter(started.seq, decks, 2, 4, 63, 7)
-    expect(next.requests).toEqual([
-      { _tag: "NoteAdd", phrase: 0, chan: 0, step: 4, note: 63, velocity: 110, duration: 4 },
-    ])
-    expect(next.seq.pending).toBe(started.seq.pending + 1)
+    expect(next.requests).toEqual([])
+    expect(next.seq.pending).toBe(started.seq.pending)
     expect(seqLaneNotes(laneOr(next.seq, decks, 0)).map((n) => [n.step, n.note])).toEqual([
       [3, 62],
       [4, 63],
@@ -405,15 +413,26 @@ describe("drag piano roll pure core", () => {
     expect(seqRollDragEnter(empty, decks, 2, 5, 64, 7).seq).toBe(empty)
   })
 
-  test("drag end clears only the matching pointer", () => {
+  test("drag end commits one atomic Notes batch for the painted stroke", () => {
     const decks = decksOf(baseModel())
     const started = seqRollDragStart(EMPTY_SEQ, decks, 2, 1, 60, 7)
     expect(seqRollDragEnd(started.seq, decks, 8)).toEqual({ seq: started.seq, requests: [] })
-    const ended = seqRollDragEnd(started.seq, decks, 7)
+    const extended = seqRollDragEnter(started.seq, decks, 2, 3, 62, 7)
+    const ended = seqRollDragEnd(extended.seq, decks, 7)
     expect(ended.seq.rollDrag).toBeNull()
-    expect(ended.seq.pending).toBe(started.seq.pending)
-    expect(ended.seq.lanes).toEqual(started.seq.lanes)
-    expect(ended.requests).toEqual([])
+    expect(ended.seq.pending).toBe(1)
+    expect(ended.seq.lanes).toEqual(extended.seq.lanes)
+    expect(ended.requests).toEqual([
+      {
+        _tag: "Notes",
+        phrase: 0,
+        chan: 0,
+        notes: [
+          { step: 1, note: 60, velocity: 100, duration: 1 },
+          { step: 3, note: 62, velocity: 100, duration: 1 },
+        ],
+      },
+    ])
   })
 
   test("plain click selects without deleting; erase drag removes touched notes atomically", () => {

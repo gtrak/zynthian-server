@@ -59,10 +59,12 @@ ghost notes, slides, colour groups or velocity lanes yet):
 ### Tools and gestures
 
 - **Draw** (default) — drag empty cells to paint with the `vel` / `gate`
-  defaults; a plain click/tap on an existing note (or its tail) **selects** it
-  without deleting; drag a note body to **translate** it (or the whole
-  selection when the note is part of one); drag a note's **right-edge handle**
-  to **resize** its length (and the rest of the selection by the same delta).
+  defaults; the stroke previews locally and commits as one atomic
+  `/api/seq/notes` batch on release. A plain click/tap on an existing note (or
+  its tail) **selects** it without deleting; drag a note body to **translate**
+  it (or the whole selection when the note is part of one); drag a note's
+  **right-edge handle** to **resize** its length (and the rest of the selection
+  by the same delta).
   **Right-click** a note erases it immediately; holding the right button and
   dragging across notes erases every note the pointer touches (previewed
   locally, committed as one atomic `/api/seq/notes` batch on release).
@@ -92,10 +94,10 @@ ghost notes, slides, colour groups or velocity lanes yet):
   way to erase a whole lane by accident.
 - **Nudge**: arrow keys move the selection one step / semitone; Ctrl+Up/Down
   transposes one octave. Moves clamp inside the lane length and MIDI 0–127.
-- Move and resize **preview locally** during the drag (no network chatter or
-  undo spam) and commit one atomic `/api/seq/notes` batch on release, so one
-  undo restores the whole drag. Pointer-cancel, window blur, view change or
-  scene change cancels the preview.
+- Paint, move, resize and erase all **preview locally** during the drag (no
+  per-cell network chatter or undo spam) and commit one atomic
+  `/api/seq/notes` batch on release, so one undo restores the whole gesture.
+  Pointer-cancel, window blur, view change or scene change cancels the preview.
 - Touch grids use `touch-action: none`; scroll from the key column or edges as
   before. On compact screens the roll tools collapse into one horizontally
   scrollable touch-sized strip so the grid keeps a usable height; the empty

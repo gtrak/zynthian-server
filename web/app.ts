@@ -266,7 +266,14 @@ export const AppNoDeps = Html.component({
     ]
     // Scene polling stops while a scene mutation/load or an edit is in flight
     // so a poll tick can never race the selected scene's removal/replacement.
-    if (!model.seq.scenesBusy && model.seq.pending === 0) {
+    // While playing, the cheap playhead poll carries transport/tempo updates;
+    // the full state poll resumes when the transport stops.
+    if (
+      !model.seq.scenesBusy &&
+      model.seq.pending === 0 &&
+      model.seq.rollDrag === null &&
+      !model.seq.playing
+    ) {
       subs.push(
         Subscription.make("poll-seq", model.seqScene, (scene) =>
           pollStream(Duration.millis(2000), seqPoll(scene)),

@@ -791,7 +791,7 @@ describe("sequencer UI transitions", () => {
 })
 
 describe("sequencer roll editor (issue 024)", () => {
-  test("roll drag start/enter queue note edits, stay idempotent and end on release/blur", () => {
+  test("roll drag start/enter preview a paint stroke locally and release commits one batch", () => {
     const base = baseModel()
     const m: AppModel = {
       ...base,
@@ -801,24 +801,17 @@ describe("sequencer roll editor (issue 024)", () => {
       m,
       AppMessage.SeqRollDragStart({ deckId: 2, step: 0, note: 60, pointerId: 5 }),
     )
-    expect(startCmds).toEqual([
-      {
-        _tag: "SeqEdit",
-        request: {
-          _tag: "NoteAdd",
-          phrase: 0,
-          chan: 0,
-          step: 0,
-          note: 60,
-          velocity: 110,
-          duration: 4,
-        },
-      },
-    ])
-    expect(started.seq.pending).toBe(1)
-    expect(started.seq.rollDrag).toEqual({ _tag: "Paint", deckId: 2, pointerId: 5 })
+    expect(startCmds).toEqual([])
+    expect(started.seq.pending).toBe(0)
+    expect(started.seq.rollDrag).toEqual({
+      _tag: "Paint",
+      deckId: 2,
+      pointerId: 5,
+      base: [],
+      baseSelection: [],
+    })
 
-    // Same cell, covered tail, wrong pointer or wrong deck: no request, no pending change.
+    // Same cell, covered tail, wrong pointer or wrong deck: no change.
     expect(
       step(started, AppMessage.SeqRollDragEnter({ deckId: 2, step: 0, note: 60, pointerId: 5 })),
     ).toEqual([started, []])
@@ -836,36 +829,43 @@ describe("sequencer roll editor (issue 024)", () => {
       started,
       AppMessage.SeqRollDragEnter({ deckId: 2, step: 4, note: 63, pointerId: 5 }),
     )
-    expect(extendCmds).toEqual([
-      {
-        _tag: "SeqEdit",
-        request: {
-          _tag: "NoteAdd",
-          phrase: 0,
-          chan: 0,
-          step: 4,
-          note: 63,
-          velocity: 110,
-          duration: 4,
-        },
-      },
+    expect(extendCmds).toEqual([])
+    expect(extended.seq.pending).toBe(0)
+    expect(extended.seq.lanes.flatMap((lane) => lane.meta ?? []).map((n) => [n.step, n.note])).toEqual([
+      [0, 60],
+      [4, 63],
     ])
-    expect(extended.seq.pending).toBe(2)
 
     // Starting a paint drag on a covered cell is a no-op (notes move/resize instead).
     expect(
       step(started, AppMessage.SeqRollDragStart({ deckId: 2, step: 2, note: 60, pointerId: 6 })),
     ).toEqual([started, []])
 
-    // Wrong pointer end keeps the drag; the matching pointer clears it.
-    expect(step(started, AppMessage.SeqRollDragEnd({ pointerId: 99 }))).toEqual([started, []])
-    const [ended, endCmds] = step(started, AppMessage.SeqRollDragEnd({ pointerId: 5 }))
+    // Wrong pointer end keeps the drag; the matching pointer commits one batch.
+    expect(step(extended, AppMessage.SeqRollDragEnd({ pointerId: 99 }))).toEqual([extended, []])
+    const [ended, endCmds] = step(extended, AppMessage.SeqRollDragEnd({ pointerId: 5 }))
     expect(ended.seq.rollDrag).toBeNull()
-    expect(endCmds).toEqual([])
+    expect(ended.seq.pending).toBe(1)
+    expect(endCmds).toEqual([
+      {
+        _tag: "SeqEdit",
+        request: {
+          _tag: "Notes",
+          phrase: 0,
+          chan: 0,
+          notes: [
+            { step: 0, note: 60, velocity: 110, duration: 4 },
+            { step: 4, note: 63, velocity: 110, duration: 4 },
+          ],
+        },
+      },
+    ])
 
-    // Window blur clears stale drag state.
+    // Window blur cancels the draft and restores the pre-paint lane.
     const [blurred, blurCmds] = step(started, AppMessage.WindowBlurred())
     expect(blurred.seq.rollDrag).toBeNull()
+    expect(blurred.seq.pending).toBe(0)
+    expect(blurred.seq.lanes.flatMap((lane) => lane.meta ?? [])).toEqual([])
     expect(blurCmds).toEqual([])
 
     // Drag start is ignored while scene mutations are in flight.

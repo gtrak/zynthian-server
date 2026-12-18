@@ -1236,7 +1236,10 @@ describe("roll editor controls and cells (issue 024)", () => {
     const base = rollModel()
     const dragging: AppModel = {
       ...base,
-      seq: { ...base.seq, rollDrag: { _tag: "Paint", deckId: 2, pointerId: 7 } },
+      seq: {
+        ...base.seq,
+        rollDrag: { _tag: "Paint", deckId: 2, pointerId: 7, base: [], baseSelection: [] },
+      },
     }
     const s = HtmlScene.start(
       recordHarness(dragging, (h, m) => seqNode(h, m), messages),

@@ -1096,14 +1096,14 @@ impl MpkInner {
     }
 
     fn refresh_state(&mut self) {
-        let z = crate::read_zynthian_state();
+        let z = crate::read_zynthian_state_arc();
         self.apply_state(&z);
     }
 
     fn refresh_devices(&mut self) -> bool {
         let all = midi::devices(&self.bridge);
         midi::ensure_device_wiring(&self.bridge, &all);
-        let z = crate::read_zynthian_state();
+        let z = crate::read_zynthian_state_arc();
         let detected = detect_mpk_devices(&all, &z);
         let changed = detected != self.devices;
         self.devices = detected;
@@ -1322,15 +1322,16 @@ impl MpkInner {
         Ok(EffectOutcome::Done(format!("balance {:.2}", balance)))
     }
 
-    async fn process_pending_effect(&mut self) {
+    async fn process_pending_effect(&mut self) -> bool {
         let Some(effect) = self.take_pending_effect() else {
-            return;
+            return false;
         };
         match self.execute_effect(effect).await {
             Ok(EffectOutcome::Done(message)) => self.last_action = Some(message),
             Ok(EffectOutcome::Ignored) => {}
             Err(_) => self.last_action = Some("command failed".to_string()),
         }
+        true
     }
 
     async fn run_api_effect(&mut self, effect: Effect) -> Result<(), String> {
@@ -1438,17 +1439,23 @@ impl MpkInner {
     async fn on_tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
         // At most one queued hardware effect per 100 ms tick.
-        self.process_pending_effect().await;
-        if self.ticks % 2 == 0 {
+        let mut dirty = self.process_pending_effect().await;
+        // The browser polls /api/mpk/state at 2 Hz; refreshing the state file
+        // and rebuilding the view at 2 Hz is enough (reads are mtime-cached).
+        if self.ticks % 5 == 0 {
             self.refresh_state();
+            dirty = true;
         }
         if self.ticks % 10 == 0 && self.refresh_devices() {
             self.publish_transform();
+            dirty = true;
         }
         if self.ticks % 20 == 0 && !self.devices.is_empty() {
             self.send_mpk_own();
         }
-        self.render_view();
+        if dirty {
+            self.render_view();
+        }
     }
 }
 

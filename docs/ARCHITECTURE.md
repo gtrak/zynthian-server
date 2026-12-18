@@ -186,7 +186,11 @@ uses a maintenance window) and provide a `--revert` path.
   armed deck's MIDI channel and writes them to `webui:midi_out` in the same cycle with the
   original timestamp. No HTTP, WebSocket, browser timer or Python process is in that path.
 * **Sequencer**: scheduling and timing are owned by the `zynseq` engine on the box; the
-  API only edits patterns and transport state. Playhead polling uses cheap scalar RPCs.
+  API only edits patterns and transport state. State/playhead polls batch their bridge
+  RPCs (state views derive deck pattern/play/shape data from one `getState` snapshot),
+  roll paint/move/resize/erase gestures commit one atomic `/api/seq/notes` batch on
+  release, and background loops share an mtime-cached Zynthian state file instead of
+  re-reading it per tick.
 * **MIDI routing**: hardware input taps are wired to `webui:midi_out` → a free
   `ZynMidiRouter:devN_in`; per-device rules can remap note ranges and channels in the
   realtime transform table.

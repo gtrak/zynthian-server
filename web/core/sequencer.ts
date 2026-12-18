@@ -515,6 +515,39 @@ export const seqToggleRoll = (
   }
 }
 
+interface PaintPreview {
+  readonly seq: SeqModel
+  readonly chan: number | null
+  readonly pitch: number
+  readonly velocity: number
+  readonly duration: number
+  readonly painted: boolean
+}
+
+/** Add one unpublished paint preview note when the cell is uncovered. */
+const paintPreview = (
+  seq: SeqModel,
+  decks: ReadonlyArray<Deck>,
+  deckId: number,
+  step: number,
+  note: number,
+): PaintPreview => {
+  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
+  const pitch = clampNote(note)
+  const defaults = rollDefaults(seq)
+  if (deck === null || !stepInRange(lane, step)) {
+    return { seq, chan: null, pitch, ...defaults, painted: false }
+  }
+  if (noteCovering(lane, step, pitch) !== null) {
+    return { seq, chan: null, pitch, ...defaults, painted: false }
+  }
+  const nextLane = withMeta(lane, [
+    ...seqLaneNotes(lane),
+    { step, note: pitch, velocity: defaults.velocity, duration: defaults.duration },
+  ])
+  return { seq: upsertLane(seq, nextLane), chan, pitch, ...defaults, painted: true }
+}
+
 /** Paint one note with the current roll defaults when the cell is uncovered. */
 export const seqPaintNote = (
   seq: SeqModel,
@@ -524,33 +557,27 @@ export const seqPaintNote = (
   note: number,
   phrase = 0,
 ): SeqTransition => {
-  const { deck, chan, lane } = laneForDeck(seq, decks, deckId)
-  const pitch = clampNote(note)
-  if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
-  if (noteCovering(lane, step, pitch) !== null) return { seq, requests: [] }
-  const defaults = rollDefaults(seq)
-  const nextLane = withMeta(lane, [
-    ...seqLaneNotes(lane),
-    { step, note: pitch, velocity: defaults.velocity, duration: defaults.duration },
-  ])
+  const painted = paintPreview(seq, decks, deckId, step, note)
+  if (!painted.painted || painted.chan === null) return { seq, requests: [] }
   return {
-    seq: addPending(upsertLane(seq, nextLane), 1),
+    seq: addPending(painted.seq, 1),
     requests: [
       {
         _tag: "NoteAdd",
         phrase,
-        chan,
+        chan: painted.chan,
         step,
-        note: pitch,
-        velocity: defaults.velocity,
-        duration: defaults.duration,
+        note: painted.pitch,
+        velocity: painted.velocity,
+        duration: painted.duration,
       },
     ],
   }
 }
 
 /** Start a roll paint gesture on an empty cell. Notes are moved/resized via
- * their own gestures; painting is idempotent on covered cells. */
+ * their own gestures; the stroke stays a local preview until pointer release,
+ * when the whole stroke commits as one atomic Notes batch. */
 export const seqRollDragStart = (
   seq: SeqModel,
   decks: ReadonlyArray<Deck>,
@@ -558,16 +585,18 @@ export const seqRollDragStart = (
   step: number,
   note: number,
   pointerId: number,
-  phrase = 0,
+  _phrase = 0,
 ): SeqTransition => {
   const { deck, lane } = laneForDeck(seq, decks, deckId)
   const pitch = clampNote(note)
   if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
   if (noteCovering(lane, step, pitch) !== null) return { seq, requests: [] }
-  const painted = seqPaintNote(seq, decks, deckId, step, pitch, phrase)
-  if (painted.requests.length === 0) return { seq, requests: [] }
-  const drag: SeqRollDrag = { _tag: "Paint", deckId, pointerId }
-  return { seq: { ...painted.seq, rollDrag: drag }, requests: painted.requests }
+  const base = seqLaneNotes(lane)
+  const baseSelection = seq.rollSelection
+  const painted = paintPreview(seq, decks, deckId, step, pitch)
+  if (!painted.painted) return { seq, requests: [] }
+  const drag: SeqRollDrag = { _tag: "Paint", deckId, pointerId, base, baseSelection }
+  return { seq: { ...painted.seq, rollDrag: drag }, requests: [] }
 }
 
 /** Pointer-cell move for an active paint drag; idempotent on covered cells. */
@@ -578,17 +607,15 @@ export const seqRollDragEnter = (
   step: number,
   note: number,
   pointerId: number,
-  phrase = 0,
+  _phrase = 0,
 ): SeqTransition => {
   const drag = seq.rollDrag
   if (drag === null || drag._tag !== "Paint" || drag.pointerId !== pointerId || drag.deckId !== deckId) {
     return { seq, requests: [] }
   }
-  const { deck, lane } = laneForDeck(seq, decks, deckId)
-  const pitch = clampNote(note)
-  if (deck === null || !stepInRange(lane, step)) return { seq, requests: [] }
-  if (noteCovering(lane, step, pitch) !== null) return { seq, requests: [] }
-  return seqPaintNote(seq, decks, deckId, step, pitch, phrase)
+  const painted = paintPreview(seq, decks, deckId, step, note)
+  if (!painted.painted) return { seq, requests: [] }
+  return { seq: painted.seq, requests: [] }
 }
 
 /** Start a right-click/Erase-tool drag: the touched note is removed from a
@@ -923,7 +950,7 @@ export const seqRollRangeEnter = (
   }
 }
 
-/** Finish the active drag: paint clears, move/resize commits one atomic batch,
+/** Finish the active drag: paint/move/resize/erase commit one atomic batch;
  * marquee/range resolves the selection. */
 export const seqRollDragEnd = (
   seq: SeqModel,
@@ -935,7 +962,6 @@ export const seqRollDragEnd = (
   if (drag === null || drag.pointerId !== pointerId) return { seq, requests: [] }
   switch (drag._tag) {
     case "Paint":
-      return { seq: { ...seq, rollDrag: null }, requests: [] }
     case "Move":
     case "Resize":
     case "Erase": {
@@ -975,7 +1001,7 @@ export const seqRollDragCancel = (
   const drag = seq.rollDrag
   if (drag === null) return seq
   if (pointerId !== undefined && drag.pointerId !== pointerId) return seq
-  if (drag._tag === "Move" || drag._tag === "Resize" || drag._tag === "Erase") {
+  if (drag._tag === "Paint" || drag._tag === "Move" || drag._tag === "Resize" || drag._tag === "Erase") {
     const { deck, lane } = laneForDeck(seq, decks, drag.deckId)
     const restored = deck === null ? seq : upsertLane(seq, withMeta(lane, drag.base))
     return { ...restored, rollDrag: null, rollSelection: drag.baseSelection }

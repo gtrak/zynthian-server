@@ -426,14 +426,15 @@ reference and the exact mapping/adaptations.
 
 - **Draw tool (default).** Pointer-down on an empty cell paints a note using
 the current velocity and gate defaults; dragging across further empty cells
-paints a run (idempotent, no duplicate/overlapping starts). A plain left
-click/tap on an existing note (or its tail) **selects** it without deleting.
-Dragging a note body **translates** it (or the current selection when the
-dragged note is in it); dragging a note's right-edge **resize handle** changes
-its length (and the rest of the selection by the same delta). Moves and resizes
-clamp to the lane and MIDI 0–127, preview locally while dragging, and commit
-one atomic `POST /api/seq/notes` batch on release so undo restores the whole
-drag.
+paints a run (idempotent, no duplicate/overlapping starts). The whole stroke
+is previewed locally and committed as one atomic `POST /api/seq/notes` batch on
+release (no per-cell request flood). A plain left click/tap on an existing note
+(or its tail) **selects** it without deleting. Dragging a note body
+**translates** it (or the current selection when the dragged note is in it);
+dragging a note's right-edge **resize handle** changes its length (and the rest
+of the selection by the same delta). Moves and resizes clamp to the lane and
+MIDI 0–127, preview locally while dragging, and commit one atomic
+`POST /api/seq/notes` batch on release so undo restores the whole drag.
 - **Erase / right-click.** Right-click a note erases it immediately; holding
 the right button and dragging across notes erases every note touched (local
 preview, one atomic batch on release). Right-click empty space deselects. The

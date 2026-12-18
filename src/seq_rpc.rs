@@ -152,12 +152,7 @@ impl SeqRpc {
     /// `getState` -> the engine's state JSON (`patns` holds pattern events).
     pub async fn get_state(&self) -> Result<Value, SeqError> {
         let reply = self.call("getState", json!([])).await?;
-        let bytes = reply
-            .blobs
-            .first()
-            .ok_or_else(|| SeqError::Rpc("getState: response carries no state blob".to_string()))?;
-        serde_json::from_slice(bytes)
-            .map_err(|e| SeqError::Rpc(format!("getState: malformed state JSON: {e}")))
+        state_from_reply(&reply)
     }
 
     pub async fn get_tempo(&self) -> Result<f64, SeqError> {
@@ -677,6 +672,17 @@ fn base64_decode(encoded: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// Decode the engine state JSON blob carried by a `getState` reply (also used
+/// when `getState` is combined with other calls in one batch).
+pub(crate) fn state_from_reply(reply: &SeqReply) -> Result<Value, SeqError> {
+    let bytes = reply
+        .blobs
+        .first()
+        .ok_or_else(|| SeqError::Rpc("getState: response carries no state blob".to_string()))?;
+    serde_json::from_slice(bytes)
+        .map_err(|e| SeqError::Rpc(format!("getState: malformed state JSON: {e}")))
 }
 
 pub(crate) fn expect_f64(value: &Value, what: &str) -> Result<f64, SeqError> {

@@ -812,12 +812,17 @@ export const SeqRollTimeRange = Schema.Struct({
 export type SeqRollTimeRange = typeof SeqRollTimeRange.Type
 
 /**
- * Active pointer gesture on the piano roll. Paint commits note-by-note;
- * move/resize preview the transform in the lane locally and commit one atomic
- * batch on release; marquee/range only resolve a selection on release.
+ * Active pointer gesture on the piano roll. Paint/move/resize/erase preview
+ * the change locally and commit one atomic batch on release; marquee/range
+ * only resolve a selection on release.
  */
 export const SeqRollDrag = UiSchema.TaggedEnum({
-  Paint: { deckId: Schema.Int, pointerId: Schema.Int },
+  Paint: {
+    deckId: Schema.Int,
+    pointerId: Schema.Int,
+    base: Schema.Array(SeqNote),
+    baseSelection: Schema.Array(SeqNoteRef),
+  },
   Move: {
     deckId: Schema.Int,
     pointerId: Schema.Int,

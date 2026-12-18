@@ -1,6 +1,7 @@
 use std::future::Future;
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use topcoat::{
     Result,
@@ -218,7 +219,7 @@ pub(crate) async fn reapply_device_routes(state: &Arc<AppState>) {
     if rules.is_empty() {
         return;
     }
-    let z = read_zynthian_state();
+    let z = read_zynthian_state_arc();
     let zdevs = z
         .get("devices")
         .and_then(|v| v.as_array())
@@ -306,7 +307,7 @@ async fn main() {
     bridge.set_rt_routes(rt_route_table(&initial_routes));
     // The driver echoes the request id back in state.json; after a restart the
     // counter must not reuse ids the stale file still carries.
-    let last_id = read_zynthian_state()
+    let last_id = read_zynthian_state_arc()
         .get("id")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
@@ -368,11 +369,18 @@ async fn main() {
                 }
             });
             loop {
-                // keep the master-bus taps alive across zynthian restarts
+                // Keep the master-bus taps alive across zynthian restarts.
+                // Idle without a monitor only needs a coarse poll; active
+                // monitoring keeps the 1 ms drain cadence.
+                let listen_ms = if state.audio_listeners.load(Ordering::Relaxed) > 0 {
+                    1
+                } else {
+                    10
+                };
                 tokio::select! {
                     _ = taps_check.tick() => {
                         bridge.ensure_audio_taps();
-                        let z = read_zynthian_state();
+                        let z = read_zynthian_state_arc();
                         if let Some(zmip) = z.get("zmip").and_then(|v| v.as_u64()) {
                             midi::ensure_router_slot(&bridge, zmip as u32);
                         }
@@ -382,17 +390,12 @@ async fn main() {
                         }
                         continue;
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(listen_ms)) => {}
                 }
                 // Drain everything the RT thread produced this tick so a
                 // scheduling hiccup never becomes a latency backlog.
-                let mut any = false;
                 while let Some(block) = bridge.poll_audio() {
-                    any = true;
                     let _ = tx.send(Arc::new(block));
-                }
-                if !any {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
             }
         }
@@ -413,7 +416,10 @@ async fn main() {
                     state.mpk.on_tap(ev);
                 }
                 if !any {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    // RT routing is immediate; this queue only feeds UI/state
+                    // machines, so a 5 ms idle poll is ample and avoids 1 kHz
+                    // timer wakeups on the box.
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
             }
         }
@@ -431,7 +437,7 @@ async fn main() {
             let mut empty_since: Option<std::time::Instant> = None;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                let z = read_zynthian_state();
+                let z = read_zynthian_state_arc();
                 if d_count(&z) > 0 {
                     empty_since = None;
                     continue;
@@ -463,7 +469,7 @@ async fn main() {
                     // Wait for a populated state snapshot before probing (a
                     // stale file after a webui-only restart still needs the
                     // tagged reply to prove the driver is alive).
-                    let z = read_zynthian_state();
+                    let z = read_zynthian_state_arc();
                     let has_devs = z
                         .get("devices")
                         .and_then(|d| d.as_array())
@@ -1106,11 +1112,56 @@ async fn ws_vnc(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
 pub(crate) const ZSTATE_FILE: &str = "/tmp/zynthian-webui/state.json";
 const DECKS_FILE: &str = "/zynthian/zynthian-my-data/webui-decks.json";
 
-pub(crate) fn read_zynthian_state() -> serde_json::Value {
-    match std::fs::read_to_string(ZSTATE_FILE) {
+struct ZStateCache {
+    key: Option<(u128, u64, u64)>,
+    value: Arc<serde_json::Value>,
+}
+
+static ZSTATE_CACHE: OnceLock<Mutex<ZStateCache>> = OnceLock::new();
+
+/// Cached parsed `/tmp/zynthian-webui/state.json`.  The driver replaces the
+/// file atomically, so `(mtime_ns, len, inode)` identifies a snapshot; polling
+/// loops (MPK, browser `/api/state`, deck/route readers) share one parse
+/// instead of re-reading and re-parsing the ~74 KB document each time.
+pub(crate) fn read_zynthian_state_arc() -> Arc<serde_json::Value> {
+    let cache = ZSTATE_CACHE.get_or_init(|| {
+        Mutex::new(ZStateCache {
+            key: None,
+            value: Arc::new(serde_json::Value::Null),
+        })
+    });
+    let meta = match std::fs::metadata(ZSTATE_FILE) {
+        Ok(meta) => meta,
+        Err(_) => return Arc::new(serde_json::Value::Null),
+    };
+    let key = (
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        meta.len(),
+        meta.ino(),
+    );
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.key == Some(key) {
+            return guard.value.clone();
+        }
+    }
+    let parsed = match std::fs::read_to_string(ZSTATE_FILE) {
         Ok(s) => serde_json::from_str(&s).unwrap_or(serde_json::Value::Null),
         Err(_) => serde_json::Value::Null,
-    }
+    };
+    let value = Arc::new(parsed);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.key = Some(key);
+    guard.value = value.clone();
+    value
+}
+
+pub(crate) fn read_zynthian_state() -> serde_json::Value {
+    read_zynthian_state_arc().as_ref().clone()
 }
 
 /// Send one command to the driver and wait for its id-tagged state reply.
@@ -1137,9 +1188,9 @@ pub(crate) async fn send_ctrl_wait(
     }
     for _ in 0..150 {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let z = read_zynthian_state();
+        let z = read_zynthian_state_arc();
         if z.get("id").and_then(|v| v.as_u64()) == Some(id) {
-            return z;
+            return z.as_ref().clone();
         }
     }
     serde_json::Value::Null
@@ -1258,12 +1309,12 @@ async fn restore_decks_once(state: &Arc<AppState>) {
     }
     // Baseline recovery snapshot so the next empty start recovers sound/mix
     // state too (only when the fallback left decks up).
-    if d_count(&read_zynthian_state()) > 0 {
+    if d_count(&read_zynthian_state_arc()) > 0 {
         if let Err(e) = snapshot_api::deck_recovery_save(state).await {
             println!("restore: could not save baseline recovery snapshot ({e})");
         }
     }
-    println!("restored {} deck(s)", d_count(&read_zynthian_state()));
+    println!("restored {} deck(s)", d_count(&read_zynthian_state_arc()));
 }
 
 /// MIDI channels that already have a (non-main) chain in the ctrldev state.
@@ -1305,7 +1356,7 @@ async fn api_cmd(
     let mut z = serde_json::Value::Null;
     for _ in 0..150 {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        z = read_zynthian_state();
+        z = read_zynthian_state_arc().as_ref().clone();
         if z.get("id").and_then(|v| v.as_u64()) == Some(id) {
             break;
         }

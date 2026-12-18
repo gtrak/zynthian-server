@@ -540,7 +540,7 @@ fn parse_decks(z: &Value) -> Vec<DeckInfo> {
 }
 
 fn read_decks() -> Vec<DeckInfo> {
-    parse_decks(&crate::read_zynthian_state())
+    parse_decks(&crate::read_zynthian_state_arc())
 }
 
 fn deck_sig(decks: &[DeckInfo]) -> Vec<(i64, Option<u8>, String)> {
@@ -1832,11 +1832,13 @@ impl LpInner {
         // unconditional sync_leds below repaints the setlist page from the
         // refreshed cache.
         self.refresh_setlist_cache();
-        self.send_lp_own();
-        // The Zynthian UI can restart (or a device can be replugged) and its
-        // built-in LPX driver resets the device to Live mode; re-assert
-        // Programmer mode and the whole LED surface resiliently.
-        self.send_programmer_mode(true);
+        if !self.devices.is_empty() {
+            self.send_lp_own();
+            // The Zynthian UI can restart (or a device can be replugged) and its
+            // built-in LPX driver resets the device to Live mode; re-assert
+            // Programmer mode and the whole LED surface resiliently.
+            self.send_programmer_mode(true);
+        }
         self.sync_leds();
     }
 
@@ -1852,48 +1854,119 @@ impl LpInner {
         if chans.is_empty() {
             return;
         }
-        let mut states: Vec<(u8, u8, u32)> = Vec::new();
+        let seq = self.seq.clone();
+        let mut calls: Vec<(&str, Value)> = Vec::with_capacity(chans.len() * 2 + 2);
         for &chan in &chans {
-            let play_state = match self
-                .seq
-                .get_play_state(seq_api::SEQ_SCENE, seq_api::SEQ_PHRASE, chan)
-                .await
+            calls.push((
+                "getPlayState",
+                json!([seq_api::SEQ_SCENE, seq_api::SEQ_PHRASE, chan]),
+            ));
+            calls.push((
+                "getSequencePlayPosition",
+                json!([seq_api::SEQ_SCENE, seq_api::SEQ_PHRASE, chan]),
+            ));
+        }
+        let mut cps_by_chan: Vec<(u8, u32)> = chans
+            .iter()
+            .map(|&chan| {
+                (
+                    chan,
+                    self.deck_engine(chan)
+                        .map(|e| e.clocks_per_step)
+                        .unwrap_or(0),
+                )
+            })
+            .collect();
+        let missing: Vec<u8> = cps_by_chan
+            .iter()
+            .filter(|(_, cps)| *cps == 0)
+            .map(|(chan, _)| *chan)
+            .collect();
+        for &chan in &missing {
+            calls.push((
+                "getPattern",
+                json!([
+                    seq_api::SEQ_SCENE,
+                    seq_api::SEQ_PHRASE,
+                    chan,
+                    seq_api::SEQ_TRACK,
+                    seq_api::SEQ_PATTERN_POSITION
+                ]),
+            ));
+        }
+        let replies = match seq.call_batch(&calls).await {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let mut states: Vec<(u8, u8, u32, u32)> = Vec::with_capacity(chans.len());
+        let mut patterns: Vec<(usize, u32)> = Vec::new();
+        for (index, &chan) in chans.iter().enumerate() {
+            let play_state = match replies
+                .get(index * 2)
+                .and_then(|r| u8::try_from(r.result.as_u64()?).ok())
             {
-                Ok(v) => v,
-                Err(_) => return,
+                Some(v) => v,
+                None => return,
             };
-            let position = match self
-                .seq
-                .get_sequence_play_position(seq_api::SEQ_SCENE, seq_api::SEQ_PHRASE, chan)
-                .await
+            let position = match replies.get(index * 2 + 1).and_then(|r| r.result.as_u64()) {
+                Some(v) => v.min(u64::from(u32::MAX)) as u32,
+                None => return,
+            };
+            states.push((chan, play_state, position, 0));
+        }
+        let missing_base = chans.len() * 2;
+        for (slot, &chan) in missing.iter().enumerate() {
+            let pattern_id = match replies
+                .get(missing_base + slot)
+                .and_then(|r| r.result.as_u64())
             {
-                Ok(v) => v,
-                Err(_) => return,
+                Some(v) => v.min(u64::from(u32::MAX)) as u32,
+                None => return,
             };
-            let mut cps = self
-                .deck_engine(chan)
-                .map(|e| e.clocks_per_step)
-                .unwrap_or(0);
-            if cps == 0 {
-                if let Ok(Some(pattern)) = self
-                    .seq
-                    .get_pattern(
-                        seq_api::SEQ_SCENE,
-                        seq_api::SEQ_PHRASE,
-                        chan,
-                        seq_api::SEQ_TRACK,
-                        seq_api::SEQ_PATTERN_POSITION,
-                    )
-                    .await
-                {
-                    if let Ok(v) = self.seq.get_clocks_per_step(pattern).await {
-                        cps = v;
+            if pattern_id != crate::seq_rpc::PATTERN_NONE {
+                if let Some(index) = chans.iter().position(|c| *c == chan) {
+                    patterns.push((index, pattern_id));
+                }
+            }
+        }
+        if !patterns.is_empty() {
+            let mut unique: Vec<u32> = Vec::new();
+            for &(_, pat) in &patterns {
+                if !unique.contains(&pat) {
+                    unique.push(pat);
+                }
+            }
+            let clock_calls: Vec<(&str, Value)> = unique
+                .iter()
+                .map(|&pat| ("getClocksPerStep", json!([pat])))
+                .collect();
+            if let Ok(clock_replies) = seq.call_batch(&clock_calls).await {
+                for (slot, &pat) in unique.iter().enumerate() {
+                    let cps = clock_replies
+                        .get(slot)
+                        .and_then(|r| r.result.as_u64())
+                        .map(|v| v.min(u64::from(u32::MAX)) as u32)
+                        .unwrap_or(0);
+                    for &(index, pat_idx) in &patterns {
+                        if pat_idx == pat {
+                            cps_by_chan[index].1 = cps;
+                        }
                     }
                 }
             }
-            let step = seq_api::clock_to_step(position, cps);
-            states.push((chan, play_state, step));
         }
+        for state in &mut states {
+            let cps = cps_by_chan
+                .iter()
+                .find(|(chan, _)| *chan == state.0)
+                .map(|(_, cps)| *cps)
+                .unwrap_or(0);
+            state.3 = seq_api::clock_to_step(state.2, cps);
+        }
+        let states: Vec<(u8, u8, u32)> = states
+            .into_iter()
+            .map(|(chan, play_state, _, step)| (chan, play_state, step))
+            .collect();
         // Keep the shape uniform: (chan, play_state, step)
         let playing = states.iter().any(|(_, st, _)| seq_api::play_state_is_playing(*st));
         let step = states
@@ -1920,7 +1993,13 @@ impl LpInner {
 
     async fn on_tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
-        let poll_every = if self.playing { 1 } else { 20 };
+        // With hardware attached keep the 10 Hz LED playhead; the browser
+        // mirror alone only needs a slower, still batched poll.
+        let poll_every = if self.playing {
+            if self.devices.is_empty() { 2 } else { 1 }
+        } else {
+            20
+        };
         if self.ticks % poll_every == 0 {
             self.poll_playhead().await;
         }

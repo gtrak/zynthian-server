@@ -820,6 +820,9 @@ pub struct RecordHandle {
     /// Serializes start/stop/cancel requests across engine awaits; the
     /// background task only ever takes `inner` for short sync sections.
     op_lock: tokio::sync::Mutex<()>,
+    /// Wakes the drain task when recording arms/disarms so it switches
+    /// between the 5 ms armed cadence and the 10 Hz idle cadence at once.
+    wake: tokio::sync::Notify,
 }
 
 impl RecordHandle {
@@ -832,6 +835,7 @@ impl RecordHandle {
                 take: None,
             }),
             op_lock: tokio::sync::Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -920,6 +924,7 @@ impl RecordHandle {
         }
         self.bridge
             .set_recording_mode(true, !config.client_capture);
+        self.wake.notify_one();
         self.get()
     }
 
@@ -931,6 +936,7 @@ impl RecordHandle {
                 let status = status_locked(&inner);
                 drop(inner);
                 self.bridge.set_recording(false);
+                self.wake.notify_one();
                 let mut reply = status_json(true, &status);
                 if let Some(obj) = reply.as_object_mut() {
                     obj.insert("recorded".into(), json!(0));
@@ -963,6 +969,7 @@ impl RecordHandle {
         };
         // Never leave the RT capture armed, even if finalization fails.
         self.bridge.set_recording(false);
+        self.wake.notify_one();
         let Some(take) = take else {
             return Ok(status_json(true, &status));
         };
@@ -998,6 +1005,7 @@ impl RecordHandle {
     async fn cancel(&self) -> Result<Value, SeqApiError> {
         let _op = self.op_lock.lock().await;
         self.bridge.set_recording(false);
+        self.wake.notify_one();
         let status = {
             let mut inner = self.lock();
             inner.take = None;
@@ -1101,16 +1109,22 @@ fn process_tap(state: &crate::AppState, ev: TapEvent, now: Instant) {
     }
 }
 
-/// Spawn the recorder's 5 ms queue/tap drain task.  Runs for the process
-/// lifetime; it only touches take state while recording is armed.
+/// Spawn the recorder queue/tap drain task.  Runs for the process lifetime;
+/// taps wake it immediately, while the idle poll backs off to 10 Hz so an
+/// unarmed recorder does not burn 200 timer wakeups/s on the box.
 pub fn spawn(state: Arc<crate::AppState>) {
     let mut taps = state.tap_tx.subscribe();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(DRAIN_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let armed = state.record.is_recording();
+            let wait = if armed {
+                DRAIN_INTERVAL
+            } else {
+                Duration::from_millis(100)
+            };
             tokio::select! {
-                _ = tick.tick() => {
+                _ = state.record.wake.notified() => {}
+                _ = tokio::time::sleep(wait) => {
                     drain_record_queue(&state.record, &state.bridge);
                 }
                 msg = taps.recv() => match msg {

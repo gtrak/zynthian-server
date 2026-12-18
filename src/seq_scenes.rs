@@ -467,7 +467,7 @@ pub async fn scene_state(rpc: &SeqRpc, index: u8) -> Result<Value, SeqApiError> 
     if usize::from(index) >= count {
         return Err(scene_out_of_range(usize::from(index), count));
     }
-    let view = seq_api::state_view_for_phrase(rpc, index)
+    let view = seq_api::state_view_for_phrase_from_state(rpc, index, &engine_state)
         .await
         .map_err(SeqApiError::Seq)?;
     to_value(&view).map_err(SeqApiError::Seq)

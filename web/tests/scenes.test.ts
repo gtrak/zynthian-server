@@ -543,7 +543,9 @@ describe("sequencer v2 update transitions", () => {
 
   test("poll-seq subscription is gated on no scene mutation/load and no pending edit", () => {
     const app = readFileSync(new URL("../app.ts", import.meta.url), "utf8")
-    expect(app).toContain("if (!model.seq.scenesBusy && model.seq.pending === 0)")
+    expect(app).toContain("!model.seq.scenesBusy &&")
+    expect(app).toContain("model.seq.rollDrag === null &&")
+    expect(app).toContain("!model.seq.playing")
     expect(app).toContain('Subscription.make("poll-seq", model.seqScene')
   })
 

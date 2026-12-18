@@ -19,7 +19,10 @@
 
 use topcoat::router::{StatusCode, content::Json};
 
-use crate::seq_rpc::{SeqError, SeqRpc, expect_bool, expect_f32, expect_u8, expect_u32};
+use crate::seq_rpc::{
+    PATTERN_NONE, SeqError, SeqReply, SeqRpc, expect_bool, expect_f32, expect_f64, expect_u8,
+    expect_u32, expect_u64, state_from_reply,
+};
 use serde_json::{Value, json};
 
 /// Layout constants (see module docs).
@@ -255,7 +258,7 @@ pub(crate) fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, SeqError
 
 /// Unique MIDI channels of the live Zynthian decks, in deck order.
 pub fn deck_channels() -> Vec<u8> {
-    let z = crate::read_zynthian_state();
+    let z = crate::read_zynthian_state_arc();
     let mut channels: Vec<u8> = Vec::new();
     let Some(chains) = z.get("chains").and_then(Value::as_array) else {
         return channels;
@@ -488,6 +491,33 @@ async fn pattern_shape(rpc: &SeqRpc, pattern: u32, ppqn: u32) -> Result<PatternS
     })
 }
 
+/// `Pattern::getClocksPerStep()` without a bridge round trip: `steps/beat`
+/// derives from `getState().patns[id].steps / beats`.
+fn clocks_per_step_for(ppqn: u32, steps_per_beat: u32) -> u32 {
+    if steps_per_beat == 0 || steps_per_beat > ppqn {
+        1
+    } else {
+        ppqn / steps_per_beat
+    }
+}
+
+/// Pattern shape from the engine state JSON when the pattern has events
+/// (libzynseq omits empty patterns from `patns`; those need a batched probe).
+fn state_pattern_shape(engine_state: &Value, pattern: u32, ppqn: u32) -> Option<PatternShape> {
+    let patn = engine_state.get("patns")?.get(pattern.to_string())?;
+    let beats = u32::try_from(patn.get("beats")?.as_u64()?).ok()?;
+    let steps = u32::try_from(patn.get("steps")?.as_u64()?).ok()?;
+    let raw_steps_per_beat = if beats > 0 { steps / beats } else { 0 };
+    let clocks_per_step = clocks_per_step_for(ppqn, raw_steps_per_beat);
+    let spb = steps_per_beat(ppqn, clocks_per_step);
+    Some(PatternShape {
+        beats,
+        steps: beats.saturating_mul(spb),
+        steps_per_beat: spb,
+        clocks_per_step,
+    })
+}
+
 pub(crate) fn clock_to_step(position: u32, clocks_per_step: u32) -> u32 {
     if clocks_per_step > 0 {
         position / clocks_per_step
@@ -543,46 +573,159 @@ fn pattern_notes(engine_state: &Value, pattern: u32) -> Vec<SeqNoteView> {
     notes
 }
 
-async fn deck_view(
+/// Build the full state view from one `getState` snapshot plus batched
+/// scalar replies.  Pattern id, play state, shape and notes come from the
+/// state JSON; only patterns absent from `patns` (empty lanes) are probed in
+/// one extra batch.  This replaces the previous 30+ per-deck RPCs, each of
+/// which opened its own socket under the bridge's global engine lock.
+async fn state_view_from_parts(
     rpc: &SeqRpc,
-    engine_state: &Value,
-    chan: u8,
-    ppqn: u32,
     phrase: u8,
-) -> Result<SeqDeckView, SeqError> {
-    let pattern = rpc
-        .get_pattern(SEQ_SCENE, phrase, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
-        .await?;
-    let play_state = rpc.get_play_state(SEQ_SCENE, phrase, chan).await?;
-    let position = rpc
-        .get_sequence_play_position(SEQ_SCENE, phrase, chan)
-        .await?;
-    let mut view = SeqDeckView {
-        chan,
+    channels: &[u8],
+    engine_state: &Value,
+    tempo: f64,
+    bpb: u8,
+    beat: u32,
+    playing_sequences: u64,
+    ppqn: u32,
+    position_replies: &[SeqReply],
+) -> Result<SeqStateView, SeqError> {
+    let mut decks = Vec::with_capacity(channels.len());
+    let mut missing: Vec<(usize, u32, u32)> = Vec::new();
+    for (index, &chan) in channels.iter().enumerate() {
+        let phrase_index = usize::from(phrase);
+        let play_state = sequence_json(engine_state, phrase_index, chan)
+            .and_then(|seq| seq.get("state"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(0);
+        let pattern = phrase_deck_pattern(engine_state, phrase_index, chan)
+            .filter(|&p| p != PATTERN_NONE);
+        let position = match position_replies.get(index) {
+            Some(reply) => expect_u32(&reply.result, "getSequencePlayPosition")?,
+            None => {
+                return Err(SeqError::Rpc(
+                    "getSequencePlayPosition: missing bridge reply".to_string(),
+                ));
+            }
+        };
+        let mut view = SeqDeckView {
+            chan,
+            scene: SEQ_SCENE,
+            phrase,
+            sequence: chan,
+            track: SEQ_TRACK,
+            pattern,
+            beats: 0,
+            steps: 0,
+            steps_per_beat: 0,
+            clocks_per_step: 0,
+            play_state,
+            play_step: 0,
+            notes: Vec::new(),
+        };
+        if let Some(pattern) = pattern {
+            view.notes = pattern_notes(engine_state, pattern);
+            if let Some(shape) = state_pattern_shape(engine_state, pattern, ppqn) {
+                view.beats = shape.beats;
+                view.steps = shape.steps;
+                view.steps_per_beat = shape.steps_per_beat;
+                view.clocks_per_step = shape.clocks_per_step;
+                view.play_step = clock_to_step(position, shape.clocks_per_step);
+            } else {
+                missing.push((index, pattern, position));
+            }
+        }
+        decks.push(view);
+    }
+    if !missing.is_empty() {
+        let mut unique: Vec<u32> = Vec::new();
+        for &(_, pattern, _) in &missing {
+            if !unique.contains(&pattern) {
+                unique.push(pattern);
+            }
+        }
+        let mut calls: Vec<(&str, Value)> = Vec::with_capacity(unique.len() * 2);
+        for &pattern in &unique {
+            calls.push(("getBeatsInPattern", json!([pattern])));
+            calls.push(("getClocksPerStep", json!([pattern])));
+        }
+        let replies = rpc.call_batch(&calls).await?;
+        let mut shapes: Vec<(u32, PatternShape)> = Vec::with_capacity(unique.len());
+        for (idx, &pattern) in unique.iter().enumerate() {
+            let beats = expect_u32(
+                &replies
+                    .get(idx * 2)
+                    .ok_or_else(|| SeqError::Rpc("getBeatsInPattern: missing bridge reply".into()))?
+                    .result,
+                "getBeatsInPattern",
+            )?;
+            let clocks_per_step = expect_u32(
+                &replies
+                    .get(idx * 2 + 1)
+                    .ok_or_else(|| SeqError::Rpc("getClocksPerStep: missing bridge reply".into()))?
+                    .result,
+                "getClocksPerStep",
+            )?;
+            let spb = steps_per_beat(ppqn, clocks_per_step);
+            shapes.push((
+                pattern,
+                PatternShape {
+                    beats,
+                    steps: beats.saturating_mul(spb),
+                    steps_per_beat: spb,
+                    clocks_per_step,
+                },
+            ));
+        }
+        for (index, pattern, position) in missing {
+            let Some(shape) = shapes.iter().find(|(p, _)| *p == pattern).map(|(_, s)| s) else {
+                continue;
+            };
+            let deck = &mut decks[index];
+            deck.beats = shape.beats;
+            deck.steps = shape.steps;
+            deck.steps_per_beat = shape.steps_per_beat;
+            deck.clocks_per_step = shape.clocks_per_step;
+            deck.play_step = clock_to_step(position, shape.clocks_per_step);
+        }
+    }
+    let playing = decks.iter().any(|d| play_state_is_playing(d.play_state));
+    let step = decks
+        .iter()
+        .find(|d| play_state_is_playing(d.play_state))
+        .map(|d| d.play_step)
+        .unwrap_or(0);
+    Ok(SeqStateView {
+        ok: true,
         scene: SEQ_SCENE,
         phrase,
-        sequence: chan,
-        track: SEQ_TRACK,
-        pattern,
-        beats: 0,
-        steps: 0,
-        steps_per_beat: 0,
-        clocks_per_step: 0,
-        play_state,
-        play_step: 0,
-        notes: Vec::new(),
-    };
-    let Some(pattern) = pattern else {
-        return Ok(view);
-    };
-    let shape = pattern_shape(rpc, pattern, ppqn).await?;
-    view.beats = shape.beats;
-    view.steps = shape.steps;
-    view.steps_per_beat = shape.steps_per_beat;
-    view.clocks_per_step = shape.clocks_per_step;
-    view.play_step = clock_to_step(position, shape.clocks_per_step);
-    view.notes = pattern_notes(engine_state, pattern);
-    Ok(view)
+        tempo,
+        bpb,
+        beat,
+        playing,
+        playing_sequences,
+        step,
+        decks,
+    })
+}
+
+fn state_view_global_calls(
+    calls: &mut Vec<(&'static str, Value)>,
+    channels: &[u8],
+    phrase: u8,
+) {
+    calls.push(("getTempo", json!([])));
+    calls.push(("getBpb", json!([])));
+    calls.push(("getBeat", json!([])));
+    calls.push(("getPlayingSequences", json!([])));
+    calls.push(("getPPQN", json!([])));
+    for &chan in channels {
+        calls.push((
+            "getSequencePlayPosition",
+            json!([SEQ_SCENE, phrase, chan]),
+        ));
+    }
 }
 
 /// Validate a non-default phrase index against the engine's phrase count.
@@ -621,36 +764,73 @@ pub async fn state_view(rpc: &SeqRpc) -> Result<SeqStateView, SeqError> {
 
 /// `SeqStateView` computed for one scene/phrase row.
 pub async fn state_view_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<SeqStateView, SeqError> {
-    let engine_state = rpc.get_state().await?;
-    let tempo = rpc.get_tempo().await?;
-    let bpb = rpc.get_bpb().await?;
-    let beat = rpc.get_beat().await?;
-    let playing_sequences = rpc.get_playing_sequences().await?;
-    let ppqn = rpc.get_ppqn().await?;
-
-    let mut decks = Vec::new();
-    for chan in deck_channels() {
-        decks.push(deck_view(rpc, &engine_state, chan, ppqn, phrase).await?);
-    }
-    let playing = decks.iter().any(|d| play_state_is_playing(d.play_state));
-    let step = decks
-        .iter()
-        .find(|d| play_state_is_playing(d.play_state))
-        .map(|d| d.play_step)
-        .unwrap_or(0);
-
-    Ok(SeqStateView {
-        ok: true,
-        scene: SEQ_SCENE,
+    let channels = deck_channels();
+    let mut calls: Vec<(&str, Value)> = Vec::with_capacity(6 + channels.len());
+    calls.push(("getState", json!([])));
+    state_view_global_calls(&mut calls, &channels, phrase);
+    let replies = rpc.call_batch(&calls).await?;
+    let reply = |i: usize, what: &str| -> Result<&SeqReply, SeqError> {
+        replies
+            .get(i)
+            .ok_or_else(|| SeqError::Rpc(format!("{what}: missing bridge reply")))
+    };
+    let engine_state = state_from_reply(reply(0, "getState")?)?;
+    let tempo = expect_f64(&reply(1, "getTempo")?.result, "getTempo")?;
+    let bpb = expect_u8(&reply(2, "getBpb")?.result, "getBpb")?;
+    let beat = expect_u32(&reply(3, "getBeat")?.result, "getBeat")?;
+    let playing_sequences =
+        expect_u64(&reply(4, "getPlayingSequences")?.result, "getPlayingSequences")?;
+    let ppqn = expect_u32(&reply(5, "getPPQN")?.result, "getPPQN")?;
+    state_view_from_parts(
+        rpc,
         phrase,
+        &channels,
+        &engine_state,
         tempo,
         bpb,
         beat,
-        playing,
         playing_sequences,
-        step,
-        decks,
-    })
+        ppqn,
+        &replies[6..],
+    )
+    .await
+}
+
+/// Same view when the caller already fetched `getState()` (e.g. scene index
+/// validation) — avoids generating the ~67 KB state JSON twice per poll.
+pub(crate) async fn state_view_for_phrase_from_state(
+    rpc: &SeqRpc,
+    phrase: u8,
+    engine_state: &Value,
+) -> Result<SeqStateView, SeqError> {
+    let channels = deck_channels();
+    let mut calls: Vec<(&str, Value)> = Vec::with_capacity(5 + channels.len());
+    state_view_global_calls(&mut calls, &channels, phrase);
+    let replies = rpc.call_batch(&calls).await?;
+    let reply = |i: usize, what: &str| -> Result<&SeqReply, SeqError> {
+        replies
+            .get(i)
+            .ok_or_else(|| SeqError::Rpc(format!("{what}: missing bridge reply")))
+    };
+    let tempo = expect_f64(&reply(0, "getTempo")?.result, "getTempo")?;
+    let bpb = expect_u8(&reply(1, "getBpb")?.result, "getBpb")?;
+    let beat = expect_u32(&reply(2, "getBeat")?.result, "getBeat")?;
+    let playing_sequences =
+        expect_u64(&reply(3, "getPlayingSequences")?.result, "getPlayingSequences")?;
+    let ppqn = expect_u32(&reply(4, "getPPQN")?.result, "getPPQN")?;
+    state_view_from_parts(
+        rpc,
+        phrase,
+        &channels,
+        engine_state,
+        tempo,
+        bpb,
+        beat,
+        playing_sequences,
+        ppqn,
+        &replies[5..],
+    )
+    .await
 }
 
 /// Parse the optional `?phrase=N` query for `/api/seq/playhead`.
@@ -686,41 +866,114 @@ pub async fn playhead(rpc: &SeqRpc) -> Result<Value, SeqApiError> {
     playhead_for_phrase(rpc, SEQ_PHRASE).await
 }
 
-/// Playhead poll for one scene/phrase row (`?phrase=N`).
+/// Playhead poll for one scene/phrase row (`?phrase=N`).  All per-deck
+/// scalars travel in one ordered batch (plus one batched clock lookup for the
+/// attached patterns) instead of ~30 separate socket round trips.
 pub async fn playhead_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<Value, SeqApiError> {
     let channels = deck_channels();
-    if phrase != SEQ_PHRASE {
+    let probe_tracks = phrase != SEQ_PHRASE;
+    let mut calls: Vec<(&str, Value)> = Vec::with_capacity(6 + channels.len() * 3);
+    if probe_tracks {
         // Cheap existence probe: every phrase created by libzynseq has track 0
         // on sequence 0, while a nonexistent phrase reports 0 tracks.
-        let probe = channels.first().copied().unwrap_or(0);
-        if rpc
-            .get_tracks_in_sequence(SEQ_SCENE, phrase, probe)
-            .await?
-            == 0
-        {
+        calls.push((
+            "getTracksInSequence",
+            json!([SEQ_SCENE, phrase, channels.first().copied().unwrap_or(0)]),
+        ));
+    }
+    calls.push(("getTempo", json!([])));
+    calls.push(("getBpb", json!([])));
+    calls.push(("getPPQN", json!([])));
+    calls.push(("getBeat", json!([])));
+    calls.push(("getPlayingSequences", json!([])));
+    for &chan in &channels {
+        calls.push(("getPlayState", json!([SEQ_SCENE, phrase, chan])));
+        calls.push((
+            "getSequencePlayPosition",
+            json!([SEQ_SCENE, phrase, chan]),
+        ));
+        calls.push((
+            "getPattern",
+            json!([SEQ_SCENE, phrase, chan, SEQ_TRACK, SEQ_PATTERN_POSITION]),
+        ));
+    }
+    let replies = rpc.call_batch(&calls).await?;
+    let reply = |i: usize, what: &str| -> Result<&SeqReply, SeqApiError> {
+        replies
+            .get(i)
+            .ok_or_else(|| SeqApiError::Seq(SeqError::Rpc(format!("{what}: missing bridge reply"))))
+    };
+    let mut idx = 0usize;
+    if probe_tracks {
+        if expect_u32(&reply(idx, "getTracksInSequence")?.result, "getTracksInSequence")? == 0 {
             return Err(bad_request(format!("phrase {phrase} does not exist")));
         }
+        idx += 1;
     }
-    let tempo = rpc.get_tempo().await?;
-    let bpb = rpc.get_bpb().await?;
-    let ppqn = rpc.get_ppqn().await?;
-    let beat = rpc.get_beat().await?;
-    let playing_sequences = rpc.get_playing_sequences().await?;
-    let mut decks = Vec::new();
+    let tempo = expect_f64(&reply(idx, "getTempo")?.result, "getTempo")?;
+    idx += 1;
+    let bpb = expect_u8(&reply(idx, "getBpb")?.result, "getBpb")?;
+    idx += 1;
+    let ppqn = expect_u32(&reply(idx, "getPPQN")?.result, "getPPQN")?;
+    idx += 1;
+    let beat = expect_u32(&reply(idx, "getBeat")?.result, "getBeat")?;
+    idx += 1;
+    let playing_sequences =
+        expect_u64(&reply(idx, "getPlayingSequences")?.result, "getPlayingSequences")?;
+    idx += 1;
+    let mut raw: Vec<(u8, u8, u32, Option<u32>)> = Vec::with_capacity(channels.len());
+    for &chan in &channels {
+        let play_state = expect_u8(&reply(idx, "getPlayState")?.result, "getPlayState")?;
+        idx += 1;
+        let position =
+            expect_u32(&reply(idx, "getSequencePlayPosition")?.result, "getSequencePlayPosition")?;
+        idx += 1;
+        let pattern_id = expect_u32(&reply(idx, "getPattern")?.result, "getPattern")?;
+        idx += 1;
+        raw.push((
+            chan,
+            play_state,
+            position,
+            (pattern_id != PATTERN_NONE).then_some(pattern_id),
+        ));
+    }
+    let mut unique_patterns: Vec<u32> = Vec::new();
+    for &(_, _, _, pattern) in &raw {
+        if let Some(pattern) = pattern {
+            if !unique_patterns.contains(&pattern) {
+                unique_patterns.push(pattern);
+            }
+        }
+    }
+    let mut clocks: Vec<(u32, u32)> = Vec::with_capacity(unique_patterns.len());
+    if !unique_patterns.is_empty() {
+        let clock_calls: Vec<(&str, Value)> = unique_patterns
+            .iter()
+            .map(|&pattern| ("getClocksPerStep", json!([pattern])))
+            .collect();
+        let clock_replies = rpc.call_batch(&clock_calls).await?;
+        for (i, &pattern) in unique_patterns.iter().enumerate() {
+            let cps = expect_u32(
+                &clock_replies
+                    .get(i)
+                    .ok_or_else(|| {
+                        SeqApiError::Seq(SeqError::Rpc(
+                            "getClocksPerStep: missing bridge reply".to_string(),
+                        ))
+                    })?
+                    .result,
+                "getClocksPerStep",
+            )?;
+            clocks.push((pattern, cps));
+        }
+    }
+    let mut decks = Vec::with_capacity(channels.len());
     let mut fallback_spb = 0u32;
     let mut playing_spb: Option<u32> = None;
-    for chan in channels {
-        let play_state = rpc.get_play_state(SEQ_SCENE, phrase, chan).await?;
-        let position = rpc
-            .get_sequence_play_position(SEQ_SCENE, phrase, chan)
-            .await?;
-        let pattern = rpc
-            .get_pattern(SEQ_SCENE, phrase, chan, SEQ_TRACK, SEQ_PATTERN_POSITION)
-            .await?;
-        let clocks_per_step = match pattern {
-            Some(pattern) => rpc.get_clocks_per_step(pattern).await?,
-            None => 0,
-        };
+    for (chan, play_state, position, pattern) in raw {
+        let clocks_per_step = pattern
+            .and_then(|pattern| clocks.iter().find(|(id, _)| *id == pattern).map(|(_, cps)| *cps))
+            .unwrap_or(0);
         let spb = steps_per_beat(ppqn, clocks_per_step);
         if fallback_spb == 0 {
             fallback_spb = spb;
@@ -797,11 +1050,14 @@ pub async fn transport_view(rpc: &SeqRpc, action: &str) -> Result<SeqStateView, 
         "start" => start(rpc, &channels).await?,
         "stop" => stop(rpc, &channels).await?,
         "toggle" => {
+            let state_calls: Vec<(&str, Value)> = channels
+                .iter()
+                .map(|&chan| ("getPlayState", json!([SEQ_SCENE, SEQ_PHRASE, chan])))
+                .collect();
+            let replies = rpc.call_batch(&state_calls).await?;
             let mut any_playing = false;
-            for &chan in &channels {
-                if play_state_is_playing(
-                    rpc.get_play_state(SEQ_SCENE, SEQ_PHRASE, chan).await?,
-                ) {
+            for reply in &replies {
+                if play_state_is_playing(expect_u8(&reply.result, "getPlayState")?) {
                     any_playing = true;
                     break;
                 }
@@ -822,28 +1078,52 @@ pub async fn transport_view(rpc: &SeqRpc, action: &str) -> Result<SeqStateView, 
 }
 
 async fn start(rpc: &SeqRpc, channels: &[u8]) -> Result<(), SeqError> {
+    let mut calls: Vec<(&str, Value)> = Vec::with_capacity(channels.len() * 2 + 1);
     for &chan in channels {
-        rpc.set_sequence_play_position(SEQ_SCENE, SEQ_PHRASE, chan, 0)
-            .await?;
+        calls.push((
+            "setSequencePlayPosition",
+            json!([SEQ_SCENE, SEQ_PHRASE, chan, 0]),
+        ));
         // setPlayState(PLAYING) also requests the engine's own transport
         // client, so the lanes are already playing when the transport starts.
-        rpc.set_play_state(SEQ_SCENE, SEQ_PHRASE, chan, SEQ_PLAYING)
-            .await?;
+        calls.push((
+            "setPlayState",
+            json!([SEQ_SCENE, SEQ_PHRASE, chan, SEQ_PLAYING]),
+        ));
     }
-    rpc.transport_start(TRANSPORT_CLIENT_WEBUI).await?;
+    calls.push((
+        "transportStart",
+        json!([TRANSPORT_CLIENT_WEBUI]),
+    ));
+    rpc.call_batch(&calls).await?;
     Ok(())
 }
 
 async fn stop(rpc: &SeqRpc, channels: &[u8]) -> Result<(), SeqError> {
-    for &chan in channels {
-        if play_state_is_playing(rpc.get_play_state(SEQ_SCENE, SEQ_PHRASE, chan).await?) {
-            rpc.set_play_state(SEQ_SCENE, SEQ_PHRASE, chan, SEQ_STOPPED)
-                .await?;
+    let state_calls: Vec<(&str, Value)> = channels
+        .iter()
+        .map(|&chan| ("getPlayState", json!([SEQ_SCENE, SEQ_PHRASE, chan])))
+        .collect();
+    let states = rpc.call_batch(&state_calls).await?;
+    let mut calls: Vec<(&str, Value)> = Vec::with_capacity(channels.len() + 1);
+    for (i, &chan) in channels.iter().enumerate() {
+        let state = states
+            .get(i)
+            .ok_or_else(|| SeqError::Rpc("getPlayState: missing bridge reply".to_string()))?;
+        if play_state_is_playing(expect_u8(&state.result, "getPlayState")?) {
+            calls.push((
+                "setPlayState",
+                json!([SEQ_SCENE, SEQ_PHRASE, chan, SEQ_STOPPED]),
+            ));
         }
     }
     // Only our own client id: the engine releases TRANSPORT_CLIENT_ZYNSEQ
     // itself once it sees no playing sequences at the next bar boundary.
-    rpc.transport_stop(TRANSPORT_CLIENT_WEBUI).await?;
+    calls.push((
+        "transportStop",
+        json!([TRANSPORT_CLIENT_WEBUI]),
+    ));
+    rpc.call_batch(&calls).await?;
     Ok(())
 }
 
