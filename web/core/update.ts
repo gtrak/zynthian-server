@@ -157,7 +157,7 @@ import {
   setlistStepNotice,
   setlistZs3Choice,
 } from "./setlist.js"
-import { encodeDevFollow, parseRollDurationInput, parseRollVelocityInput } from "./prefs.js"
+import { clampRollZoom, encodeDevFollow, parseRollDurationInput, parseRollVelocityInput } from "./prefs.js"
 
 type UpdateResult = readonly [AppModel, ReadonlyArray<CoreCmd>]
 
@@ -2611,6 +2611,19 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       return [
         { ...model, seq: { ...model.seq, rollDuration: value } },
         [makePref("seqRollDuration", String(value))],
+      ]
+    }
+
+    case "ClickedSeqRollZoom": {
+      const seq0 =
+        model.seq.rollDrag === null ? model.seq : seqRollDragCancel(model.seq, decksOf(model))
+      const next = clampRollZoom(seq0.rollZoom + msg.delta)
+      if (next === seq0.rollZoom) {
+        return seq0 === model.seq ? noCmd(model) : noCmd({ ...model, seq: seq0 })
+      }
+      return [
+        { ...model, seq: { ...seq0, rollZoom: next } },
+        [makePref("seqRollZoom", String(next))],
       ]
     }
 

@@ -459,9 +459,13 @@ which defaults a paint would use). Resize handles expose
 `data-resize-step`/`data-resize-note`.
 - **Pitch window.** `− oct` / `+ oct` shift the persisted `octave` preference
 (shared with the Play keyboard), moving the visible pitch window low–high
-range (e.g. `C2–C5`, shown in `#seq-roll-range`). The same controls are present
-on desktop and compact layouts and wrap without horizontal overflow; the grid
-itself stays scrollable.
+range (e.g. `C2–C5`, shown in `#seq-roll-range`).
+- **Horizontal zoom.** `− zoom` / `+ zoom` change the step column width over
+50%–200% (persisted as `seqRollZoom`, readout in `#seq-roll-zoom`, and also
+`PageDown` / `PageUp` while the Roll view is active). Zooming only changes the
+horizontal step scale; the grid scrolls inside its own scroller. The same
+controls are present on desktop and compact layouts and wrap without
+horizontal overflow.
 
 ### Sequencer recording
 

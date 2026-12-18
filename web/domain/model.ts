@@ -63,6 +63,7 @@ export const PrefKey = Schema.Literals([
   "monitorSink",
   "seqRollVelocity",
   "seqRollDuration",
+  "seqRollZoom",
 ])
 export type PrefKey = typeof PrefKey.Type
 
@@ -802,6 +803,8 @@ export const SeqModel = Schema.Struct({
   rollVelocity: Schema.Int,
   /** Duration in steps applied to newly painted roll notes (1/2/4/8/16). */
   rollDuration: Schema.Number,
+  /** Horizontal roll zoom level index (see SEQ_ROLL_ZOOMS in core/prefs). */
+  rollZoom: Schema.Int,
   /** Active roll tool: draw paints on empty cells, select drags a marquee. */
   rollTool: SeqRollTool,
   /** Selected notes in the focused lane (by start key). */
@@ -846,6 +849,7 @@ export const EMPTY_SEQ: SeqModel = {
   lanes: [],
   rollVelocity: 100,
   rollDuration: 1,
+  rollZoom: 3,
   rollTool: "draw",
   rollSelection: [],
   rollTimeRange: null,
@@ -1272,6 +1276,7 @@ export const InitialProps = Schema.Struct({
   seqView: SeqView,
   seqRollVelocity: Schema.Int,
   seqRollDuration: Schema.Number,
+  seqRollZoom: Schema.Int,
   followFocus: Schema.Boolean,
   devFollow: Schema.Array(Schema.Int),
   monitorMode: MonitorMode,
@@ -1293,6 +1298,7 @@ export const DEFAULT_PROPS: InitialProps = {
   seqView: "steps",
   seqRollVelocity: 100,
   seqRollDuration: 1,
+  seqRollZoom: 3,
   followFocus: false,
   devFollow: [],
   monitorMode: "auto",
@@ -1356,6 +1362,7 @@ export const EMPTY_MODEL = (props: InitialProps): AppModel => ({
     ...EMPTY_SEQ,
     rollVelocity: props.seqRollVelocity,
     rollDuration: props.seqRollDuration,
+    rollZoom: props.seqRollZoom,
   },
   seqScene: 0,
   seqSceneDialog: { _tag: "None" },

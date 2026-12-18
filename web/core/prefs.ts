@@ -15,6 +15,29 @@ import { DEFAULT_NOTE_DURATION, DEFAULT_NOTE_VELOCITY, clamp } from "./pitch.js"
 /** Gate lengths offered for new roll notes (in steps). */
 export const SEQ_ROLL_DURATIONS: ReadonlyArray<number> = [1, 2, 4, 8, 16]
 
+/** Horizontal roll zoom multipliers (index stored in prefs). */
+export const SEQ_ROLL_ZOOMS: ReadonlyArray<number> = [0.5, 0.67, 0.8, 1, 1.25, 1.5, 2]
+export const DEFAULT_SEQ_ROLL_ZOOM = 3
+
+export const clampRollZoom = (v: number): number =>
+  Number.isFinite(v) ? clamp(Math.round(v), 0, SEQ_ROLL_ZOOMS.length - 1) : DEFAULT_SEQ_ROLL_ZOOM
+
+export const parseSeqRollZoomPref = (raw: string | null): number => {
+  if (raw === null || raw.trim() === "") return DEFAULT_SEQ_ROLL_ZOOM
+  const n = Number(raw)
+  return Number.isInteger(n) ? clampRollZoom(n) : DEFAULT_SEQ_ROLL_ZOOM
+}
+
+export const seqRollZoomFactor = (zoom: number): number =>
+  SEQ_ROLL_ZOOMS[clampRollZoom(zoom)] ?? 1
+
+export const seqRollZoomPercent = (zoom: number): string =>
+  `${Math.round(seqRollZoomFactor(zoom) * 100)}%`
+
+/** Step column width in px at the given zoom index and layout density. */
+export const seqRollStepPx = (zoom: number, compact: boolean): number =>
+  Math.max(12, Math.round((compact ? 40 : 30) * seqRollZoomFactor(zoom)))
+
 export const clampRollVelocity = (v: number): number =>
   Number.isFinite(v) ? clamp(Math.round(v), 1, 127) : DEFAULT_NOTE_VELOCITY
 
@@ -133,6 +156,7 @@ export const readInitialProps = (
     seqView: parseSeqView(storage.getItem("seqView")),
     seqRollVelocity: parseSeqRollVelocityPref(storage.getItem("seqRollVelocity")),
     seqRollDuration: parseSeqRollDurationPref(storage.getItem("seqRollDuration")),
+    seqRollZoom: parseSeqRollZoomPref(storage.getItem("seqRollZoom")),
     followFocus: storage.getItem("followFocus") === "1",
     devFollow: parseDevFollow(storage.getItem("devFollow")),
     monitorMode: parseMonitorMode(storage.getItem("monitorMode")),

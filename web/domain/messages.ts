@@ -233,6 +233,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   ClickedSeqRollTool: { tool: Schema.Literals(["draw", "select"]) },
   UpdatedSeqRollVelocity: { value: Schema.String },
   UpdatedSeqRollDuration: { value: Schema.Int },
+  ClickedSeqRollZoom: { delta: Schema.Int },
   SeqRollDragStart: { deckId: Schema.Int, step: Schema.Int, note: Schema.Int, pointerId: Schema.Int },
   SeqRollMoveStart: { deckId: Schema.Int, step: Schema.Int, note: Schema.Int, pointerId: Schema.Int },
   SeqRollResizeStart: { deckId: Schema.Int, step: Schema.Int, note: Schema.Int, pointerId: Schema.Int },

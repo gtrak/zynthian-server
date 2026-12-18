@@ -237,6 +237,7 @@ describe("preferences", () => {
       ["seqView", "roll"],
       ["seqRollVelocity", "110"],
       ["seqRollDuration", "4"],
+      ["seqRollZoom", "5"],
       ["rackPage", "Env"],
       ["followFocus", "1"],
       ["monitorMode", "balanced"],
@@ -266,6 +267,7 @@ describe("preferences", () => {
       seqView: "roll",
       seqRollVelocity: 110,
       seqRollDuration: 4,
+      seqRollZoom: 5,
       followFocus: true,
       devFollow: [4],
       monitorMode: "balanced",
@@ -287,6 +289,28 @@ describe("preferences", () => {
     expect(defaults.hash).toBe("#/seq")
     expect(defaults.seqRollVelocity).toBe(100)
     expect(defaults.seqRollDuration).toBe(1)
+    expect(defaults.seqRollZoom).toBe(3)
+  })
+  test("stored roll zoom preferences sanitize out-of-range and invalid values", () => {
+    const zoom = (raw: string | null) =>
+      readInitialProps(
+        { getItem: (k) => (k === "seqRollZoom" ? raw : null) },
+        {
+          viewport: { width: 1200, height: 800 },
+          hash: "#/seq",
+          historyState: null,
+          fullscreen: false,
+          online: true,
+        },
+      ).seqRollZoom
+    expect(zoom(null)).toBe(3)
+    expect(zoom("")).toBe(3)
+    expect(zoom("abc")).toBe(3)
+    expect(zoom("2.5")).toBe(3)
+    expect(zoom("0")).toBe(0)
+    expect(zoom("6")).toBe(6)
+    expect(zoom("99")).toBe(6)
+    expect(zoom("-4")).toBe(0)
   })
   test("stored roll velocity/duration preferences sanitize out-of-range and invalid values", () => {
     const props = (velocity: string | null, duration: string | null) =>
@@ -632,6 +656,14 @@ describe("global shortcuts", () => {
     expect(key("b", { ctrl: true })).toBe("ClickedSeqRollDuplicate")
     expect(key("Delete", { code: "Delete" })).toBe("ClickedSeqRollDelete")
     expect(key("Escape", { code: "Escape" })).toBe("ClickedSeqRollClearSelection")
+    expect(key("PageUp", { code: "PageUp" })).toBe("ClickedSeqRollZoom")
+    expect(key("PageDown", { code: "PageDown" })).toBe("ClickedSeqRollZoom")
+    expect(keyDownMessage(roll, { key: "PageUp", code: "PageUp", editable: false, repeat: false })).toEqual(
+      AppMessage.ClickedSeqRollZoom({ delta: 1 }),
+    )
+    expect(
+      keyDownMessage(roll, { key: "PageDown", code: "PageDown", editable: false, repeat: false }),
+    ).toEqual(AppMessage.ClickedSeqRollZoom({ delta: -1 }))
     expect(keyDownMessage(roll, { key: "ArrowRight", code: "ArrowRight", editable: false, repeat: false })).toEqual(
       AppMessage.SeqRollNudge({ dStep: 1, dNote: 0 }),
     )

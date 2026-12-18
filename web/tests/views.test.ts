@@ -827,6 +827,13 @@ describe("roll editor controls and cells (issue 024)", () => {
         "pitch octave up",
       )
       expect(Locator.textOf(s.get(Locator.attr("id", "seq-roll-range")))).toBe("C2–C5")
+      expect(attrsOf(s.query(Locator.attr("id", "seq-roll-zoom-out")))["aria-label"]).toBe(
+        "zoom out horizontally",
+      )
+      expect(attrsOf(s.query(Locator.attr("id", "seq-roll-zoom-in")))["aria-label"]).toBe(
+        "zoom in horizontally",
+      )
+      expect(Locator.textOf(s.get(Locator.attr("id", "seq-roll-zoom")))).toBe("100%")
 
       const vel = s.get(Locator.attr("id", "seq-roll-velocity"))
       expect(attrsOf(vel)["aria-label"]).toBe("note velocity")
@@ -997,6 +1004,8 @@ describe("roll editor controls and cells (issue 024)", () => {
     expect(attrsOf(s.query(Locator.attr("id", "seq-roll-draw")))["aria-pressed"]).toBe("true")
     expect(attrsOf(s.query(Locator.attr("id", "seq-roll-select")))["aria-pressed"]).toBe("false")
     s.click(Locator.attr("id", "seq-roll-select"))
+    s.click(Locator.attr("id", "seq-roll-zoom-out"))
+    s.click(Locator.attr("id", "seq-roll-zoom-in"))
     s.click(Locator.attr("id", "seq-roll-select-all"))
     s.click(Locator.attr("id", "seq-roll-deselect"))
     s.click(Locator.attr("id", "seq-roll-copy"))
@@ -1019,6 +1028,8 @@ describe("roll editor controls and cells (issue 024)", () => {
 
     expect(messages).toEqual([
       AppMessage.ClickedSeqRollTool({ tool: "select" }),
+      AppMessage.ClickedSeqRollZoom({ delta: -1 }),
+      AppMessage.ClickedSeqRollZoom({ delta: 1 }),
       AppMessage.ClickedSeqRollSelectAll(),
       AppMessage.ClickedSeqRollClearSelection(),
       AppMessage.ClickedSeqRollCopy(),

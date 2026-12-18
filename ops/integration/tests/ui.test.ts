@@ -487,6 +487,26 @@ browserTest("piano roll paints, moves, resizes, selects/copies/pastes and clears
         async () => (await H.getJson<any>(`/api/seq/scene/${temp.index}`)).playing === false,
       )
 
+      // Horizontal zoom changes step-column width and returns to 100%.
+      await H.waitFor(
+        "roll cell width 30px at 100%",
+        async () => {
+          const box = await page.locator("#seq-grid .roll-cell").first().boundingBox()
+          return box !== null && Math.abs(box.width - 30) < 1
+        },
+      )
+      await page.locator("#seq-roll-zoom-out").click()
+      await H.waitText(page, "#seq-roll-zoom", "80%")
+      await H.waitFor(
+        "roll zoom out narrowed cells",
+        async () => {
+          const box = await page.locator("#seq-grid .roll-cell").first().boundingBox()
+          return box !== null && box.width < 26
+        },
+      )
+      await page.locator("#seq-roll-zoom-in").click()
+      await H.waitText(page, "#seq-roll-zoom", "100%")
+
       // Pitch octave +/- round-trip.
       const rangeBefore = await page.locator("#seq-roll-range").innerText()
       await page.locator("#seq-roll-oct-up").click()

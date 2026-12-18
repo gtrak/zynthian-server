@@ -73,6 +73,8 @@ export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage |
     return p.repeat ? undefined : AppMessage.ShortcutPanic()
   }
   if (rollActive(model)) {
+    if (!mod && k === "pageup") return AppMessage.ClickedSeqRollZoom({ delta: 1 })
+    if (!mod && k === "pagedown") return AppMessage.ClickedSeqRollZoom({ delta: -1 })
     if (mod && k === "a") return AppMessage.ClickedSeqRollSelectAll()
     if (mod && k === "d") return AppMessage.ClickedSeqRollClearSelection()
     if (mod && k === "c") return AppMessage.ClickedSeqRollCopy()

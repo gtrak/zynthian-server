@@ -923,6 +923,18 @@ describe("sequencer roll editor (issue 024)", () => {
     expect(step(m, AppMessage.UpdatedSeqRollDuration({ value: 3 }))).toEqual([m, []])
     expect(step(m, AppMessage.UpdatedSeqRollDuration({ value: 1 }))).toEqual([m, []])
 
+    // Horizontal zoom clamps to the offered levels and persists.
+    const [zoomOut, zoomOutCmds] = step(m, AppMessage.ClickedSeqRollZoom({ delta: -1 }))
+    expect(zoomOut.seq.rollZoom).toBe(2)
+    expect(zoomOutCmds).toEqual([{ _tag: "SavePref", key: "seqRollZoom", value: "2" }])
+    const atMin: AppModel = { ...m, seq: { ...m.seq, rollZoom: 0 } }
+    expect(step(atMin, AppMessage.ClickedSeqRollZoom({ delta: -1 }))).toEqual([atMin, []])
+    const atMax: AppModel = { ...m, seq: { ...m.seq, rollZoom: 6 } }
+    expect(step(atMax, AppMessage.ClickedSeqRollZoom({ delta: 1 }))).toEqual([atMax, []])
+    const [zoomIn, zoomInCmds] = step(m, AppMessage.ClickedSeqRollZoom({ delta: 1 }))
+    expect(zoomIn.seq.rollZoom).toBe(4)
+    expect(zoomInCmds).toEqual([{ _tag: "SavePref", key: "seqRollZoom", value: "4" }])
+
     // New roll and step notes use the changed defaults.
     const [roll, rc] = step(v, AppMessage.ClickedSeqRollCell({ deckId: 2, step: 2, note: 70 }))
     expect(rc[0]).toEqual({

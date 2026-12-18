@@ -23,7 +23,12 @@ import {
   seqTimingFieldText,
   stepsFor,
 } from "../core/sequencer.js"
-import { SEQ_ROLL_DURATIONS } from "../core/prefs.js"
+import {
+  SEQ_ROLL_DURATIONS,
+  SEQ_ROLL_ZOOMS,
+  seqRollStepPx,
+  seqRollZoomPercent,
+} from "../core/prefs.js"
 import { isCompactViewport } from "../core/navigation.js"
 import { FocusInputMount } from "../mounts/focus.js"
 import { RollDragMount, rollDragEventToMessage } from "../mounts/roll.js"
@@ -656,6 +661,7 @@ const rollTools = (h: H, model: AppModel, low: number, high: number, lane: SeqLa
   const hasSelection = model.seq.rollSelection.length > 0
   const hasClipboard = model.seq.rollClipboard.length > 0
   const draw = model.seq.rollTool === "draw"
+  const zoomPct = seqRollZoomPercent(model.seq.rollZoom)
   return h.div.class("seq-roll-tools").children(
     h.div
       .class("seg seq-roll-modes")
@@ -749,6 +755,33 @@ const rollTools = (h: H, model: AppModel, low: number, high: number, lane: SeqLa
       .attrs({ type: "button", title: "pitch octave up", "aria-label": "pitch octave up" })
       .on("click", () => AppMessage.ClickedOctaveShift({ delta: 12 }))
       .children("+ oct"),
+    h.button
+      .id("seq-roll-zoom-out")
+      .class("btn tiny")
+      .attrs({
+        type: "button",
+        title: "zoom out horizontally (page down)",
+        "aria-label": "zoom out horizontally",
+      })
+      .disabled(model.seq.rollZoom <= 0)
+      .on("click", () => AppMessage.ClickedSeqRollZoom({ delta: -1 }))
+      .children("− zoom"),
+    h.span
+      .id("seq-roll-zoom")
+      .class("seq-roll-range")
+      .attrs({ title: "horizontal zoom" })
+      .children(zoomPct),
+    h.button
+      .id("seq-roll-zoom-in")
+      .class("btn tiny")
+      .attrs({
+        type: "button",
+        title: "zoom in horizontally (page up)",
+        "aria-label": "zoom in horizontally",
+      })
+      .disabled(model.seq.rollZoom >= SEQ_ROLL_ZOOMS.length - 1)
+      .on("click", () => AppMessage.ClickedSeqRollZoom({ delta: 1 }))
+      .children("+ zoom"),
     h.label.class("seq-roll-field").children(
       "vel ",
       h.input
@@ -846,6 +879,7 @@ export const seqNode = (h: H, model: AppModel) => {
 
   const rollLow = Math.max(0, model.octave - 12)
   const rollHigh = Math.min(127, model.octave + 24)
+  const rollStepPx = seqRollStepPx(model.seq.rollZoom, compact)
   const gridChildren: unknown[] = []
   if (ds.length === 0) {
     gridChildren.push(h.div.class("hint").children("add a deck to start a pattern"))
@@ -1108,7 +1142,7 @@ export const seqNode = (h: H, model: AppModel) => {
     ? h.div
         .id("seq-grid")
         .class("seq-grid roll")
-        .style({ gridTemplateColumns: `44px repeat(${steps}, ${compact ? 40 : 30}px)` })
+        .style({ gridTemplateColumns: `44px repeat(${steps}, ${rollStepPx}px)` })
         .children(...(gridChildren as never[]))
         .onMount(
           (focus !== null
