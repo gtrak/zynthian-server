@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import threading
 import time
@@ -352,6 +353,8 @@ def build_seed() -> dict:
                 "recorded": 0,
                 "elapsed_secs": 0.0,
                 "started_at": None,
+                "held": {},
+                "notes": [],
             },
             "arrangement": {
                 "items": [],
@@ -1564,11 +1567,116 @@ def seq_set_timing(sim: dict, body: dict) -> dict:
     return seq_timing(sim)
 
 
+def quantize_note(raw_start: float, raw_end: float, quantize: int, lane_steps: int) -> tuple[int, float]:
+    """Mirror seq_record.rs: snap start/end to the grid, wrap start, min one grid unit."""
+    lane = max(1, int(lane_steps))
+    grid = max(1, int(quantize))
+    start = raw_start if math.isfinite(raw_start) and raw_start > 0 else 0.0
+    end = raw_end if math.isfinite(raw_end) and raw_end > start else start
+    start_units = int(start / grid + 0.5)
+    end_units = int(end / grid + 0.5)
+    if end_units <= start_units:
+        end_units = start_units + 1
+    step = (start_units * grid) % lane
+    unit = min(grid, lane)
+    span = max(min((end_units - start_units) * grid, lane), unit)
+    return step, float(span)
+
+
+def record_step_secs(sim: dict) -> float:
+    tempo = float(sim["seq"].get("tempo", 120.0) or 120.0)
+    if not math.isfinite(tempo) or tempo <= 0:
+        tempo = 120.0
+    return 60.0 / tempo / float(STEPS_PER_BEAT)
+
+
+def record_count_in_secs(sim: dict, rec: dict) -> float:
+    bpb = int(sim["seq"].get("bpb", 4) or 4)
+    tempo = float(sim["seq"].get("tempo", 120.0) or 120.0)
+    if not math.isfinite(tempo) or tempo <= 0:
+        tempo = 120.0
+    return float(rec.get("countIn", 0)) * float(max(1, bpb)) * 60.0 / tempo
+
+
+def record_accepts_chan(sim: dict, rec: dict, chan: int) -> bool:
+    if chan not in live_deck_channels(sim):
+        return False
+    only = rec.get("chan")
+    return only is None or int(only) == int(chan)
+
+
+def record_elapsed(sim: dict, rec: dict, now: float | None = None) -> float:
+    if rec.get("recording") and rec.get("started_at") is not None:
+        return max(0.0, (now if now is not None else time.time()) - float(rec["started_at"]))
+    return max(0.0, float(rec.get("elapsed_secs", 0.0) or 0.0))
+
+
+def record_complete_note(sim: dict, rec: dict, chan: int, note: int, held: dict, elapsed: float) -> None:
+    phrase = int(rec["phrase"])
+    lane = scene_lane(sim, phrase, chan)
+    steps = int(lane.get("steps", DEFAULT_STEPS) or DEFAULT_STEPS)
+    step_secs = record_step_secs(sim)
+    start = float(held.get("started", 0.0))
+    step, duration = quantize_note(
+        start / step_secs, max(elapsed, start) / step_secs, int(rec["quantize"]), steps
+    )
+    rec.setdefault("notes", []).append(
+        {
+            "chan": int(chan),
+            "step": int(step),
+            "note": int(note),
+            "velocity": int(max(1, min(127, int(held.get("velocity", 100))))),
+            "duration": float(duration),
+        }
+    )
+    rec["recorded"] = len(rec["notes"])
+
+
+def record_finish_held(sim: dict, rec: dict, elapsed: float, chan: int | None = None) -> None:
+    held = rec.setdefault("held", {})
+    keys = [key for key in held if chan is None or key[0] == chan]
+    for key in keys:
+        h = held.pop(key)
+        record_complete_note(sim, rec, key[0], key[1], h, elapsed)
+
+
+def record_preview_notes(sim: dict, rec: dict) -> list[dict]:
+    if not rec.get("recording"):
+        return []
+    elapsed = record_elapsed(sim, rec)
+    notes = [deep(n) for n in rec.get("notes", [])]
+    phrase = int(rec["phrase"])
+    step_secs = record_step_secs(sim)
+    for (chan, note), held in rec.get("held", {}).items():
+        if not record_accepts_chan(sim, rec, chan):
+            continue
+        lane = scene_lane(sim, phrase, chan)
+        steps = int(lane.get("steps", DEFAULT_STEPS) or DEFAULT_STEPS)
+        start = float(held.get("started", 0.0))
+        step, duration = quantize_note(
+            start / step_secs,
+            max(elapsed, start) / step_secs,
+            int(rec["quantize"]),
+            steps,
+        )
+        notes.append(
+            {
+                "chan": int(chan),
+                "step": int(step),
+                "note": int(note),
+                "velocity": int(max(1, min(127, int(held.get("velocity", 100))))),
+                "duration": float(duration),
+            }
+        )
+    by_key = {}
+    for note in notes:
+        by_key[(int(note["chan"]), int(note["step"]), int(note["note"]))] = note
+    return [by_key[k] for k in sorted(by_key)]
+
+
 def record_status(sim: dict) -> dict:
     rec = sim["seq"]["record"]
-    elapsed = rec["elapsed_secs"]
-    if rec["recording"] and rec["started_at"] is not None:
-        elapsed = max(0.0, time.time() - rec["started_at"])
+    elapsed = record_elapsed(sim, rec)
     return {
         "ok": True,
         "recording": bool(rec["recording"]),
@@ -1579,7 +1687,60 @@ def record_status(sim: dict) -> dict:
         "replace": bool(rec["replace"]),
         "recorded": int(rec["recorded"]),
         "elapsedSecs": float(elapsed),
+        "notes": record_preview_notes(sim, rec),
     }
+
+
+def record_ws_midi(sim: dict, raw: bytes, now: float) -> None:
+    """Capture channel MIDI sent from a browser keyboard into an active take."""
+    rec = sim["seq"]["record"]
+    if not rec.get("recording"):
+        return
+    elapsed = record_elapsed(sim, rec, now)
+    if elapsed < record_count_in_secs(sim, rec):
+        return
+    i = 0
+    while i < len(raw):
+        status = raw[i]
+        if status >= 0xF8:
+            i += 1
+            continue
+        if status < 0x80 or status >= 0xF0:
+            break
+        kind = status & 0xF0
+        chan = status & 0x0F
+        length = 2 if kind in (0xC0, 0xD0) else 3
+        if i + length > len(raw):
+            break
+        if kind == 0x90:
+            note = raw[i + 1] & 0x7F
+            velocity = raw[i + 2] & 0x7F
+            if velocity == 0:
+                if record_accepts_chan(sim, rec, chan):
+                    held = rec.setdefault("held", {}).pop((chan, note), None)
+                    if held is not None:
+                        record_complete_note(sim, rec, chan, note, held, elapsed)
+            elif record_accepts_chan(sim, rec, chan):
+                rec.setdefault("held", {})[(chan, note)] = {
+                    "started": elapsed,
+                    "velocity": velocity,
+                }
+        elif kind == 0x80:
+            note = raw[i + 1] & 0x7F
+            if record_accepts_chan(sim, rec, chan):
+                held = rec.setdefault("held", {}).pop((chan, note), None)
+                if held is not None:
+                    record_complete_note(sim, rec, chan, note, held, elapsed)
+        elif kind == 0xB0 and (raw[i + 1] & 0x7F) in (120, 123):
+            record_finish_held(sim, rec, elapsed, chan)
+        i += length
+
+
+def record_ws_release_all(sim: dict, now: float) -> None:
+    rec = sim["seq"]["record"]
+    if not rec.get("recording"):
+        return
+    record_finish_held(sim, rec, record_elapsed(sim, rec, now))
 
 
 def seq_record(sim: dict, body: dict) -> dict:
@@ -1615,6 +1776,8 @@ def seq_record(sim: dict, body: dict) -> dict:
                 "recorded": 0,
                 "elapsed_secs": 0.0,
                 "started_at": time.time(),
+                "held": {},
+                "notes": [],
             }
         )
         touch(sim)
@@ -1624,19 +1787,50 @@ def seq_record(sim: dict, body: dict) -> dict:
             status = record_status(sim)
             status.update({"recorded": 0, "channels": [], "view": None})
             return status
-        elapsed = max(0.0, time.time() - (rec["started_at"] or time.time()))
+        now = time.time()
+        elapsed = record_elapsed(sim, rec, now)
+        record_finish_held(sim, rec, elapsed)
         phrase = int(rec["phrase"])
+        by_key = {}
+        for note in rec.get("notes", []):
+            by_key[(int(note["chan"]), int(note["step"]), int(note["note"]))] = deep(note)
+        notes = [by_key[k] for k in sorted(by_key)]
+        channels = sorted({int(n["chan"]) for n in notes})
+        if notes:
+            for chan in channels:
+                lane = scene_lane(sim, phrase, chan)
+                lane.setdefault("undo", []).append(deep(lane.get("notes", [])))
+                lane["redo"] = []
+                existing = [] if rec["replace"] else [deep(n) for n in lane.get("notes", [])]
+                for note in [n for n in notes if int(n["chan"]) == chan]:
+                    existing = [
+                        n
+                        for n in existing
+                        if not (n.get("step") == note["step"] and n.get("note") == note["note"])
+                    ]
+                    existing.append(
+                        {
+                            "step": int(note["step"]),
+                            "note": int(note["note"]),
+                            "velocity": int(note["velocity"]),
+                            "duration": float(note["duration"]),
+                        }
+                    )
+                existing.sort(key=lambda n: (n.get("step", 0), n.get("note", 0)))
+                lane["notes"] = existing
+            touch(sim)
         rec["recording"] = False
-        rec["recorded"] = 0
+        rec["recorded"] = len(notes)
         rec["elapsed_secs"] = elapsed
         rec["started_at"] = None
-        touch(sim)
+        rec["held"] = {}
+        rec["notes"] = []
         status = record_status(sim)
         status.update(
             {
-                "recorded": 0,
+                "recorded": len(notes),
                 "phrase": phrase,
-                "channels": [],
+                "channels": channels,
                 "view": seq_state_view(sim, phrase),
             }
         )
@@ -1646,10 +1840,11 @@ def seq_record(sim: dict, body: dict) -> dict:
         rec["recorded"] = 0
         rec["elapsed_secs"] = 0.0
         rec["started_at"] = None
+        rec["held"] = {}
+        rec["notes"] = []
         touch(sim)
         return record_status(sim)
     raise ApiError(400, f"unknown action '{action}'")
-
 
 def arrangement_view(sim: dict) -> dict:
     arr = sim["seq"]["arrangement"]
@@ -2691,6 +2886,43 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- WebSocket ----------------------------------------------------------
 
+    def _ws_recv_exact(self, n: int) -> bytes | None:
+        buf = b""
+        while len(buf) < n:
+            chunk = self.connection.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return buf
+
+    def _ws_read_frame(self) -> tuple[int, bytes] | None:
+        hdr = self._ws_recv_exact(2)
+        if hdr is None:
+            return None
+        b0, b1 = hdr[0], hdr[1]
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            ext = self._ws_recv_exact(2)
+            if ext is None:
+                return None
+            length = struct.unpack("!H", ext)[0]
+        elif length == 127:
+            ext = self._ws_recv_exact(8)
+            if ext is None:
+                return None
+            length = struct.unpack("!Q", ext)[0]
+        mask = self._ws_recv_exact(4) if masked else None
+        if masked and mask is None:
+            return None
+        payload = self._ws_recv_exact(length) if length else b""
+        if payload is None:
+            return None
+        if mask is not None:
+            payload = bytes(p ^ mask[i % 4] for i, p in enumerate(payload))
+        return opcode, payload
+
     def handle_websocket(self, path: str) -> bool:
         if self.headers.get("Upgrade", "").lower() != "websocket":
             return False
@@ -2708,12 +2940,38 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         try:
             self.connection.settimeout(60)
-            while True:
-                data = self.connection.recv(4096)
-                if not data:
-                    break
+            if path == "/ws/midi":
+                while True:
+                    frame = self._ws_read_frame()
+                    if frame is None:
+                        break
+                    opcode, payload = frame
+                    if opcode == 0x8:
+                        break
+                    if opcode != 0x2 or not payload:
+                        continue
+                    code = payload[0]
+                    body = payload[1:]
+                    if code == 0x01:
+                        with LOCK:
+                            record_ws_midi(SIM, body, time.time())
+                    elif code == 0x03:
+                        with LOCK:
+                            record_ws_release_all(SIM, time.time())
+            else:
+                while True:
+                    data = self.connection.recv(4096)
+                    if not data:
+                        break
         except Exception:
             pass
+        finally:
+            if path == "/ws/midi":
+                try:
+                    with LOCK:
+                        record_ws_release_all(SIM, time.time())
+                except Exception:
+                    pass
         return True
 
     # -- static -------------------------------------------------------------

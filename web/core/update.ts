@@ -107,6 +107,9 @@ import {
   seqRollDragEnter,
   seqRollDragStart,
   seqRollDuplicate,
+  seqRollEraseEnter,
+  seqRollEraseStart,
+  seqRollInvertSelection,
   seqRollMarqueeEnter,
   seqRollMarqueeStart,
   seqRollMoveEnter,
@@ -2476,6 +2479,14 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       )
     }
 
+    case "SeqRollEraseStart": {
+      if (model.seq.scenesBusy) return noCmd(model)
+      return applySeqTransition(
+        model,
+        seqRollEraseStart(model.seq, decksOf(model), msg.deckId, msg.step, msg.note, msg.pointerId),
+      )
+    }
+
     case "SeqRollMarqueeStart": {
       if (model.seq.scenesBusy) return noCmd(model)
       return applySeqTransition(
@@ -2544,6 +2555,12 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       const deck = focusDeck(model)
       if (deck === null) return noCmd(model)
       return noCmd({ ...model, seq: seqRollSelectAll(model.seq, decksOf(model), deck.id) })
+    }
+
+    case "ClickedSeqRollInvertSelection": {
+      const deck = focusDeck(model)
+      if (deck === null) return noCmd(model)
+      return noCmd({ ...model, seq: seqRollInvertSelection(model.seq, decksOf(model), deck.id) })
     }
 
     case "ClickedSeqRollClearSelection": {
@@ -2664,9 +2681,11 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
             ? seqRollMoveEnter(model.seq, decks, msg.deckId, msg.step, msg.note, msg.pointerId)
             : drag._tag === "Resize"
               ? seqRollResizeEnter(model.seq, decks, msg.deckId, msg.step, msg.note, msg.pointerId)
-              : drag._tag === "Marquee"
-                ? seqRollMarqueeEnter(model.seq, decks, msg.deckId, msg.step, msg.note, msg.pointerId)
-                : seqRollRangeEnter(model.seq, decks, msg.deckId, msg.step, msg.pointerId)
+              : drag._tag === "Erase"
+                ? seqRollEraseEnter(model.seq, decks, msg.deckId, msg.step, msg.note, msg.pointerId)
+                : drag._tag === "Marquee"
+                  ? seqRollMarqueeEnter(model.seq, decks, msg.deckId, msg.step, msg.note, msg.pointerId)
+                  : seqRollRangeEnter(model.seq, decks, msg.deckId, msg.step, msg.pointerId)
       if (tr.seq === model.seq) return noCmd(model)
       return applySeqTransition(model, tr)
     }

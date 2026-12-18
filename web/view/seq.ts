@@ -5,7 +5,7 @@ import type { Html } from "effect/ui/html"
 import type { AppModel, Deck, SeqLane, SeqSceneSummary } from "../domain/model.js"
 import { AppMessage } from "../domain/messages.js"
 import { focusDeck, decksOf, deckTitle } from "../core/decks.js"
-import { isWhite, noteLabel } from "../core/pitch.js"
+import { deckChannel, isWhite, noteLabel } from "../core/pitch.js"
 import {
   MAX_ARRANGEMENT_REPEATS,
   SEQ_HINT,
@@ -302,10 +302,10 @@ const recordControls = (h: H, model: AppModel) => {
         type: "button",
         title: recording
           ? "stop recording (playback continues)"
-          : "record MIDI into the selected scene",
+          : "record keys or MIDI into this scene, quantized to the selected grid (R)",
         "aria-label": recording
           ? "stop recording (playback continues)"
-          : "record MIDI into the selected scene",
+          : "record keys or MIDI into this scene, quantized to the selected grid (R)",
         "aria-pressed": `${recording}`,
       })
       .disabled(locked || (!recording && model.seq.arrangement.playing))
@@ -660,7 +660,10 @@ const rollTools = (h: H, model: AppModel, low: number, high: number, lane: SeqLa
   const hasNotes = seqLaneNotes(lane).length > 0
   const hasSelection = model.seq.rollSelection.length > 0
   const hasClipboard = model.seq.rollClipboard.length > 0
-  const draw = model.seq.rollTool === "draw"
+  const tool = model.seq.rollTool
+  const draw = tool === "draw"
+  const select = tool === "select"
+  const erase = tool === "erase"
   const zoomPct = seqRollZoomPercent(model.seq.rollZoom)
   return h.div.class("seq-roll-tools").children(
     h.div
@@ -679,14 +682,24 @@ const rollTools = (h: H, model: AppModel, low: number, high: number, lane: SeqLa
           .children("draw"),
         h.button
           .id("seq-roll-select")
-          .class("tab", !draw && "on")
+          .class("tab", select && "on")
           .attrs({
             type: "button",
-            title: "select tool: drag a marquee across notes",
-            "aria-pressed": `${!draw}`,
+            title: "select tool: click notes or drag a marquee",
+            "aria-pressed": `${select}`,
           })
           .on("click", () => AppMessage.ClickedSeqRollTool({ tool: "select" }))
           .children("select"),
+        h.button
+          .id("seq-roll-erase")
+          .class("tab", erase && "on")
+          .attrs({
+            type: "button",
+            title: "erase tool: click or drag notes to remove (right-click erases in any tool)",
+            "aria-pressed": `${erase}`,
+          })
+          .on("click", () => AppMessage.ClickedSeqRollTool({ tool: "erase" }))
+          .children("erase"),
       ),
     h.div.class("seq-roll-actions").children(
       h.button
@@ -696,6 +709,13 @@ const rollTools = (h: H, model: AppModel, low: number, high: number, lane: SeqLa
         .disabled(!hasNotes)
         .on("click", () => AppMessage.ClickedSeqRollSelectAll())
         .children("all"),
+      h.button
+        .id("seq-roll-invert")
+        .class("btn tiny")
+        .attrs({ type: "button", title: "invert selection (shift+i)", "aria-label": "invert selection" })
+        .disabled(!hasNotes)
+        .on("click", () => AppMessage.ClickedSeqRollInvertSelection())
+        .children("invert"),
       h.button
         .id("seq-roll-deselect")
         .class("btn tiny")
@@ -889,6 +909,14 @@ export const seqNode = (h: H, model: AppModel) => {
     const lane = laneForDeck(model.seq, ds, focus.id).lane
     const laneNotes = seqLaneNotes(lane)
     const drag = model.seq.rollDrag
+    const erase = model.seq.rollTool === "erase"
+    const select = model.seq.rollTool === "select"
+    const previewNotes =
+      model.seq.record.recording && model.seq.record.phrase === model.seqScene
+        ? model.seq.record.notes.filter((n) => n.chan === deckChannel(focus))
+        : []
+    const previewLane: SeqLane | null =
+      previewNotes.length > 0 ? { ...lane, meta: previewNotes } : null
     const nodes: unknown[] = []
     const colFor = (step: number): string => `${2 + step}`
     const rowFor = (note: number): string => `${2 + (high - note)}`
@@ -960,6 +988,9 @@ export const seqNode = (h: H, model: AppModel) => {
         const tail = covering !== null && covering.step < step
         const covered = covering !== null
         const selected = covering !== null && selectedRef(covering)
+        const previewCovering = previewLane === null ? null : noteCovering(previewLane, step, note)
+        const preview = previewCovering !== null
+        const previewTail = preview && previewCovering.step < step
         const playing = model.seq.playing && model.seq.step === step
         const ariaLabel =
           covering !== null
@@ -979,6 +1010,8 @@ export const seqNode = (h: H, model: AppModel) => {
               step % 4 === 0 && "beat",
               playing && "playing",
               selected && "selected",
+              preview && "preview",
+              previewTail && "preview-tail",
               inRange(step) && "in-range",
             )
             .style({ gridColumn: colFor(step), gridRow: row })
@@ -994,7 +1027,15 @@ export const seqNode = (h: H, model: AppModel) => {
             .on(
               "pointerdown",
               ({ pointerId, button, ctrl, meta, shift }) => {
+                if (button === 2) {
+                  return covering !== null
+                    ? AppMessage.SeqRollEraseStart({ deckId: focus.id, step, note, pointerId })
+                    : AppMessage.ClickedSeqRollClearSelection()
+                }
                 if (button !== 0) return undefined
+                if (erase) {
+                  return AppMessage.SeqRollEraseStart({ deckId: focus.id, step, note, pointerId })
+                }
                 if (covering !== null) {
                   if (ctrl || meta || shift) {
                     return AppMessage.SeqRollSelectNote({
@@ -1011,7 +1052,7 @@ export const seqNode = (h: H, model: AppModel) => {
                     pointerId,
                   })
                 }
-                if (model.seq.rollTool === "select" || ctrl || meta) {
+                if (select || ctrl || meta) {
                   return AppMessage.SeqRollMarqueeStart({
                     deckId: focus.id,
                     step,
@@ -1034,22 +1075,6 @@ export const seqNode = (h: H, model: AppModel) => {
             )
             .on("pointercancel", ({ pointerId }) =>
               flowActive(pointerId) ? AppMessage.SeqRollDragCancel({ pointerId }) : undefined,
-            )
-            .on(
-              "contextmenu",
-              () => {
-                if (covering !== null) {
-                  return AppMessage.SeqRollNoteDelete({
-                    deckId: focus.id,
-                    step: covering.step,
-                    note: covering.note,
-                  })
-                }
-                return model.seq.rollSelection.length > 0 || model.seq.rollTimeRange !== null
-                  ? AppMessage.ClickedSeqRollClearSelection()
-                  : undefined
-              },
-              { preventDefault: true },
             )
             .on(
               "keydown",
@@ -1082,15 +1107,23 @@ export const seqNode = (h: H, model: AppModel) => {
           })
           .on(
             "pointerdown",
-            ({ pointerId, button }) =>
-              button !== 0
-                ? undefined
-                : AppMessage.SeqRollResizeStart({
-                    deckId: focus.id,
-                    step: n.step,
-                    note: n.note,
-                    pointerId,
-                  }),
+            ({ pointerId, button }) => {
+              if (button === 2 || (button === 0 && erase)) {
+                return AppMessage.SeqRollEraseStart({
+                  deckId: focus.id,
+                  step: n.step,
+                  note: n.note,
+                  pointerId,
+                })
+              }
+              if (button !== 0) return undefined
+              return AppMessage.SeqRollResizeStart({
+                deckId: focus.id,
+                step: n.step,
+                note: n.note,
+                pointerId,
+              })
+            },
             { preventDefault: true },
           )
           .on("pointerenter", ({ pointerId }) =>
@@ -1141,9 +1174,10 @@ export const seqNode = (h: H, model: AppModel) => {
   const grid = roll
     ? h.div
         .id("seq-grid")
-        .class("seq-grid roll")
+        .class("seq-grid roll", model.seq.rollTool === "erase" && "erase", model.seq.rollTool === "select" && "select")
         .style({ gridTemplateColumns: `44px repeat(${steps}, ${rollStepPx}px)` })
         .children(...(gridChildren as never[]))
+        .on("contextmenu", () => undefined, { preventDefault: "always" })
         .onMount(
           (focus !== null
             ? RollDragMount({ deckId: focus.id })

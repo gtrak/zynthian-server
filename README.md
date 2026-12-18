@@ -71,17 +71,20 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
   at the bottom of the play screen): transport toolbar, readable scene cards rail,
   large step grid / piano roll editor with internal scrolling, timing drawer and
   optional arrangement panel.  Browser Back/Forward and `#/seq` deep links work.
-* **Piano-roll editing**: pointer drag paints runs of notes and drags over existing
-  notes to erase (mouse, pen and touch); new-note velocity and gate length (1–16 steps)
-  are editable and persisted; per-note sustain tails render from engine duration
-  metadata; roll pitch `− oct`/`+ oct` controls shift the pitch window; undo/redo and
-  clear-deck (focused lane) work alongside clear-all in Steps view.
+* **Piano-roll editing**: pointer drag paints runs of notes, drag bodies to move and
+  right edges to resize, right-click / right-drag or the Erase tool removes notes (mouse,
+  pen and touch), and marquee/ruler selection + copy/cut/paste/duplicate/invert/delete
+  plus Ctrl+wheel zoom follow the FL Studio mental model; new-note velocity and gate
+  length (1–16 steps) are editable and persisted; per-note sustain tails render from
+  engine duration metadata; roll pitch `− oct`/`+ oct` controls shift the pitch window;
+  undo/redo and clear-deck (focused lane) work alongside clear-all in Steps view.
 * **Scenes** (engine phrase rows in scene 0): add, duplicate, rename, remove, select and
   play/stop, with per-scene grid/roll editing, undo/redo and timing controls
   (metronome mode/volume, swing, quantise).
 * **MIDI recording** straight from the box: capture routed hardware, Launchpad and
-  browser notes at the JACK output into the selected scene, with count-in bars,
-  quantise grid, overdub or replace, and undoable takes.
+  browser keyboard notes at the JACK output into the selected scene (R / ● rec),
+  quantising both starts and durations to the selected grid, with count-in bars,
+  live quantized roll previews, overdub or replace, and undoable takes.
 * **Song arrangement**: chain scenes with repeat counts and optional loop; play/stop
   hands-free with automatic scene advances, persisted in `webui-seq.json`.
 * Tempo, transport, pattern length, note add/remove, two-step clear and playhead polling.

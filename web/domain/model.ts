@@ -605,6 +605,16 @@ export const EMPTY_SEQ_TIMING_DRAFTS: SeqTimingDrafts = {
 
 // ---- server-side MIDI recording ------------------------------------------
 
+/** One quantized take-preview note reported while recording. */
+export const SeqRecordNote = Schema.Struct({
+  chan: Schema.Int,
+  step: Schema.Int,
+  note: Schema.Int,
+  velocity: Schema.Int,
+  duration: Schema.Number,
+})
+export type SeqRecordNote = typeof SeqRecordNote.Type
+
 /** Status object returned by `GET/POST /api/seq/record` (camelCase wire shape). */
 export const SeqRecordStatus = Schema.Struct({
   recording: Schema.Boolean,
@@ -615,6 +625,8 @@ export const SeqRecordStatus = Schema.Struct({
   replace: Schema.Boolean,
   recorded: Schema.Int,
   elapsedSecs: Schema.Number,
+  /** Quantized notes captured so far in the active take (live roll preview). */
+  notes: Schema.Array(SeqRecordNote),
 })
 export type SeqRecordStatus = typeof SeqRecordStatus.Type
 
@@ -627,6 +639,7 @@ export const DEFAULT_SEQ_RECORD_STATUS: SeqRecordStatus = {
   replace: false,
   recorded: 0,
   elapsedSecs: 0,
+  notes: [],
 }
 
 /** UI state for the recorder controls (`pending` counts in-flight actions). */
@@ -639,6 +652,7 @@ export const SeqRecordState = Schema.Struct({
   replace: Schema.Boolean,
   recorded: Schema.Int,
   elapsedSecs: Schema.Number,
+  notes: Schema.Array(SeqRecordNote),
   pending: Schema.Int,
   error: Schema.NullOr(Schema.String),
 })
@@ -653,6 +667,7 @@ export const EMPTY_SEQ_RECORD: SeqRecordState = {
   replace: false,
   recorded: 0,
   elapsedSecs: 0,
+  notes: [],
   pending: 0,
   error: null,
 }
@@ -717,8 +732,8 @@ export const SeqLane = Schema.Struct({
 })
 export type SeqLane = typeof SeqLane.Type
 
-/** Active piano-roll tool (FL Studio Draw / Select tools). */
-export const SeqRollTool = Schema.Literals(["draw", "select"])
+/** Active piano-roll tool (FL Studio Draw / Select / Delete/Erase tools). */
+export const SeqRollTool = Schema.Literals(["draw", "select", "erase"])
 export type SeqRollTool = typeof SeqRollTool.Type
 
 /** Stable reference to a note by its start cell (pitch + start step). */
@@ -749,8 +764,6 @@ export const SeqRollDrag = UiSchema.TaggedEnum({
     anchorNote: Schema.Int,
     deltaStep: Schema.Int,
     deltaNote: Schema.Int,
-    /** True once the pointer crossed into another cell (a drag, not a click). */
-    moved: Schema.Boolean,
   },
   Resize: {
     deckId: Schema.Int,
@@ -761,6 +774,12 @@ export const SeqRollDrag = UiSchema.TaggedEnum({
     anchorStep: Schema.Int,
     anchorNote: Schema.Int,
     deltaStep: Schema.Int,
+  },
+  Erase: {
+    deckId: Schema.Int,
+    pointerId: Schema.Int,
+    base: Schema.Array(SeqNote),
+    baseSelection: Schema.Array(SeqNoteRef),
   },
   Marquee: {
     deckId: Schema.Int,

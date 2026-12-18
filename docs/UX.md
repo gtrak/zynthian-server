@@ -417,34 +417,39 @@ reference and the exact mapping/adaptations.
 
 - **Draw tool (default).** Pointer-down on an empty cell paints a note using
 the current velocity and gate defaults; dragging across further empty cells
-paints a run (idempotent, no duplicate/overlapping starts). A plain click/tap
-on an existing note (or its tail) toggles it off (drag-out-and-back still
-counts as a drag). Dragging a note body **translates** it (or the current
-selection when the dragged note is in it); dragging a note's right-edge
-**resize handle** changes its length (and the rest of the selection by the
-same delta). Moves and resizes clamp to the lane and MIDI 0–127, preview
-locally while dragging, and commit one atomic `POST /api/seq/notes` batch on
-release so undo restores the whole drag.
+paints a run (idempotent, no duplicate/overlapping starts). A plain left
+click/tap on an existing note (or its tail) **selects** it without deleting.
+Dragging a note body **translates** it (or the current selection when the
+dragged note is in it); dragging a note's right-edge **resize handle** changes
+its length (and the rest of the selection by the same delta). Moves and resizes
+clamp to the lane and MIDI 0–127, preview locally while dragging, and commit
+one atomic `POST /api/seq/notes` batch on release so undo restores the whole
+drag.
+- **Erase / right-click.** Right-click a note erases it immediately; holding
+the right button and dragging across notes erases every note touched (local
+preview, one atomic batch on release). Right-click empty space deselects. The
+`erase` tool makes left-click/drag erase for touch, and also erases when a
+resize handle is touched.
 - **Select tool / marquee.** Switch to `select` (touch-friendly) or hold
 Ctrl and drag in Draw to make a marquee; notes whose pitch is inside and
-whose span overlaps the rectangle are selected. A plain click on a note in
-Select mode selects it; Ctrl/Shift+click a note adds/removes it in either
-tool. Right-click a note deletes it (or the selection if it is selected);
-right-click empty space deselects. Toolbar `all` / `none` /
-`copy` / `cut` / `paste` / `dup` / `delete` mirror the keyboard shortcuts
-`Ctrl+A`, `Ctrl+D`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+B`, `Del`; arrow keys
-nudge the selection one step/semitone and `Ctrl+Up/Down` transposes an octave.
+whose span overlaps the rectangle are selected. A plain click on a note
+selects it; Ctrl/Shift+click a note adds/removes it in either tool. Toolbar
+`all` / `invert` / `none` / `copy` / `cut` / `paste` / `dup` / `delete` mirror
+the keyboard shortcuts `Ctrl+A`, `Shift+I`, `Ctrl+D`, `Ctrl+C`, `Ctrl+X`,
+`Ctrl+V`, `Ctrl+B`, `Del`; arrow keys nudge the selection one step/semitone
+and `Ctrl+Up/Down` transposes an octave.
 - **Time ruler & clipboard.** Drag across the ruler to select an inclusive
 step range; notes overlapping it are selected. Paste anchors the clipboard's
 earliest step at the range start (or the playhead when no range is set);
 Duplicate shifts the selection (or whole lane) right by the range width, or
 by the selection span without a range.
 - **Transport.** `Space` starts/stops the sequencer transport (`Ctrl+H` is
-panic); roll cells keep `Enter` to toggle the cell. Release, pointer-cancel,
-window blur, view change or scene change ends/cancels a gesture and clears
-selection/time range (the clipboard survives scene changes). Roll cells use
-`touch-action: none`, so touch drags edit rather than scroll; scroll the grid
-from its key column or edges.
+panic), `R` toggles recording, and `Ctrl+Z`/`Ctrl+Shift+Z` undo/redo on the
+Seq workspace; roll cells keep `Enter` to toggle the cell. Release,
+pointer-cancel, window blur, view change or scene change ends/cancels a gesture
+and clears selection/time range (the clipboard survives scene changes). Roll
+cells use `touch-action: none`, so touch drags edit rather than scroll; scroll
+the grid from its key column or edges.
 - **Velocity and note length defaults.** The roll header's `vel` input
 (1–127, default 100) and `gate` select (1, 2, 4, 8, or 16 steps, default 1)
 set the velocity and duration for newly painted notes. Both values persist in
@@ -470,12 +475,22 @@ desktop and compact layouts and wrap without horizontal overflow.
 
 ### Sequencer recording
 
-The seq toolbar records a MIDI take into the selected scene. **Stop recording**
-(`■ stop`) finalizes the take and keeps the transport playing — DAW-style, so
-you can audition the recorded pattern straight away; stop playback with the
-normal Play/Stop (or scene play/stop) button. **Cancel** discards the take and
-stops the transport. The record button's tooltip/label notes this while a
-take is active.
+The seq toolbar records a keyboard/MIDI take into the selected scene. Play a
+routed hardware MIDI keyboard, or use the computer-keyboard piano keys
+(`a w s e d f t g y h u j k o l p`, `z`/`x` octave) while the Seq workspace is
+open; **R** or `● rec` toggles recording (FL Studio's record binding). The
+`grid` selector (`step` / `2 steps` / `beat` / `2 beats` / `bar`) sets the
+quantize grid: recorded note starts and durations snap to grid multiples and
+wrap into the lane, and count-in bars gate input without shifting timestamps
+off the transport playhead. While recording, the roll shows quantized live
+preview cells (including currently held notes) on the focused lane; stopping
+finalizes held notes too and the preview becomes real pattern notes.
+
+**Stop recording** (`■ stop` or `R`) finalizes the take and keeps the transport
+playing — DAW-style, so you can audition the recorded pattern straight away;
+stop playback with the normal Play/Stop (or scene play/stop) button. **Cancel**
+discards the take and stops the transport. The record button's tooltip/label
+notes this while a take is active, and the finalized take is one undoable edit.
 
 ### Deck sheet and cross-links
 

@@ -444,7 +444,7 @@ describe("view accessibility names and rename focus", () => {
             {},
           )
           expect(attrsOf(idleScene.query(Locator.attr("id", "seq-record"))).title).toBe(
-            "record MIDI into the selected scene",
+            "record keys or MIDI into this scene, quantized to the selected grid (R)",
           )
         }),
       ),
@@ -863,9 +863,10 @@ describe("roll editor controls and cells (issue 024)", () => {
 
       const hint = Locator.textOf(s.get(Locator.attr("id", "seq-hint")))
       expect(hint).toContain("drag empty cells to paint")
-      expect(hint).toContain("click notes to remove")
+      expect(hint).toContain("right-click or erase tool removes")
       expect(hint).toContain("edge to resize")
       expect(hint).toContain("space play/stop")
+      expect(hint).toContain("R record")
       expect(hint).toContain("gate")
       expect(hint).toContain("velocity")
 
@@ -940,6 +941,56 @@ describe("roll editor controls and cells (issue 024)", () => {
     )
   })
 
+  test("roll cells show live quantized recording previews on the focused lane", () => {
+    const base = rollModel()
+    const recording: AppModel = {
+      ...base,
+      seq: {
+        ...base.seq,
+        record: {
+          ...base.seq.record,
+          recording: true,
+          phrase: 0,
+          quantize: 4,
+          notes: [{ chan: 0, step: 8, note: 60, velocity: 100, duration: 4 }],
+        },
+      },
+    }
+    const s = HtmlScene.start(recordHarness(recording, (h, m) => seqNode(h, m), []), {})
+    s.expectMount(RollDragMount({ deckId: 2 }))
+    const cell = (step: number, note: number) =>
+      Locator.and(Locator.attr("data-step", String(step)), Locator.attr("data-note", String(note)))
+    const classes = (node: Locator.Node | undefined) =>
+      (attrsOf(node).class ?? "").split(/\s+/).filter(Boolean)
+    expect(classes(s.query(cell(8, 60)))).toContain("preview")
+    expect(classes(s.query(cell(8, 60)))).not.toContain("preview-tail")
+    expect(classes(s.query(cell(9, 60)))).toContain("preview")
+    expect(classes(s.query(cell(9, 60)))).toContain("preview-tail")
+    expect(classes(s.query(cell(12, 60)))).not.toContain("preview")
+
+    // A different scene's preview or another channel's notes are not shown.
+    const elsewhere: AppModel = {
+      ...recording,
+      seq: { ...recording.seq, record: { ...recording.seq.record, phrase: 1 } },
+    }
+    const other = HtmlScene.start(recordHarness(elsewhere, (h, m) => seqNode(h, m), []), {})
+    other.expectMount(RollDragMount({ deckId: 2 }))
+    expect(classes(other.query(cell(8, 60)))).not.toContain("preview")
+    const otherChan: AppModel = {
+      ...recording,
+      seq: {
+        ...recording.seq,
+        record: {
+          ...recording.seq.record,
+          notes: [{ chan: 3, step: 8, note: 60, velocity: 100, duration: 4 }],
+        },
+      },
+    }
+    const third = HtmlScene.start(recordHarness(otherChan, (h, m) => seqNode(h, m), []), {})
+    third.expectMount(RollDragMount({ deckId: 2 }))
+    expect(classes(third.query(cell(8, 60)))).not.toContain("preview")
+  })
+
   test("roll cell pointer and keyboard handlers emit drag and toggle messages", () => {
     const messages: AppMessage[] = []
     const base = rollModel()
@@ -1000,8 +1051,11 @@ describe("roll editor controls and cells (issue 024)", () => {
       Locator.attr("data-resize-step", "0"),
       Locator.attr("data-resize-note", "60"),
     )
-    const pointer = (pointerId: number, extra: Partial<{ ctrl: boolean; shift: boolean }> = {}) => ({
-      button: 0,
+    const pointer = (
+      pointerId: number,
+      extra: Partial<{ ctrl: boolean; shift: boolean; button: number }> = {},
+    ) => ({
+      button: extra.button ?? 0,
       x: 0,
       y: 0,
       shift: extra.shift ?? false,
@@ -1014,10 +1068,12 @@ describe("roll editor controls and cells (issue 024)", () => {
 
     expect(attrsOf(s.query(Locator.attr("id", "seq-roll-draw")))["aria-pressed"]).toBe("true")
     expect(attrsOf(s.query(Locator.attr("id", "seq-roll-select")))["aria-pressed"]).toBe("false")
+    expect(attrsOf(s.query(Locator.attr("id", "seq-roll-erase")))["aria-pressed"]).toBe("false")
     s.click(Locator.attr("id", "seq-roll-select"))
     s.click(Locator.attr("id", "seq-roll-zoom-out"))
     s.click(Locator.attr("id", "seq-roll-zoom-in"))
     s.click(Locator.attr("id", "seq-roll-select-all"))
+    s.click(Locator.attr("id", "seq-roll-invert"))
     s.click(Locator.attr("id", "seq-roll-deselect"))
     s.click(Locator.attr("id", "seq-roll-copy"))
     s.click(Locator.attr("id", "seq-roll-cut"))
@@ -1034,14 +1090,16 @@ describe("roll editor controls and cells (issue 024)", () => {
     // Resize handle and ruler own their gestures.
     s.fire(handle, "pointerdown", pointer(12))
     s.fire(ruler(5), "pointerdown", pointer(13))
-    // Right-click deletes the owning note.
-    s.fire(cell(0, 60), "contextmenu", pointer(14))
+    // Right-click on a note starts erasing it; right-click on empty clears selection.
+    s.fire(cell(0, 60), "pointerdown", pointer(14, { button: 2 }))
+    s.fire(cell(8, 62), "pointerdown", pointer(15, { button: 2 }))
 
     expect(messages).toEqual([
       AppMessage.ClickedSeqRollTool({ tool: "select" }),
       AppMessage.ClickedSeqRollZoom({ delta: -1 }),
       AppMessage.ClickedSeqRollZoom({ delta: 1 }),
       AppMessage.ClickedSeqRollSelectAll(),
+      AppMessage.ClickedSeqRollInvertSelection(),
       AppMessage.ClickedSeqRollClearSelection(),
       AppMessage.ClickedSeqRollCopy(),
       AppMessage.ClickedSeqRollCut(),
@@ -1053,7 +1111,8 @@ describe("roll editor controls and cells (issue 024)", () => {
       AppMessage.SeqRollDragStart({ deckId: 2, step: 2, note: 62, pointerId: 11 }),
       AppMessage.SeqRollResizeStart({ deckId: 2, step: 0, note: 60, pointerId: 12 }),
       AppMessage.SeqRollRangeStart({ deckId: 2, step: 5, pointerId: 13 }),
-      AppMessage.SeqRollNoteDelete({ deckId: 2, step: 0, note: 60 }),
+      AppMessage.SeqRollEraseStart({ deckId: 2, step: 0, note: 60, pointerId: 14 }),
+      AppMessage.ClickedSeqRollClearSelection(),
     ])
 
     // Select tool turns an empty-cell drag into a marquee.
@@ -1075,6 +1134,18 @@ describe("roll editor controls and cells (issue 024)", () => {
         additive: false,
       }),
       AppMessage.SeqRollRangeStart({ deckId: 2, step: 4, pointerId: 22 }),
+    ])
+
+    // Erase tool: left pointerdown on a note or its resize handle removes it.
+    const eraseTool: AppModel = { ...base, seq: { ...base.seq, rollTool: "erase" } }
+    const eraseMessages: AppMessage[] = []
+    const e = HtmlScene.start(recordHarness(eraseTool, (h, m) => seqNode(h, m), eraseMessages), {})
+    e.expectMount(RollDragMount({ deckId: 2 }))
+    e.fire(cell(0, 60), "pointerdown", pointer(31))
+    e.fire(handle, "pointerdown", pointer(32, { button: 2 }))
+    expect(eraseMessages).toEqual([
+      AppMessage.SeqRollEraseStart({ deckId: 2, step: 0, note: 60, pointerId: 31 }),
+      AppMessage.SeqRollEraseStart({ deckId: 2, step: 0, note: 60, pointerId: 32 }),
     ])
   })
 

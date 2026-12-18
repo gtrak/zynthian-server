@@ -97,8 +97,10 @@ or served to the browser.
   phrase/pattern layout (scene = phrase index in scene 0; deck lane = channel), plus scene
   CRUD/play, ordered batches, undo/redo bookkeeping, timing and `webui-seq.json` metadata.
 * **`seq_record.rs`** — server-side MIDI take recorder: drains the JACK record queue
-  (plus raw native-routed hardware taps), tracks held notes, applies count-in and
-  quantise, and finalises takes into deck patterns with undo snapshots.
+  (plus raw native-routed hardware taps), tracks held notes, applies count-in gating
+  and quantises both note starts and durations to the grid aligned to transport start,
+  exposes a live quantized preview in `/api/seq/record`, and finalises takes (including
+  held notes) into deck patterns with undo snapshots.
 * **`seq_arrangement.rs`** — persisted song arrangement chain (scenes + repeats + loop)
   in `webui-seq.json` and a bounded runner that advances scenes on cycle boundaries and
   stops cleanly on external transport stop/update.

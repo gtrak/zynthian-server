@@ -500,8 +500,22 @@ body[data-mtab="seq"] #seq {
 }
 .roll-cell.tail.black { background: #1d403d; }
 .roll-cell.playing { outline: 1px solid var(--accent-2); }
-.roll-cell.selected { outline: 1px solid #eaf6ff; outline-offset: -1px; z-index: 1; }
+.roll-cell.on, .roll-cell.tail { cursor: grab; }
+.roll-cell:hover { filter: brightness(1.08); }
+.roll-cell.selected { outline: 2px solid #eaf6ff; outline-offset: -2px; z-index: 1; }
 .roll-cell.selected.tail { background: #2d6662; }
+.roll-cell.selected.on, .roll-cell.selected.tail { border-color: #eaf6ff; }
+.roll-cell.preview {
+  background: #33251c;
+  border-color: #ff9f5a;
+  outline: 2px dashed #ff9f5a;
+  outline-offset: -2px;
+  z-index: 2;
+  opacity: 1;
+}
+.roll-cell.preview-tail { background: #4a3528; }
+.seq-grid.roll.select .roll-cell { cursor: default; }
+.seq-grid.roll.erase .roll-cell, .seq-grid.roll.erase .roll-resize { cursor: crosshair; }
 .roll-cell.in-range:not(.on):not(.tail) { background: #16242d; }
 .roll-resize {
   align-self: stretch; justify-self: end; width: 34%; min-width: 6px; max-width: 16px;

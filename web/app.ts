@@ -255,7 +255,7 @@ export const AppNoDeps = Html.component({
       )
     }
     if (model.seq.record.recording && model.seq.record.pending === 0) {
-      subs.push(Subscription.make("poll-seq-record", pollStream(Duration.millis(900), seqRecordPoll)))
+      subs.push(Subscription.make("poll-seq-record", pollStream(Duration.millis(250), seqRecordPoll)))
     }
     if (model.seq.arrangement.playing && model.seq.arrangement.pending === 0) {
       subs.push(

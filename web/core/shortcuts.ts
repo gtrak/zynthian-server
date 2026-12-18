@@ -40,8 +40,10 @@ const hashOf = (model: AppModel): string => {
   return loc?.hash ?? ""
 }
 
+const seqActive = (model: AppModel): boolean => hashOf(model).startsWith("#/seq")
+
 const rollActive = (model: AppModel): boolean =>
-  model.seqView === "roll" && hashOf(model).startsWith("#/seq")
+  model.seqView === "roll" && seqActive(model)
 
 const rollHasSelection = (model: AppModel): boolean => {
   const seq = (model as { readonly seq?: { readonly rollSelection?: ReadonlyArray<unknown>; readonly rollTimeRange?: unknown } }).seq
@@ -72,9 +74,17 @@ export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage |
   if (mod && k === "h") {
     return p.repeat ? undefined : AppMessage.ShortcutPanic()
   }
+  if (seqActive(model) && mod && k === "z") {
+    return p.shift === true ? AppMessage.ClickedSeqRedo() : AppMessage.ClickedSeqUndo()
+  }
+  if (seqActive(model) && mod && k === "y") return AppMessage.ClickedSeqRedo()
+  if (seqActive(model) && !mod && p.shift !== true && k === "r") {
+    return p.repeat ? undefined : AppMessage.ClickedSeqRecord()
+  }
   if (rollActive(model)) {
     if (!mod && k === "pageup") return AppMessage.ClickedSeqRollZoom({ delta: 1 })
     if (!mod && k === "pagedown") return AppMessage.ClickedSeqRollZoom({ delta: -1 })
+    if (!mod && p.shift === true && k === "i") return AppMessage.ClickedSeqRollInvertSelection()
     if (mod && k === "a") return AppMessage.ClickedSeqRollSelectAll()
     if (mod && k === "d") return AppMessage.ClickedSeqRollClearSelection()
     if (mod && k === "c") return AppMessage.ClickedSeqRollCopy()

@@ -871,9 +871,40 @@ describe("sequencer roll editor (issue 024)", () => {
       },
     })
 
-    // Tool, select-all, copy, paste, delete wiring.
+    // Erase drag: start removes the touched note from the preview; dragging
+    // across the second note removes it too; release commits one Notes batch.
+    const [eraseStart, eraseStartCmds] = step(
+      loaded,
+      AppMessage.SeqRollEraseStart({ deckId: 2, step: 0, note: 60, pointerId: 5 }),
+    )
+    expect(eraseStartCmds).toEqual([])
+    expect(seqLaneNotes(laneOr(eraseStart.seq, decksOf(base), 0))).toHaveLength(1)
+    const [erasePreview, erasePreviewCmds] = step(
+      eraseStart,
+      AppMessage.SeqRollDragEnter({ deckId: 2, step: 2, note: 67, pointerId: 5 }),
+    )
+    expect(erasePreviewCmds).toEqual([])
+    expect(seqLaneNotes(laneOr(erasePreview.seq, decksOf(base), 0))).toEqual([])
+    const [, eraseEndCmds] = step(erasePreview, AppMessage.SeqRollDragEnd({ pointerId: 5 }))
+    expect(eraseEndCmds[0]).toMatchObject({
+      _tag: "SeqEdit",
+      request: {
+        _tag: "Notes",
+        notes: [
+          { step: 0, note: 60, remove: true },
+          { step: 2, note: 67, remove: true },
+        ],
+      },
+    })
+
+    // Tool, select-all, invert, copy, paste, delete wiring.
     const [tool] = step(loaded, AppMessage.ClickedSeqRollTool({ tool: "select" }))
     expect(tool.seq.rollTool).toBe("select")
+    const [eraseTool] = step(loaded, AppMessage.ClickedSeqRollTool({ tool: "erase" }))
+    expect(eraseTool.seq.rollTool).toBe("erase")
+    const [inverted, invertCmds] = step(loaded, AppMessage.ClickedSeqRollInvertSelection())
+    expect(invertCmds).toEqual([])
+    expect(inverted.seq.rollSelection).toHaveLength(2)
     const [all, allCmds] = step(loaded, AppMessage.ClickedSeqRollSelectAll())
     expect(allCmds).toEqual([])
     expect(all.seq.rollSelection).toHaveLength(2)

@@ -126,6 +126,7 @@ describe("record normalizers", () => {
       replace: true,
       recorded: 5,
       elapsedSecs: 1.5,
+      notes: [],
     })
     expect(normalized.recorded).toBe(5)
     expect(normalized.channels).toEqual([])
@@ -154,6 +155,7 @@ describe("record normalizers", () => {
       replace: false,
       recorded: 0,
       elapsedSecs: 0,
+      notes: [],
     })
 
     const clamped = normalizeSeqRecordReply({
@@ -174,6 +176,25 @@ describe("record normalizers", () => {
     const failed = normalizeSeqRecordReply({ ok: false, error: "already recording" })
     expect(failed.ok).toBe(false)
     expect(failed.error).toBe("already recording")
+  })
+
+  test("record status normalizes live preview notes and skips invalid entries", () => {
+    const normalized = normalizeSeqRecordReply({
+      recording: true,
+      phrase: 2,
+      quantize: 4,
+      recorded: 2,
+      notes: [
+        { chan: 1, step: 4, note: 60, velocity: 100, duration: 4 },
+        { chan: 99, step: -3, note: 200, velocity: 0, duration: 0.25 },
+        { chan: 0, step: 1, note: 60, velocity: 100, duration: 0 },
+        { chan: 0, step: "bad" },
+      ],
+    })
+    expect(normalized.status.notes).toEqual([
+      { chan: 1, step: 4, note: 60, velocity: 100, duration: 4 },
+      { chan: 15, step: 0, note: 127, velocity: 1, duration: 0.25 },
+    ])
   })
 
   test("stop replies normalize channels and the returned scene view", () => {

@@ -179,6 +179,13 @@ export const seqRecordStatusFixture = (
     readonly replace?: boolean
     readonly recorded?: number
     readonly elapsedSecs?: number
+    readonly notes?: ReadonlyArray<{
+      readonly chan: number
+      readonly step: number
+      readonly note: number
+      readonly velocity: number
+      readonly duration: number
+    }>
   } = {},
 ) => ({
   recording: overrides.recording ?? false,
@@ -189,6 +196,7 @@ export const seqRecordStatusFixture = (
   replace: overrides.replace ?? false,
   recorded: overrides.recorded ?? 0,
   elapsedSecs: overrides.elapsedSecs ?? 0,
+  notes: [...(overrides.notes ?? [])],
 })
 
 export const seqArrangementViewFixture = (

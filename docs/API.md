@@ -496,13 +496,17 @@ live deck sequences; `playing_sequences` is the engine-global count.
   "quantize": 1,
   "replace": false,
   "recorded": 0,
-  "elapsedSecs": 0.0
+  "elapsedSecs": 0.0,
+  "notes": []
 }
 ```
 
 `recorded` is the number of completed notes captured in the current/last take
-(held notes are dropped on stop); `elapsedSecs` runs while recording and is
-frozen at the stop time.
+(held notes are finalized on stop); `elapsedSecs` runs while recording and is
+frozen at the stop time. While recording, `notes` is the live quantized take
+preview (`{chan,step,note,velocity,duration}` entries, including provisional
+grid-length entries for currently held notes); it is empty when idle/after
+stop.
 
 ### Arrangement view (`/api/seq/arrangement`)
 
@@ -710,8 +714,9 @@ notes:
   decks answer a JSON 400.  Start launches the selected scene from position 0
   through the same logic as `/api/seq/scene/play` (resets other lanes,
   transport, persists `active`), snapshots the scene's tempo/step shapes from
-  the returned `SeqStateView` and arms capture with `started_at = Instant::now()`;
-  count-in and quantize timestamps are measured from that instant.
+  the returned `SeqStateView`, and uses the transport-start instant captured
+  right after the play-state batch as `started_at` so timestamps align with
+  the engine playhead (not the later state-view round trip).
 * Capture is RT-safe: `jack::process_callback` copies every channel message
   actually written to `midi_out` (queued `/ws/midi` notes and realtime-routed
   hardware/Launchpad transformed notes) into a lock-free 2048-entry queue only
@@ -721,20 +726,27 @@ notes:
   duplicates.  SysEx and `dev_out` traffic are never captured.
 * The background task drains the queue at ~5 ms and stamps `Instant::now()`
   when observed.  Only Note-On (velocity > 0), Note-Off (including Note-On
-  velocity 0), and CC 120/123 (clears held notes for that channel) are used;
-  other messages are ignored.  Events before `countIn * bpb * 60 / tempo`
-  seconds are ignored.  On note-off the note is quantized with
-  `round(raw_step / quantize) * quantize`, wrapped modulo the lane's steps,
-  and its duration is `(off - on) / step_secs` clamped to `1..=lane_steps`.
-  Events are filtered to the live deck channels (and `chan` when given).
-* `action:"stop"` finalizes completed notes grouped by channel.  For each
+  velocity 0), and CC 120/123 are used; other messages are ignored.  Events
+  before `countIn * bpb * 60 / tempo` seconds are ignored, but timestamps are
+  still measured from transport start (count-in only gates input, so notes
+  stay aligned with the running playhead even on multi-bar patterns).
+  On note-off both the note **start and end** are quantized to the grid:
+  `start = round(raw_start / quantize) * quantize` wrapped modulo lane steps,
+  `end = round(raw_end / quantize) * quantize` with a minimum span of one grid
+  unit and a maximum of the lane length.  The committed duration is therefore
+  always a grid multiple.  CC 120/123 finalizes held notes for that channel
+  at the CC instant.  Events are filtered to the live deck channels (and
+  `chan` when given).  While recording, `GET /api/seq/record` includes the
+  normalized `notes` preview (completed notes plus provisional held notes).
+* `action:"stop"` finalizes held notes at the stop instant, then groups all
+  notes by channel.  For each
   channel with notes it ensures the deck pattern exists, then sends one ordered
   bridge batch: `selectPattern(pattern)`, optional `clearPattern(pattern)` when
   `replace` is true, `addNote(step, note, velocity, duration, 0.0)` for every
   note (deduplicated/sorted by channel, step, note), and
   `savePatternSnapshot()` so undo/redo sees the whole take.  `addNote` replies
   are verified.  Reply: `{"ok":true,"recorded":u16,"phrase":u8,
-  "channels":[u8...],"view":SeqStateView}` plus the status fields.  The
+  "channels":[u8...],"view":SeqStateView,"notes":[]}` plus the status fields.  The
   recorder is disarmed before finalization, so a finalization error clears
   recording state and surfaces 502/503.  When idle, stop is idempotent and
   answers `recorded:0`, `channels:[]`, `view:null`.  Stop leaves transport

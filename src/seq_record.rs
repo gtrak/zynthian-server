@@ -79,10 +79,12 @@ struct RecordStatusView {
     replace: bool,
     recorded: u16,
     elapsed_secs: f32,
+    /// Quantized take preview (completed + held notes) while recording.
+    notes: Vec<TakeNote>,
 }
 
 impl RecordStatusView {
-    fn new(ok: bool, status: &RecordStatus) -> Self {
+    fn new(ok: bool, status: &RecordStatus, notes: Vec<TakeNote>) -> Self {
         Self {
             ok,
             recording: status.recording,
@@ -93,12 +95,14 @@ impl RecordStatusView {
             replace: status.replace,
             recorded: status.recorded,
             elapsed_secs: status.elapsed_secs,
+            notes,
         }
     }
 }
 
 fn status_json(ok: bool, status: &RecordStatus) -> Value {
-    serde_json::to_value(RecordStatusView::new(ok, status)).unwrap_or_else(|_| json!({"ok": ok}))
+    serde_json::to_value(RecordStatusView::new(ok, status, Vec::new()))
+        .unwrap_or_else(|_| json!({"ok": ok}))
 }
 
 // ---------------------------------------------------------------------------
@@ -176,22 +180,38 @@ pub fn quantize_step(raw_step: f64, quantize: u8, lane_steps: u32) -> u32 {
     wrapped as u32
 }
 
-/// Note duration in steps: `elapsed / step_secs`, at least 1 step and clamped
-/// to the lane length.
-pub fn duration_steps(elapsed_secs: f64, step_secs: f64, lane_steps: u32) -> f32 {
-    let lane = f64::from(lane_steps.max(1));
-    let step = if step_secs.is_finite() && step_secs > 0.0 {
-        step_secs
+/// Quantize a note's start and end to the grid: both boundaries round to the
+/// nearest `quantize`-step line, the start wraps into the lane, and the span
+/// is at least one grid unit (clamped to the lane length).  The returned
+/// duration is therefore always a grid multiple, so recorded notes line up in
+/// the piano roll.
+pub fn quantize_note(
+    raw_start_step: f64,
+    raw_end_step: f64,
+    quantize: u8,
+    lane_steps: u32,
+) -> (u32, f32) {
+    let lane = i64::from(lane_steps.max(1));
+    let grid = i64::from(quantize.max(1));
+    let start_raw = if raw_start_step.is_finite() && raw_start_step > 0.0 {
+        raw_start_step
     } else {
-        0.125
+        0.0
     };
-    let raw = if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
-        elapsed_secs / step
+    let end_raw = if raw_end_step.is_finite() && raw_end_step > start_raw {
+        raw_end_step
     } else {
-        1.0
+        start_raw
     };
-    let clamped = raw.max(1.0).min(lane);
-    ((clamped * 1000.0).round() / 1000.0) as f32
+    let start_units = (start_raw / grid as f64).round() as i64;
+    let mut end_units = (end_raw / grid as f64).round() as i64;
+    if end_units <= start_units {
+        end_units = start_units + 1;
+    }
+    let start_step = (start_units * grid).rem_euclid(lane) as u32;
+    let unit = grid.min(lane);
+    let span = ((end_units - start_units) * grid).min(lane).max(unit);
+    (start_step, span as f32)
 }
 
 // ---------------------------------------------------------------------------
@@ -220,7 +240,8 @@ struct HeldNote {
     velocity: u8,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TakeNote {
     pub chan: u8,
     pub step: u32,
@@ -297,11 +318,78 @@ impl ActiveTake {
         self.channels.contains(&chan) && self.chan.is_none_or(|only| only == chan)
     }
 
-    /// Apply one observed event.  Events before the count-in are ignored.
+    fn complete_held(&mut self, chan: u8, note: u8, held: HeldNote, elapsed: f64) {
+        let shape = self.shape_for(chan);
+        let step_secs = self.step_secs(chan);
+        // Timestamps are relative to transport start (which is the record
+        // start); count-in only gates which events are accepted, so recorded
+        // steps stay aligned with the audible playhead.
+        let raw_start = held.started_secs / step_secs;
+        let raw_end = elapsed.max(held.started_secs) / step_secs;
+        let (step, duration) = quantize_note(raw_start, raw_end, self.quantize, shape.steps);
+        self.notes.push(TakeNote {
+            chan,
+            step,
+            note,
+            velocity: held.velocity,
+            duration,
+        });
+    }
+
+    fn finish_held(&mut self, chan: Option<u8>, elapsed: f64) {
+        let keys: Vec<(u8, u8)> = self
+            .held
+            .keys()
+            .copied()
+            .filter(|(held_chan, _)| chan.is_none_or(|only| only == *held_chan))
+            .collect();
+        for key in keys {
+            if let Some(held) = self.held.remove(&key) {
+                self.complete_held(key.0, key.1, held, elapsed);
+            }
+        }
+    }
+
+    fn finish_all(&mut self, now: Instant) {
+        let elapsed = self.elapsed_secs(now);
+        self.finish_held(None, elapsed);
+    }
+
+    /// Quantized preview of the take: completed notes plus currently held
+    /// notes, using the same dedupe/sort key as finalization.
+    fn preview_notes(&self, now: Instant) -> Vec<TakeNote> {
+        let elapsed = self.elapsed_secs(now);
+        let mut notes = self.notes.clone();
+        for ((chan, note), held) in &self.held {
+            if !self.accepts_chan(*chan) {
+                continue;
+            }
+            let shape = self.shape_for(*chan);
+            let step_secs = self.step_secs(*chan);
+            let (step, duration) = quantize_note(
+                held.started_secs / step_secs,
+                elapsed.max(held.started_secs) / step_secs,
+                self.quantize,
+                shape.steps,
+            );
+            notes.push(TakeNote {
+                chan: *chan,
+                step,
+                note: *note,
+                velocity: held.velocity,
+                duration,
+            });
+        }
+        normalize_take_notes(&notes)
+    }
+
+    /// Apply one observed event.  Events before the count-in are ignored;
+    /// held notes are completed on note-off, CC 120/123, or take stop.
     fn apply(&mut self, event: NoteEvent, now: Instant) {
         match event {
             NoteEvent::ClearChannel { chan } => {
-                self.held.retain(|(held_chan, _), _| *held_chan != chan);
+                let elapsed = self.elapsed_secs(now);
+                self.finish_held(Some(chan), elapsed);
             }
             NoteEvent::On {
                 chan,
@@ -334,18 +422,7 @@ impl ActiveTake {
                 let Some(held) = self.held.remove(&(chan, note)) else {
                     return;
                 };
-                let shape = self.shape_for(chan);
-                let step_secs = self.step_secs(chan);
-                let raw_step = (held.started_secs - self.count_in_secs()) / step_secs;
-                let step = quantize_step(raw_step, self.quantize, shape.steps);
-                let duration = duration_steps(elapsed - held.started_secs, step_secs, shape.steps);
-                self.notes.push(TakeNote {
-                    chan,
-                    step,
-                    note,
-                    velocity: held.velocity,
-                    duration,
-                });
+                self.complete_held(chan, note, held, elapsed);
             }
         }
     }
@@ -611,7 +688,14 @@ impl RecordHandle {
 
     /// `GET /api/seq/record`.
     pub fn get(&self) -> Result<Value, SeqApiError> {
-        to_value(&RecordStatusView::new(true, &self.status())).map_err(SeqApiError::Seq)
+        let inner = self.lock();
+        let status = status_locked(&inner);
+        let notes = inner
+            .take
+            .as_ref()
+            .map(|take| take.preview_notes(Instant::now()))
+            .unwrap_or_default();
+        to_value(&RecordStatusView::new(true, &status, notes)).map_err(SeqApiError::Seq)
     }
 
     /// `POST /api/seq/record` dispatch.
@@ -633,7 +717,10 @@ impl RecordHandle {
             return Err(bad_request("no live decks to record into"));
         }
         seq_api::validate_phrase(&self.seq, config.phrase).await?;
-        let view = seq_scenes::play_phrase(&self.seq, config.phrase).await?;
+        // Use the instant captured right after the transport/play-state batch
+        // so recorded timestamps align with the engine's playback start (not
+        // with the later state-view round trip).
+        let (view, started_at) = seq_scenes::play_phrase_started(&self.seq, config.phrase).await?;
         let tempo = if view.tempo.is_finite() && view.tempo > 0.0 {
             view.tempo
         } else {
@@ -641,7 +728,6 @@ impl RecordHandle {
         };
         let bpb = if view.bpb > 0 { view.bpb } else { 4 };
         let shapes = lane_shapes_from_view(&view, &channels);
-        let started_at = Instant::now();
         let take = ActiveTake {
             phrase: config.phrase,
             chan: config.chan,
@@ -690,7 +776,13 @@ impl RecordHandle {
                 }
                 return Ok(reply);
             }
-            let take = inner.take.take();
+            let mut take = inner.take.take();
+            let stop_now = Instant::now();
+            if let Some(active) = take.as_mut() {
+                // Held notes end at the stop instant (quantized duration)
+                // instead of disappearing from the take.
+                active.finish_all(stop_now);
+            }
             inner.status.recording = false;
             let status = if let Some(take) = take.as_ref() {
                 inner.status.phrase = take.phrase;
@@ -698,7 +790,7 @@ impl RecordHandle {
                 inner.status.count_in = take.count_in;
                 inner.status.quantize = take.quantize;
                 inner.status.replace = take.replace;
-                inner.status.elapsed_secs = take.elapsed_secs(Instant::now()) as f32;
+                inner.status.elapsed_secs = take.elapsed_secs(stop_now) as f32;
                 inner.status.recorded = take.notes.len().min(usize::from(u16::MAX)) as u16;
                 status_locked(&inner)
             } else {
@@ -971,14 +1063,18 @@ mod tests {
     }
 
     #[test]
-    fn duration_is_min_one_step_and_clamps_to_lane_length() {
-        // one 16th step at 120 bpm 4 spb = 0.125 s
-        assert_eq!(duration_steps(0.01, 0.125, 16), 1.0);
-        assert_eq!(duration_steps(0.25, 0.125, 16), 2.0);
-        assert_eq!(duration_steps(10.0, 0.125, 16), 16.0);
-        assert_eq!(duration_steps(10.0, 0.125, 32), 32.0);
-        assert_eq!(duration_steps(0.0, 0.125, 16), 1.0);
-        assert_eq!(duration_steps(0.125, 0.0, 16), 1.0);
+    fn note_quantization_aligns_start_and_duration_to_the_grid() {
+        assert_eq!(quantize_note(0.4, 1.8, 1, 16), (0, 2.0));
+        assert_eq!(quantize_note(0.6, 1.1, 1, 16), (1, 1.0));
+        assert_eq!(quantize_note(2.4, 6.2, 4, 16), (4, 4.0));
+        assert_eq!(quantize_note(1.0, 7.0, 4, 16), (0, 8.0));
+        // A staccato tap still occupies at least one full grid unit.
+        assert_eq!(quantize_note(2.0, 2.1, 4, 16), (4, 4.0));
+        // Start wraps into the lane; duration clamps to the lane length.
+        assert_eq!(quantize_note(15.5, 16.2, 1, 16), (0, 1.0));
+        assert_eq!(quantize_note(0.0, 100.0, 4, 16), (0, 16.0));
+        assert_eq!(quantize_note(31.0, 34.0, 4, 32), (0, 4.0));
+        assert_eq!(quantize_note(f64::NAN, f64::NAN, 1, 16), (0, 1.0));
     }
 
     #[test]
@@ -1022,7 +1118,7 @@ mod tests {
             }
         );
 
-        // A note held across CC 123 is dropped (no stale note-off match).
+        // A note held across CC 123 is finalized at the CC instant.
         active.apply(
             NoteEvent::On {
                 chan: 1,
@@ -1033,7 +1129,17 @@ mod tests {
         );
         active.apply(NoteEvent::ClearChannel { chan: 1 }, at(start, 2.25));
         active.apply(NoteEvent::Off { chan: 1, note: 70 }, at(start, 2.5));
-        assert_eq!(active.notes.len(), 1);
+        assert_eq!(active.notes.len(), 2);
+        assert_eq!(
+            active.notes[1],
+            TakeNote {
+                chan: 1,
+                step: 17,
+                note: 70,
+                velocity: 80,
+                duration: 1.0,
+            }
+        );
 
         // Filtered channel (not a live deck channel) is ignored.
         active.apply(
@@ -1045,7 +1151,66 @@ mod tests {
             at(start, 2.125),
         );
         active.apply(NoteEvent::Off { chan: 9, note: 60 }, at(start, 2.5));
+        assert_eq!(active.notes.len(), 2);
+    }
+
+    #[test]
+    fn count_in_gates_input_without_shifting_transport_alignment() {
+        let start = Instant::now();
+        let mut active = take(start, 1, 1);
+        // Channel 1 lane is 32 steps (2 bars); count-in is 1 bar (16 steps).
+        // A note played at transport step 17 must stay on step 17, aligned
+        // with the audible playhead, rather than shifting to step 1.
+        active.apply(
+            NoteEvent::On {
+                chan: 1,
+                note: 67,
+                velocity: 100,
+            },
+            at(start, 2.125),
+        );
+        active.apply(NoteEvent::Off { chan: 1, note: 67 }, at(start, 2.375));
         assert_eq!(active.notes.len(), 1);
+        assert_eq!(active.notes[0].step, 17);
+        assert_eq!(active.notes[0].duration, 2.0);
+    }
+
+    #[test]
+    fn held_notes_have_a_quantized_preview_and_finalize_at_stop() {
+        let start = Instant::now();
+        let mut active = take(start, 0, 4);
+        active.apply(
+            NoteEvent::On {
+                chan: 0,
+                note: 60,
+                velocity: 99,
+            },
+            at(start, 0.05),
+        );
+        let preview = active.preview_notes(at(start, 0.2));
+        assert_eq!(
+            preview,
+            vec![TakeNote {
+                chan: 0,
+                step: 0,
+                note: 60,
+                velocity: 99,
+                duration: 4.0,
+            }]
+        );
+        assert!(active.notes.is_empty());
+        active.finish_all(at(start, 1.3));
+        assert_eq!(
+            active.notes,
+            vec![TakeNote {
+                chan: 0,
+                step: 0,
+                note: 60,
+                velocity: 99,
+                duration: 12.0,
+            }]
+        );
+        assert!(active.preview_notes(at(start, 2.0)) == active.notes);
     }
 
     #[test]
@@ -1301,7 +1466,8 @@ mod tests {
                 "quantize": 4,
                 "replace": true,
                 "recorded": 5,
-                "elapsedSecs": 1.5
+                "elapsedSecs": 1.5,
+                "notes": []
             })
         );
         let idle = RecordStatus::default();
@@ -1316,7 +1482,8 @@ mod tests {
                 "quantize": 1,
                 "replace": false,
                 "recorded": 0,
-                "elapsedSecs": 0.0
+                "elapsedSecs": 0.0,
+                "notes": []
             })
         );
     }

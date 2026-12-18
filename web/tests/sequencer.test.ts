@@ -34,6 +34,9 @@ import {
   seqRollDragEnter,
   seqRollDragStart,
   seqRollDuplicate,
+  seqRollEraseEnter,
+  seqRollEraseStart,
+  seqRollInvertSelection,
   seqRollMarqueeEnter,
   seqRollMarqueeStart,
   seqRollMoveEnter,
@@ -411,39 +414,74 @@ describe("drag piano roll pure core", () => {
     expect(ended.requests).toEqual([])
   })
 
-  test("plain click on a note toggles it off in draw mode; select tool click only selects", () => {
-    const { decks, seq } = applyMeta({
-      0: [{ step: 0, note: 60, velocity: 90, duration: 4 }],
-    })
-    // Clicking a tail cell (pointer cell step 2) removes the owning note.
-    const started = seqRollMoveStart(seq, decks, 2, 2, 60, 5)
-    const ended = seqRollDragEnd(started.seq, decks, 5)
-    expect(ended.requests).toEqual([
-      {
-        _tag: "Notes",
-        phrase: 0,
-        chan: 0,
-        notes: [{ step: 0, note: 60, remove: true }],
-      },
-    ])
-    expect(seqLaneNotes(laneOr(ended.seq, decks, 0))).toEqual([])
-    expect(ended.seq.pending).toBe(seq.pending + 1)
+  test("plain click selects without deleting; erase drag removes touched notes atomically", () => {
+    const one = { step: 0, note: 60, velocity: 90, duration: 4 }
+    const { decks, seq } = applyMeta({ 0: [one] })
+    // Plain click (MoveStart + DragEnd on the same cell) keeps and selects the note.
+    const clickStart = seqRollMoveStart(seq, decks, 2, 2, 60, 5)
+    expect(clickStart.seq.rollSelection).toEqual([{ step: 0, note: 60 }])
+    const clickEnd = seqRollDragEnd(clickStart.seq, decks, 5)
+    expect(clickEnd.requests).toEqual([])
+    expect(seqLaneNotes(laneOr(clickEnd.seq, decks, 0))).toEqual([one])
 
-    // Select tool click keeps the note and selects it.
+    // Select tool click behaves the same; dragging out and back is a no-op drag.
     const selectTool = { ...seq, rollTool: "select" as const }
     const selectStart = seqRollMoveStart(selectTool, decks, 2, 2, 60, 6)
     const selectEnd = seqRollDragEnd(selectStart.seq, decks, 6)
     expect(selectEnd.requests).toEqual([])
-    expect(seqLaneNotes(laneOr(selectEnd.seq, decks, 0))).toHaveLength(1)
+    expect(seqLaneNotes(laneOr(selectEnd.seq, decks, 0))).toEqual([one])
     expect(selectEnd.seq.rollSelection).toEqual([{ step: 0, note: 60 }])
-
-    // Dragging out and back to the origin is still a drag: it must not delete.
     const dragStart = seqRollMoveStart(seq, decks, 2, 2, 60, 7)
     const dragOut = seqRollMoveEnter(dragStart.seq, decks, 2, 3, 60, 7)
     const dragBack = seqRollMoveEnter(dragOut.seq, decks, 2, 2, 60, 7)
     const dragEnd = seqRollDragEnd(dragBack.seq, decks, 7)
     expect(dragEnd.requests).toEqual([])
-    expect(seqLaneNotes(laneOr(dragEnd.seq, decks, 0))).toHaveLength(1)
+    expect(seqLaneNotes(laneOr(dragEnd.seq, decks, 0))).toEqual([one])
+
+    // Right-click/erase drag previews removals locally, then commits one batch.
+    const two = { step: 6, note: 64, velocity: 110, duration: 2 }
+    const multi = applyMeta({ 0: [one, two] })
+    const eraseStart = seqRollEraseStart(multi.seq, multi.decks, 2, 2, 60, 7)
+    expect(eraseStart.requests).toEqual([])
+    expect(eraseStart.seq.pending).toBe(multi.seq.pending)
+    expect(seqLaneNotes(laneOr(eraseStart.seq, multi.decks, 0))).toEqual([two])
+    const eraseEnter = seqRollEraseEnter(eraseStart.seq, multi.decks, 2, 6, 64, 7)
+    expect(eraseEnter.requests).toEqual([])
+    expect(seqLaneNotes(laneOr(eraseEnter.seq, multi.decks, 0))).toEqual([])
+    const eraseEnd = seqRollDragEnd(eraseEnter.seq, multi.decks, 7)
+    expect(eraseEnd.requests).toEqual([
+      {
+        _tag: "Notes",
+        phrase: 0,
+        chan: 0,
+        notes: [
+          { step: 0, note: 60, remove: true },
+          { step: 6, note: 64, remove: true },
+        ],
+      },
+    ])
+    expect(eraseEnd.seq.pending).toBe(multi.seq.pending + 1)
+
+    // Canceling an erase restores the preview and prior selection.
+    const selected = { ...multi.seq, rollSelection: [{ step: 0, note: 60 }, { step: 6, note: 64 }] }
+    const cancelStart = seqRollEraseStart(selected, multi.decks, 2, 2, 60, 8)
+    const canceled = seqRollDragCancel(cancelStart.seq, multi.decks, 8)
+    expect(seqLaneNotes(laneOr(canceled, multi.decks, 0))).toEqual([one, two])
+    expect(canceled.rollSelection).toEqual([{ step: 0, note: 60 }, { step: 6, note: 64 }])
+    expect(canceled.rollDrag).toBeNull()
+
+    // Erase tool dragging from an empty cell into a note also removes it.
+    const emptyStart = seqRollEraseStart(multi.seq, multi.decks, 2, 10, 60, 9)
+    const hovered = seqRollEraseEnter(emptyStart.seq, multi.decks, 2, 6, 64, 9)
+    expect(seqLaneNotes(laneOr(hovered.seq, multi.decks, 0))).toEqual([one])
+
+    // Invert selection flips the selected notes across the lane.
+    const inverted = seqRollInvertSelection(
+      { ...multi.seq, rollSelection: [{ step: 0, note: 60 }] },
+      multi.decks,
+      2,
+    )
+    expect(inverted.rollSelection).toEqual([{ step: 6, note: 64 }])
   })
 
   test("move drag previews locally then commits one atomic Notes batch", () => {

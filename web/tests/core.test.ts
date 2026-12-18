@@ -640,13 +640,14 @@ describe("global shortcuts", () => {
         rollTimeRange: null,
       },
     })
-    const key = (k: string, extra: Partial<{ ctrl: boolean; code: string }> = {}) =>
+    const key = (k: string, extra: Partial<{ ctrl: boolean; shift: boolean; code: string }> = {}) =>
       keyDownMessage(roll, {
         key: k,
         code: extra.code ?? `Key${k.toUpperCase()}`,
         editable: false,
         repeat: false,
         ctrl: extra.ctrl ?? false,
+        shift: extra.shift ?? false,
       })?._tag
     expect(key("a", { ctrl: true })).toBe("ClickedSeqRollSelectAll")
     expect(key("d", { ctrl: true })).toBe("ClickedSeqRollClearSelection")
@@ -654,6 +655,12 @@ describe("global shortcuts", () => {
     expect(key("x", { ctrl: true })).toBe("ClickedSeqRollCut")
     expect(key("v", { ctrl: true })).toBe("ClickedSeqRollPaste")
     expect(key("b", { ctrl: true })).toBe("ClickedSeqRollDuplicate")
+    expect(key("i", { code: "KeyI", shift: true })).toBe("ClickedSeqRollInvertSelection")
+    expect(key("r")).toBe("ClickedSeqRecord")
+    expect(key("r", { ctrl: true })).toBeUndefined()
+    expect(key("z", { ctrl: true })).toBe("ClickedSeqUndo")
+    expect(key("z", { ctrl: true, shift: true })).toBe("ClickedSeqRedo")
+    expect(key("y", { ctrl: true })).toBe("ClickedSeqRedo")
     expect(key("Delete", { code: "Delete" })).toBe("ClickedSeqRollDelete")
     expect(key("Escape", { code: "Escape" })).toBe("ClickedSeqRollClearSelection")
     expect(key("PageUp", { code: "PageUp" })).toBe("ClickedSeqRollZoom")
@@ -675,6 +682,12 @@ describe("global shortcuts", () => {
       keyDownMessage(
         { ...roll, location: { hash: "#/play", historySheet: null, from: null } },
         { key: "c", code: "KeyC", editable: false, repeat: false, ctrl: true },
+      ),
+    ).toBeUndefined()
+    expect(
+      keyDownMessage(
+        { ...roll, location: { hash: "#/play", historySheet: null, from: null } },
+        { key: "z", code: "KeyZ", editable: false, repeat: false, ctrl: true },
       ),
     ).toBeUndefined()
   })

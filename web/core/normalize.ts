@@ -360,6 +360,15 @@ export const RawSeqTiming = Schema.Struct({
 })
 export type RawSeqTiming = typeof RawSeqTiming.Type
 
+export const RawSeqRecordNote = Schema.Struct({
+  chan: Opt(Schema.Number),
+  step: Opt(Schema.Number),
+  note: Opt(Schema.Number),
+  velocity: Opt(Schema.Number),
+  duration: Opt(Schema.Number),
+})
+export type RawSeqRecordNote = typeof RawSeqRecordNote.Type
+
 export const RawSeqRecordReply = Schema.Struct({
   ok: Opt(Schema.Boolean),
   error: Opt(Null(Schema.String)),
@@ -373,6 +382,7 @@ export const RawSeqRecordReply = Schema.Struct({
   recorded: Opt(Schema.Number),
   elapsedSecs: Opt(Schema.Number),
   elapsed_secs: Opt(Schema.Number),
+  notes: Opt(Schema.Array(RawSeqRecordNote)),
   channels: Opt(Schema.Array(Schema.Number)),
   view: Opt(Null(RawSeqState)),
 })
@@ -959,6 +969,39 @@ export const normalizeSeqTimingReply = (raw: RawSeqTiming): NormalizedSeqTimingR
 
 const RECORD_QUANTIZE_CHOICES: ReadonlyArray<number> = [1, 2, 3, 4, 6, 8, 16]
 
+const normalizeSeqRecordNotes = (
+  raw: ReadonlyArray<RawSeqRecordNote> | undefined,
+): SeqRecordStatus["notes"] => {
+  const notes: Array<SeqRecordStatus["notes"][number]> = []
+  for (const entry of raw ?? []) {
+    const { chan, step, note, velocity, duration } = entry
+    if (
+      typeof chan !== "number" ||
+      typeof step !== "number" ||
+      typeof note !== "number" ||
+      typeof velocity !== "number" ||
+      typeof duration !== "number" ||
+      !Number.isFinite(chan) ||
+      !Number.isFinite(step) ||
+      !Number.isFinite(note) ||
+      !Number.isFinite(velocity) ||
+      !Number.isFinite(duration) ||
+      duration <= 0
+    ) {
+      continue
+    }
+    notes.push({
+      chan: clamp(Math.round(chan), 0, 15),
+      step: Math.max(0, Math.round(step)),
+      note: clamp(Math.round(note), 0, 127),
+      velocity: clamp(Math.round(velocity), 1, 127),
+      duration: Math.max(0.001, Math.min(1024, Math.round(duration * 1000) / 1000)),
+    })
+    if (notes.length >= 4096) break
+  }
+  return notes
+}
+
 export const normalizeSeqRecordStatus = (raw: RawSeqRecordReply): SeqRecordStatus => {
   const quantizeRaw = raw.quantize
   const quantize =
@@ -988,6 +1031,7 @@ export const normalizeSeqRecordStatus = (raw: RawSeqRecordReply): SeqRecordStatu
       typeof elapsedRaw === "number" && Number.isFinite(elapsedRaw)
         ? Math.max(0, elapsedRaw)
         : 0,
+    notes: normalizeSeqRecordNotes(raw.notes),
   }
 }
 

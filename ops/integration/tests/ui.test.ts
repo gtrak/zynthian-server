@@ -388,7 +388,7 @@ browserTest("knob and mixer values hold after 2s and reject a stale /api/state p
   }
 })
 
-browserTest("piano roll paints, moves, resizes, selects/copies/pastes and clears", async () => {
+browserTest("piano roll paints, moves, resizes, selects/copies/pastes, erases and clears", async () => {
   const scene0Before = await H.seqSceneSignature(0)
   const scenesBefore = await H.getSeqScenes()
   const scene0Name = scenesBefore.scenes.find((s: any) => s.index === 0)?.name
@@ -669,9 +669,57 @@ browserTest("piano roll paints, moves, resizes, selects/copies/pastes and clears
         (s) => laneNotes(s, chan).some((n: any) => n.step === 0 && n.note === pitch),
         temp.index,
       )
-      // A plain click on an existing note toggles it off in Draw mode.
+      // A plain left click selects the note without deleting it (FL Draw tool).
       await cellLocator(page, 0, pitch).click()
-      await H.waitSeq("click removed the note", (s) => laneNotes(s, chan).length === 0, temp.index)
+      await H.waitFor("left click selected the note", async () => {
+        const state = await H.getJson<any>(`/api/seq/scene/${temp.index}`)
+        const classes = await cellLocator(page, 0, pitch).getAttribute("class")
+        return (
+          laneNotes(state, chan).some((n: any) => n.step === 0 && n.note === pitch) &&
+          (classes ?? "").includes("selected")
+        )
+      })
+      // Right-click erases the note under the pointer.
+      await cellLocator(page, 0, pitch).click({ button: "right" })
+      await H.waitSeq("right-click erased the note", (s) => laneNotes(s, chan).length === 0, temp.index)
+
+      // Right-drag erases every note the pointer crosses as one atomic edit.
+      await cellLocator(page, 0, pitch).click()
+      await H.waitSeq(
+        "painted first erase-drag note",
+        (s) => laneNotes(s, chan).some((n: any) => n.step === 0 && n.note === pitch),
+        temp.index,
+      )
+      await cellLocator(page, 4, pitch).click()
+      await H.waitSeq(
+        "painted second erase-drag note",
+        (s) => laneNotes(s, chan).some((n: any) => n.step === 4 && n.note === pitch),
+        temp.index,
+      )
+      const rightDragFrom = await cellLocator(page, 0, pitch).boundingBox()
+      const rightDragTo = await cellLocator(page, 4, pitch).boundingBox()
+      if (!rightDragFrom || !rightDragTo) throw new Error("roll cells have no boxes for erase drag")
+      await page.mouse.move(rightDragFrom.x + rightDragFrom.width / 2, rightDragFrom.y + rightDragFrom.height / 2)
+      await page.mouse.down({ button: "right" })
+      await page.mouse.move(rightDragTo.x + rightDragTo.width / 2, rightDragTo.y + rightDragTo.height / 2, {
+        steps: 6,
+      })
+      await page.mouse.up({ button: "right" })
+      await H.waitSeq("right-drag erased both notes", (s) => laneNotes(s, chan).length === 0, temp.index)
+      await page.locator("#seq-undo").click()
+      await H.waitSeq(
+        "undo restored both right-drag erased notes",
+        (s) => {
+          const notes = laneNotes(s, chan)
+          return (
+            notes.some((n: any) => n.step === 0 && n.note === pitch) &&
+            notes.some((n: any) => n.step === 4 && n.note === pitch)
+          )
+        },
+        temp.index,
+      )
+      await page.locator("#seq-redo").click()
+      await H.waitSeq("redo re-erased both notes", (s) => laneNotes(s, chan).length === 0, temp.index)
       expect(await H.horizontalOverflow(page)).toBe(false)
       expect(desktop.errors).toEqual([])
     }
@@ -764,6 +812,108 @@ browserTest("piano roll paints, moves, resizes, selects/copies/pastes and clears
   expect(await H.findSceneByName(temp.name)).toBeNull()
   expect((await H.getSeqScenes()).scenes.find((s: any) => s.index === 0)?.name).toBe(scene0Name)
   expect(await H.seqSceneSignature(0)).toEqual(scene0Before)
+})
+
+browserTest("piano roll records keyboard notes quantized to the selected grid", async () => {
+  const temp = await H.createTempScene("RollRec")
+  const { deck } = await focusedDeckInfo()
+  const chan = H.deckChannel(deck)
+  const laneNotes = (state: any, channel: number) =>
+    ((state.decks ?? []) as any[]).find((d) => d.chan === channel)?.notes ?? []
+  let desktop: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    desktop = await open(H.VIEWPORTS.desktop, "#/seq")
+    const { page } = desktop
+    await H.waitVisible(page, "#seq")
+    await H.waitVisible(page, "#seq-grid")
+    await page.locator("#seq-scenes-refresh").click()
+    const sceneButton = page.locator("#seq-scenes .seq-scene", { hasText: temp.name }).first()
+    await sceneButton.waitFor({ state: "visible", timeout: 8000 })
+    await sceneButton.click()
+    await H.waitText(page, ".seq-editor-name", temp.name)
+    await page.waitForFunction(
+      () => {
+        const list = document.querySelector("#seq-scenes .seq-scene-list")
+        return list !== null && list.getAttribute("aria-busy") !== "true"
+      },
+      null,
+      { timeout: 8000 },
+    )
+    await page.locator("#seq-roll-btn").click()
+    await H.waitVisible(page, "#seq-grid.roll")
+
+    // Quantize to a beat (4 engine steps); R toggles recording FL-style.
+    await page.locator("#seq-record-quantize").selectOption("4")
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    await page.keyboard.press("r")
+    await H.waitFor(
+      "record button active",
+      async () => (await page.locator("#seq-record").getAttribute("aria-pressed")) === "true",
+    )
+    await H.waitFor(
+      "recorder armed",
+      async () => (await H.getJson<any>("/api/seq/record")).recording === true,
+    )
+
+    // Holding a computer-keyboard note shows its quantized live preview in
+    // the focused roll lane while the take is in progress.
+    await page.keyboard.down("a")
+    await page
+      .locator("#seq-grid .roll-cell.preview")
+      .first()
+      .waitFor({ state: "visible", timeout: 5000 })
+    await page.waitForTimeout(650)
+    await page.keyboard.up("a")
+    await page.waitForTimeout(200)
+    await page.keyboard.down("s")
+    await page.waitForTimeout(300)
+    await page.keyboard.up("s")
+    await page.waitForTimeout(200)
+
+    // R again stops the take; playback continues and notes finalize.
+    await page.keyboard.press("r")
+    await H.waitFor(
+      "record button inactive",
+      async () => (await page.locator("#seq-record").getAttribute("aria-pressed")) === "false",
+    )
+    await H.waitSeq(
+      "recorded keyboard notes landed",
+      (s) => laneNotes(s, chan).length >= 2,
+      temp.index,
+    )
+    const notes = laneNotes(await H.getJson<any>(`/api/seq/scene/${temp.index}`), chan)
+    expect(notes.length).toBeGreaterThanOrEqual(2)
+    for (const note of notes) {
+      expect(note.step % 4, `note start ${note.step} aligned to quantize 4`).toBe(0)
+      expect(Number(note.duration) % 4, `note duration ${note.duration} aligned`).toBe(0)
+      expect(Number(note.duration)).toBeGreaterThanOrEqual(4)
+    }
+    await H.waitFor(
+      "recording preview cleared after stop",
+      async () => (await page.locator("#seq-grid .roll-cell.preview").count()) === 0,
+    )
+
+    // The whole take is one undoable edit.
+    await page.locator("#seq-undo").click()
+    await H.waitSeq(
+      "undo cleared the recorded take",
+      (s) => laneNotes(s, chan).length === 0,
+      temp.index,
+    )
+    await page.locator("#seq-redo").click()
+    await H.waitSeq(
+      "redo restored the recorded take",
+      (s) => laneNotes(s, chan).length >= 2,
+      temp.index,
+    )
+    expect(desktop.errors).toEqual([])
+  } finally {
+    if (desktop) await desktop.close()
+    await H.http("POST", "/api/seq/scene/stop", {}).catch(() => {})
+    await H.removeTempSceneByName(temp.name).catch(() => {})
+  }
 })
 
 browserTest("overlays, compact pages, devices and backup hint render", async () => {
