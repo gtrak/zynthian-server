@@ -92,12 +92,33 @@ const seqPoll = (scene: number) =>
     )
   })
 
+const nowMs = (): number => (typeof performance !== "undefined" ? performance.now() : 0)
+
+/** Event.timeStamp is normally the same performance-clock origin as
+ * performance.now()/rAF; fall back to receipt time if a browser reports a
+ * different epoch (older Safari) so a stray timestamp cannot fling a note. */
+const eventAtMs = (timeStamp: number | undefined): number => {
+  const now = nowMs()
+  return typeof timeStamp === "number" && Number.isFinite(timeStamp) && Math.abs(timeStamp - now) < 1000
+    ? timeStamp
+    : now
+}
+
 const seqPlayheadPoll = (phrase: number) =>
   Effect.gen(function*() {
     const api = yield* Api
+    const startedAt = nowMs()
     return yield* api.seqPlayheadAt(phrase).pipe(
       Effect.match({
-        onSuccess: (playhead) => AppMessage.SeqPlayheadPolled({ phrase, playhead }),
+        onSuccess: (playhead) => {
+          const atMs = nowMs()
+          return AppMessage.SeqPlayheadPolled({
+            phrase,
+            playhead,
+            atMs,
+            rttMs: Math.max(0, atMs - startedAt),
+          })
+        },
         onFailure: (e) => AppMessage.SeqPollFailed({ message: e.message, phrase }),
       }),
     )
@@ -231,11 +252,16 @@ export const AppNoDeps = Html.component({
             ctrl: payload.ctrl,
             alt: payload.alt,
             meta: payload.meta,
+            timeStamp: eventAtMs(payload.timeStamp),
           }),
         { preventDefault: true },
       ),
       HtmlSubscription.onDocument("keyup", (payload) =>
-        keyUpMessage(model, { key: payload.key, editable: payload.editable }),
+        keyUpMessage(model, {
+          key: payload.key,
+          editable: payload.editable,
+          timeStamp: eventAtMs(payload.timeStamp),
+        }),
       ),
     ]
     // Scene polling stops while a scene mutation/load or an edit is in flight
@@ -250,7 +276,10 @@ export const AppNoDeps = Html.component({
     if (model.seq.playing && model.seq.pending === 0) {
       subs.push(
         Subscription.make("poll-seq-playhead", model.seqScene, (phrase) =>
-          pollStream(Duration.millis(250), seqPlayheadPoll(phrase)),
+          Stream.concat(
+            Stream.fromEffect(seqPlayheadPoll(phrase)),
+            pollStream(Duration.millis(1000), seqPlayheadPoll(phrase)),
+          ),
         ),
       )
     }

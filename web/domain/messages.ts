@@ -83,7 +83,12 @@ export const AppMessage = UiSchema.TaggedEnum({
   MpkActionCompleted: { mpk: MpkState },
   MpkActionFailed: { message: Schema.String },
   SeqStatePolled: { state: SeqState },
-  SeqPlayheadPolled: { phrase: Schema.Int, playhead: SeqPlayhead },
+  SeqPlayheadPolled: {
+    phrase: Schema.Int,
+    playhead: SeqPlayhead,
+    atMs: Schema.optional(Schema.Number),
+    rttMs: Schema.optional(Schema.Number),
+  },
   SeqPollFailed: { message: Schema.String, phrase: Schema.optional(Schema.Int) },
   MidiConnectionChanged: { connected: Schema.Boolean },
   MidiTapReceived: { dev: Schema.Int, bytes: Schema.Array(Schema.Int) },
@@ -159,10 +164,20 @@ export const AppMessage = UiSchema.TaggedEnum({
   SelectedMpkPadsChan: { chan: Null(Schema.Int) },
   SelectedMpkKnobAction: { index: Schema.Int, action: MpkKnobAction },
   CanvasResized: { width: Schema.Number, height: Schema.Number },
-  CanvasPointerDown: { pointerId: Schema.Int, x: Schema.Number, y: Schema.Number },
-  CanvasPointerMove: { pointerId: Schema.Int, x: Schema.Number, y: Schema.Number },
-  CanvasPointerUp: { pointerId: Schema.Int },
-  CanvasPointerCancel: { pointerId: Schema.Int },
+  CanvasPointerDown: {
+    pointerId: Schema.Int,
+    x: Schema.Number,
+    y: Schema.Number,
+    atMs: Schema.optional(Schema.Number),
+  },
+  CanvasPointerMove: {
+    pointerId: Schema.Int,
+    x: Schema.Number,
+    y: Schema.Number,
+    atMs: Schema.optional(Schema.Number),
+  },
+  CanvasPointerUp: { pointerId: Schema.Int, atMs: Schema.optional(Schema.Number) },
+  CanvasPointerCancel: { pointerId: Schema.Int, atMs: Schema.optional(Schema.Number) },
 
   // ---- computer keyboard shortcuts ---------------------------------------
   ShortcutCloseSheet: {},
@@ -170,8 +185,12 @@ export const AppMessage = UiSchema.TaggedEnum({
   ShortcutToggleSeqPlay: {},
   ShortcutTogglePadMode: {},
   ShortcutOctaveShift: { delta: Schema.Int },
-  ShortcutKeyDown: { key: Schema.String, semitone: Schema.Int },
-  ShortcutKeyUp: { key: Schema.String },
+  ShortcutKeyDown: {
+    key: Schema.String,
+    semitone: Schema.Int,
+    atMs: Schema.optional(Schema.Number),
+  },
+  ShortcutKeyUp: { key: Schema.String, atMs: Schema.optional(Schema.Number) },
   WindowBlurred: {},
 
   // ---- decks / rack ------------------------------------------------------
@@ -311,7 +330,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   UpdatedSeqRecordCountIn: { value: Schema.String },
   UpdatedSeqRecordQuantize: { value: Schema.String },
   SeqRecordFetched: { status: SeqRecordStatus },
-  SeqRecordStarted: { status: SeqRecordStatus },
+  SeqRecordStarted: { status: SeqRecordStatus, atMs: Schema.optional(Schema.Number) },
   SeqRecordStopped: {
     status: SeqRecordStatus,
     recorded: Schema.Int,

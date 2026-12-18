@@ -96,11 +96,18 @@ or served to the browser.
   addon socket (`/run/zynthian-bridge/seq.sock`), the `/api/seq/*` mapping onto `zynseq`'s
   phrase/pattern layout (scene = phrase index in scene 0; deck lane = channel), plus scene
   CRUD/play, ordered batches, undo/redo bookkeeping, timing and `webui-seq.json` metadata.
-* **`seq_record.rs`** — server-side MIDI take recorder: drains the JACK record queue
+* **`seq_record.rs`** — MIDI take recorder: drains the JACK record queue
   (plus raw native-routed hardware taps), tracks held notes, applies count-in gating
   and quantises both note starts and durations to the grid aligned to transport start,
   exposes a live quantized preview in `/api/seq/record`, and finalises takes (including
-  held notes) into deck patterns with undo snapshots.
+  held notes and client-captured browser notes merged on stop) into deck patterns with
+  undo snapshots. `clientCapture` takes skip browser `tx_synth` capture so the browser
+  can own keyboard timing without duplicates while hardware routes still capture.
+* **Client playhead clock** — `/api/seq/playhead` returns fractional engine step
+  positions plus tempo/steps-per-beat; `web/core/sequencer.ts` anchors a
+  `performance.now()` clock from each RTT-corrected sync, and `SeqPlayheadMount`
+  animates the roll cursor at frame rate while client keyboard recording uses the
+  same clock for immediate quantized previews.
 * **`seq_arrangement.rs`** — persisted song arrangement chain (scenes + repeats + loop)
   in `webui-seq.json` and a bounded runner that advances scenes on cycle boundaries and
   stops cleanly on external transport stop/update.

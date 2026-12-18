@@ -148,11 +148,18 @@ ghost notes, slides, colour groups or velocity lanes yet):
   unit, so every recorded note is visibly aligned to the quantize grid (and
   its duration is a grid multiple). Count-in bars only gate input; timestamps
   stay aligned with the running transport playhead.
-- **Live preview** — while recording, the server reports quantized notes
-  captured so far (plus held notes as provisional grid-length previews) and the
-  roll renders them as dashed orange preview cells on the focused lane. They
-  replace the real pattern cells when the take stops. Held notes are finalized
-  at stop/CC instead of being dropped.
+- **Client-side clock & live preview** — the roll playhead is animated
+  client-side: `/api/seq/playhead` supplies a fractional step + tempo +
+  steps-per-beat, which anchors a local `performance.now()` clock; a
+  requestAnimationFrame overlay moves the cursor smoothly between sparse syncs
+  (small network-jitter drift is ignored to avoid twitching). Browser
+  keyboard/pointer notes use the same clock for note-on/off timestamps and
+  grid quantization, so quantized preview cells (including held notes) appear
+  immediately and stay aligned with the visible cursor. On stop the client
+  sends its notes with the request; the server merges them with
+  hardware-captured notes and commits one undoable take. Hardware/routed MIDI
+  remains server-captured and reported through the status preview. Held notes
+  are finalized at stop/CC/blur instead of being dropped.
 - **Overdub / replace and undo** — takes overdub by default (or clear the lane
   first / use the API `replace` flag); each finalized take is one undoable
   engine snapshot.

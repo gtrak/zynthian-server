@@ -299,6 +299,8 @@ export const RawSeqPlayheadDeck = Schema.Struct({
   chan: Schema.Number,
   play_state: Opt(Schema.Number),
   play_step: Opt(Schema.Number),
+  position: Opt(Schema.Number),
+  play_position: Opt(Schema.Number),
 })
 export const RawSeqPlayhead = Schema.Struct({
   ok: Opt(Schema.Boolean),
@@ -307,6 +309,11 @@ export const RawSeqPlayhead = Schema.Struct({
   playing: Opt(Schema.Boolean),
   playing_sequences: Opt(Schema.Number),
   step: Opt(Schema.Number),
+  position: Opt(Schema.Number),
+  tempo: Opt(Schema.Number),
+  bpb: Opt(Schema.Number),
+  steps_per_beat: Opt(Schema.Number),
+  stepsPerBeat: Opt(Schema.Number),
   decks: Opt(Schema.Array(RawSeqPlayheadDeck)),
 })
 export type RawSeqPlayhead = typeof RawSeqPlayhead.Type
@@ -826,20 +833,38 @@ export const normalizeSeqState = (raw: RawSeqState): SeqState => ({
   decks: (raw.decks ?? []).map(normalizeSeqDeck),
 })
 
-export const normalizeSeqPlayhead = (raw: RawSeqPlayhead): SeqPlayhead => ({
-  ok: raw.ok !== false,
-  beat: Math.max(0, Math.round(raw.beat ?? 0)),
-  playing: raw.playing === true,
-  playingSequences: Math.max(0, Math.round(raw.playing_sequences ?? 0)),
-  step: Math.max(0, Math.round(raw.step ?? 0)),
-  decks: (raw.decks ?? []).map(
-    (d): SeqPlayheadDeck => ({
+const finiteNumberOr = (value: number | undefined, fallback: number): number =>
+  typeof value === "number" && Number.isFinite(value) ? value : fallback
+
+export const normalizeSeqPlayhead = (raw: RawSeqPlayhead): SeqPlayhead => {
+  const step = Math.max(0, Math.round(raw.step ?? 0))
+  const decks = (raw.decks ?? []).map((d): SeqPlayheadDeck => {
+    const playStep = Math.max(0, Math.round(d.play_step ?? 0))
+    const position = finiteNumberOr(d.position ?? d.play_position, playStep)
+    return {
       chan: clamp(Math.round(d.chan), 0, 15),
       playState: Math.max(0, Math.round(d.play_state ?? 0)),
-      playStep: Math.max(0, Math.round(d.play_step ?? 0)),
-    }),
-  ),
-})
+      playStep,
+      position: Math.max(0, position),
+    }
+  })
+  const position = Math.max(0, finiteNumberOr(raw.position, step))
+  const tempoRaw = finiteNumberOr(raw.tempo, 120)
+  const bpbRaw = finiteNumberOr(raw.bpb, 4)
+  const spbRaw = finiteNumberOr(raw.steps_per_beat ?? raw.stepsPerBeat, 4)
+  return {
+    ok: raw.ok !== false,
+    beat: Math.max(0, Math.round(raw.beat ?? 0)),
+    playing: raw.playing === true,
+    playingSequences: Math.max(0, Math.round(raw.playing_sequences ?? 0)),
+    step,
+    position,
+    tempo: tempoRaw > 0 ? tempoRaw : 120,
+    bpb: clamp(Math.round(bpbRaw), 1, 64),
+    stepsPerBeat: Math.max(0, Math.round(spbRaw)),
+    decks,
+  }
+}
 
 const seqSceneName = (raw: string | null | undefined, index: number): string => {
   const trimmed = (raw ?? "").trim()

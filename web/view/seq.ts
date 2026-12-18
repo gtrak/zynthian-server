@@ -18,6 +18,7 @@ import {
   noteSpan,
   seqArrangementStatusText,
   seqLaneNotes,
+  seqRecordClientPreview,
   seqLengthChoices,
   seqRecordStatusText,
   seqTimingFieldText,
@@ -31,7 +32,7 @@ import {
 } from "../core/prefs.js"
 import { isCompactViewport } from "../core/navigation.js"
 import { FocusInputMount } from "../mounts/focus.js"
-import { RollDragMount, rollEventToMessage } from "../mounts/roll.js"
+import { RollDragMount, SeqPlayheadMount, rollEventToMessage } from "../mounts/roll.js"
 import { Mount } from "effect/ui"
 
 type H = Html.H<AppMessage>
@@ -840,7 +841,7 @@ const rollTools = (h: H, model: AppModel, low: number, high: number, lane: SeqLa
   )
 }
 
-const deckCells = (h: H, model: AppModel, deck: Deck, cols: number, lane: SeqLane) => {
+const deckCells = (h: H, deck: Deck, cols: number, lane: SeqLane) => {
   const nodes = [
     h.div.class("seq-row-head").children(
       h.span.class("seq-deck").children(deckTitle(deck)),
@@ -862,16 +863,9 @@ const deckCells = (h: H, model: AppModel, deck: Deck, cols: number, lane: SeqLan
   for (let step = 0; step < cols; step++) {
     const beyond = lane.steps > 0 && step >= lane.steps
     const on = notesAt(lane, step).length > 0
-    const playing = model.seq.playing && model.seq.step === step
     nodes.push(
       h.button
-        .class(
-          "seq-cell",
-          on && "on",
-          step % 4 === 0 && "beat",
-          beyond && "out",
-          playing && "playing",
-        )
+        .class("seq-cell", on && "on", step % 4 === 0 && "beat", beyond && "out")
         .attrs({
           type: "button",
           "data-deck": String(deck.id),
@@ -913,7 +907,7 @@ export const seqNode = (h: H, model: AppModel) => {
     const select = model.seq.rollTool === "select"
     const previewNotes =
       model.seq.record.recording && model.seq.record.phrase === model.seqScene
-        ? model.seq.record.notes.filter((n) => n.chan === deckChannel(focus))
+        ? seqRecordClientPreview(model.seq.record).filter((n) => n.chan === deckChannel(focus))
         : []
     const previewLane: SeqLane | null =
       previewNotes.length > 0 ? { ...lane, meta: previewNotes } : null
@@ -937,11 +931,10 @@ export const seqNode = (h: H, model: AppModel) => {
         .children(""),
     )
     for (let step = 0; step < steps; step++) {
-      const playing = model.seq.playing && model.seq.step === step
       const range = inRange(step)
       nodes.push(
         h.button
-          .class("roll-ruler-cell", step % 4 === 0 && "beat", range && "range", playing && "playing")
+          .class("roll-ruler-cell", step % 4 === 0 && "beat", range && "range")
           .style({ gridColumn: colFor(step), gridRow: "1" })
           .attrs({
             type: "button",
@@ -991,7 +984,6 @@ export const seqNode = (h: H, model: AppModel) => {
         const previewCovering = previewLane === null ? null : noteCovering(previewLane, step, note)
         const preview = previewCovering !== null
         const previewTail = preview && previewCovering.step < step
-        const playing = model.seq.playing && model.seq.step === step
         const ariaLabel =
           covering !== null
             ? `${deckTitle(focus)} step ${step + 1} note ${noteLabel(note)} ${start ? "start on" : "tail on"} velocity ${covering.velocity} duration ${covering.duration}`
@@ -1008,7 +1000,6 @@ export const seqNode = (h: H, model: AppModel) => {
               tail && "tail",
               black && "black",
               step % 4 === 0 && "beat",
-              playing && "playing",
               selected && "selected",
               preview && "preview",
               previewTail && "preview-tail",
@@ -1167,10 +1158,36 @@ export const seqNode = (h: H, model: AppModel) => {
     const cols = Math.max(model.seq.length, 1)
     for (const d of ds) {
       const lane = laneForDeck(model.seq, ds, d.id).lane
-      gridChildren.push(...deckCells(h, model, d, cols, lane))
+      gridChildren.push(...deckCells(h, d, cols, lane))
     }
   }
 
+  const focusChan = focus !== null ? deckChannel(focus) : -1
+  const clock = model.seq.clock
+  const playheadAnchor =
+    clock.anchors.find((a) => a.chan === focusChan) ?? clock.anchors[0]
+  const playheadPlaying =
+    model.seq.playing &&
+    clock.playing &&
+    clock.synced &&
+    playheadAnchor !== undefined
+  if (ds.length > 0 && playheadPlaying) {
+    gridChildren.push(
+      h.div
+        .id("seq-playhead")
+        .class("seq-playhead")
+        .attrs({ "aria-hidden": "true" })
+        .onMount(
+          SeqPlayheadMount({
+            playing: playheadPlaying,
+            anchorStep: playheadAnchor?.step ?? 0,
+            anchorAtMs: clock.atMs,
+            stepMs: clock.stepMs,
+            length: playheadAnchor?.len ?? steps,
+          }),
+        ),
+    )
+  }
   const grid = roll
     ? h.div
         .id("seq-grid")

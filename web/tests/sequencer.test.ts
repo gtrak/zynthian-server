@@ -24,6 +24,8 @@ import {
   seqPollFailed,
   seqPollPlayhead,
   seqPollState,
+  quantizeRecordNote,
+  seqClockPosition,
   seqRollClearSelection,
   seqRollCopy,
   seqRollCut,
@@ -482,6 +484,39 @@ describe("drag piano roll pure core", () => {
       2,
     )
     expect(inverted.rollSelection).toEqual([{ step: 6, note: 64 }])
+  })
+
+  test("client clock evaluates fractional steps and quantizes start/duration to grid", () => {
+    const clock = {
+      playing: true,
+      synced: true,
+      atMs: 1000,
+      stepMs: 125,
+      anchors: [{ chan: 2, step: 3.5, len: 16 }],
+      length: 16,
+    }
+    const pos = seqClockPosition(clock, 2, 1250)
+    expect(pos.raw).toBeCloseTo(5.5, 6)
+    expect(pos.wrapped).toBeCloseTo(5.5, 6)
+    expect(pos.step).toBe(5)
+    expect(pos.len).toBe(16)
+    const wrapped = seqClockPosition({ ...clock, anchors: [{ chan: 2, step: 15.5, len: 16 }] }, 2, 1125)
+    expect(wrapped.wrapped).toBeCloseTo(0.5, 6)
+    expect(wrapped.step).toBe(0)
+    expect(seqClockPosition({ ...clock, playing: false }, 2, 1250)).toEqual({
+      raw: 0,
+      wrapped: 0,
+      step: 0,
+      len: 16,
+    })
+
+    expect(quantizeRecordNote(2.4, 6.2, 4, 16)).toEqual({ step: 4, duration: 4 })
+    expect(quantizeRecordNote(1.0, 7.0, 4, 16)).toEqual({ step: 0, duration: 8 })
+    expect(quantizeRecordNote(2.0, 2.1, 4, 16)).toEqual({ step: 4, duration: 4 })
+    expect(quantizeRecordNote(0.4, 1.8, 1, 16)).toEqual({ step: 0, duration: 2 })
+    expect(quantizeRecordNote(15.5, 16.2, 1, 16)).toEqual({ step: 0, duration: 1 })
+    expect(quantizeRecordNote(0.0, 100.0, 4, 16)).toEqual({ step: 0, duration: 16 })
+    expect(quantizeRecordNote(31.0, 34.0, 4, 32)).toEqual({ step: 0, duration: 4 })
   })
 
   test("move drag previews locally then commits one atomic Notes batch", () => {

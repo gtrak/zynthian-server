@@ -495,7 +495,18 @@ describe("server normalization", () => {
     expect(seq.decks[0]).toMatchObject({ chan: 2, stepsPerBeat: 4, clocksPerStep: 6, playState: 1, playStep: 3 })
     expect(seq.decks[0]?.notes[0]).toEqual({ step: 1, note: 127, velocity: 127, duration: -1 })
     const ph = normalizeSeqPlayhead({ ok: true, playing: true, step: 5, decks: [{ chan: 3, play_state: 1, play_step: 5 }] })
-    expect(ph).toEqual({ ok: true, beat: 0, playing: true, playingSequences: 0, step: 5, decks: [{ chan: 3, playState: 1, playStep: 5 }] })
+    expect(ph).toEqual({
+      ok: true,
+      beat: 0,
+      playing: true,
+      playingSequences: 0,
+      step: 5,
+      position: 5,
+      tempo: 120,
+      bpb: 4,
+      stepsPerBeat: 4,
+      decks: [{ chan: 3, playState: 1, playStep: 5, position: 5 }],
+    })
   })
   test("snapshot reply normalization exposes view and notices", () => {
     const reply = normalizeSnapReply({

@@ -27,10 +27,22 @@ import {
 
 type MountEvent =
   | { readonly _tag: "Resized"; readonly width: number; readonly height: number }
-  | { readonly _tag: "PointerDown"; readonly pointerId: number; readonly x: number; readonly y: number }
-  | { readonly _tag: "PointerMove"; readonly pointerId: number; readonly x: number; readonly y: number }
-  | { readonly _tag: "PointerUp"; readonly pointerId: number }
-  | { readonly _tag: "PointerCancel"; readonly pointerId: number }
+  | {
+      readonly _tag: "PointerDown"
+      readonly pointerId: number
+      readonly x: number
+      readonly y: number
+      readonly atMs: number
+    }
+  | {
+      readonly _tag: "PointerMove"
+      readonly pointerId: number
+      readonly x: number
+      readonly y: number
+      readonly atMs: number
+    }
+  | { readonly _tag: "PointerUp"; readonly pointerId: number; readonly atMs: number }
+  | { readonly _tag: "PointerCancel"; readonly pointerId: number; readonly atMs: number }
 
 const drawRound = (
   ctx: CanvasRenderingContext2D,
@@ -319,6 +331,10 @@ export const SurfaceCanvasMount = Mount.makeStream(
           const r = canvas.getBoundingClientRect()
           return { x: e.clientX - r.left, y: e.clientY - r.top }
         }
+        const eventAtMs = (e: Event): number => {
+          const now = typeof performance !== "undefined" ? performance.now() : 0
+          return Number.isFinite(e.timeStamp) && Math.abs(e.timeStamp - now) < 1000 ? e.timeStamp : now
+        }
         const emitSize = (): void => {
           const r = canvas.getBoundingClientRect()
           const size = effectiveCanvasSize(r.width, r.height)
@@ -342,17 +358,30 @@ export const SurfaceCanvasMount = Mount.makeStream(
           } catch {
             /* capture unavailable */
           }
-          Queue.offerUnsafe(queue, { _tag: "PointerDown", pointerId: e.pointerId, x: p.x, y: p.y })
+          Queue.offerUnsafe(queue, {
+            _tag: "PointerDown",
+            pointerId: e.pointerId,
+            x: p.x,
+            y: p.y,
+            atMs: eventAtMs(e),
+          })
           e.preventDefault()
         }
         const onMove = (e: PointerEvent): void => {
           const p = local(e)
-          Queue.offerUnsafe(queue, { _tag: "PointerMove", pointerId: e.pointerId, x: p.x, y: p.y })
+          Queue.offerUnsafe(queue, {
+            _tag: "PointerMove",
+            pointerId: e.pointerId,
+            x: p.x,
+            y: p.y,
+            atMs: eventAtMs(e),
+          })
         }
         const onUp = (e: PointerEvent): void => {
           Queue.offerUnsafe(queue, {
             _tag: e.type === "pointercancel" ? "PointerCancel" : "PointerUp",
             pointerId: e.pointerId,
+            atMs: eventAtMs(e),
           })
         }
         const onContext = (e: Event): void => e.preventDefault()
@@ -408,16 +437,21 @@ export const canvasEventToMessage = (event: MountEvent): AppMessage => {
         pointerId: event.pointerId,
         x: event.x,
         y: event.y,
+        atMs: event.atMs,
       })
     case "PointerMove":
       return AppMessageSchema.CanvasPointerMove({
         pointerId: event.pointerId,
         x: event.x,
         y: event.y,
+        atMs: event.atMs,
       })
     case "PointerUp":
-      return AppMessageSchema.CanvasPointerUp({ pointerId: event.pointerId })
+      return AppMessageSchema.CanvasPointerUp({ pointerId: event.pointerId, atMs: event.atMs })
     case "PointerCancel":
-      return AppMessageSchema.CanvasPointerCancel({ pointerId: event.pointerId })
+      return AppMessageSchema.CanvasPointerCancel({
+        pointerId: event.pointerId,
+        atMs: event.atMs,
+      })
   }
 }

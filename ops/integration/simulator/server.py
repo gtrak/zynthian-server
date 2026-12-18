@@ -336,6 +336,7 @@ def build_seed() -> dict:
             "tempo": 120.0,
             "bpb": 4,
             "beat": 1,
+            "transport_started_at": None,
             "timing": {
                 "metronomeMode": 0,
                 "metronomeVolume": 1.0,
@@ -353,6 +354,7 @@ def build_seed() -> dict:
                 "recorded": 0,
                 "elapsed_secs": 0.0,
                 "started_at": None,
+                "clientCapture": False,
                 "held": {},
                 "notes": [],
             },
@@ -1119,6 +1121,18 @@ def scene_lane(sim: dict, phrase: int, chan: int) -> dict:
     return lanes[chan]
 
 
+def seq_transport_clock(sim: dict) -> dict | None:
+    started = sim["seq"].get("transport_started_at")
+    if started is None:
+        return None
+    tempo = float(sim["seq"].get("tempo", 120.0) or 120.0)
+    if not math.isfinite(tempo) or tempo <= 0:
+        tempo = 120.0
+    elapsed = max(0.0, time.time() - float(started))
+    step_secs = 60.0 / tempo / float(STEPS_PER_BEAT)
+    return {"elapsed": elapsed, "step_secs": step_secs, "step_float": elapsed / step_secs}
+
+
 def seq_state_view(sim: dict, phrase: int) -> dict:
     scenes = sim["seq"]["scenes"]
     count = len(scenes)
@@ -1131,6 +1145,7 @@ def seq_state_view(sim: dict, phrase: int) -> dict:
             lane = scene["lanes"].get(chan)
             if lane and lane.get("play_state", 0) != 0:
                 playing_sequences += 1
+    clock = seq_transport_clock(sim)
     decks = []
     for chan in channels:
         lane = scene_lane(sim, phrase, chan)
@@ -1139,6 +1154,10 @@ def seq_state_view(sim: dict, phrase: int) -> dict:
             [deep(n) for n in lane.get("notes", [])],
             key=lambda n: (n.get("step", 0), n.get("note", 0)),
         )
+        play_state = int(lane.get("play_state", 0))
+        play_position = 0.0
+        if play_state != 0 and clock is not None and steps > 0:
+            play_position = clock["step_float"] % steps
         decks.append(
             {
                 "chan": chan,
@@ -1151,13 +1170,13 @@ def seq_state_view(sim: dict, phrase: int) -> dict:
                 "steps": steps,
                 "steps_per_beat": STEPS_PER_BEAT,
                 "clocks_per_step": CLOCKS_PER_STEP,
-                "play_state": int(lane.get("play_state", 0)),
-                "play_step": 0,
+                "play_state": play_state,
+                "play_step": int(play_position),
                 "notes": notes,
             }
         )
     playing = any(d["play_state"] != 0 for d in decks)
-    step = 0
+    step = next((d["play_step"] for d in decks if d["play_state"] != 0), 0)
     return {
         "ok": True,
         "scene": 0,
@@ -1194,6 +1213,7 @@ def stop_all_playback(sim: dict) -> None:
     for scene in sim["seq"]["scenes"]:
         for lane in scene["lanes"].values():
             lane["play_state"] = 0
+    sim["seq"]["transport_started_at"] = None
 
 
 def play_scene(sim: dict, index: int) -> dict:
@@ -1205,6 +1225,7 @@ def play_scene(sim: dict, index: int) -> dict:
     for chan in channels:
         lane = scene_lane(sim, index, chan)
         lane["play_state"] = 1
+    sim["seq"]["transport_started_at"] = time.time()
     sim["seq"]["active"] = index
     touch(sim)
     return seq_state_view(sim, index)
@@ -1230,12 +1251,15 @@ def seq_transport(sim: dict, action: str) -> dict:
         action = "stop" if any_playing else "start"
     if action == "start":
         channels = live_deck_channels(sim)
+        stop_all_playback(sim)
         for chan in channels:
             lane = scene_lane(sim, 0, chan)
             lane["play_state"] = 1
+        sim["seq"]["transport_started_at"] = time.time()
         sim["seq"]["playing"] = True
     else:
         stop_all_playback(sim)
+        sim["seq"]["playing"] = False
     touch(sim)
     return seq_state_view(sim, 0)
 
@@ -1694,7 +1718,7 @@ def record_status(sim: dict) -> dict:
 def record_ws_midi(sim: dict, raw: bytes, now: float) -> None:
     """Capture channel MIDI sent from a browser keyboard into an active take."""
     rec = sim["seq"]["record"]
-    if not rec.get("recording"):
+    if not rec.get("recording") or rec.get("clientCapture"):
         return
     elapsed = record_elapsed(sim, rec, now)
     if elapsed < record_count_in_secs(sim, rec):
@@ -1743,6 +1767,48 @@ def record_ws_release_all(sim: dict, now: float) -> None:
     record_finish_held(sim, rec, record_elapsed(sim, rec, now))
 
 
+def parse_client_notes_sim(raw, default_chan: int | None = None) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ApiError(400, "notes must be an array")
+    if len(raw) > 4096:
+        raise ApiError(400, "client notes batch too large (max 4096)")
+    out = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ApiError(400, "each note must be an object")
+        chan = entry.get("chan", default_chan)
+        step = entry.get("step")
+        note = entry.get("note")
+        if not isinstance(chan, int) or isinstance(chan, bool) or not (0 <= chan <= 15):
+            raise ApiError(400, "note chan out of range 0..15")
+        if not isinstance(step, int) or isinstance(step, bool) or not (0 <= step <= 4095):
+            raise ApiError(400, "note step out of range 0..4095")
+        if not isinstance(note, int) or isinstance(note, bool) or not (0 <= note <= 127):
+            raise ApiError(400, "note pitch out of range 0..127")
+        velocity = entry.get("velocity", 100)
+        if isinstance(velocity, bool) or not isinstance(velocity, (int, float)) or not math.isfinite(velocity):
+            raise ApiError(400, "note velocity out of range 0..127")
+        velocity = max(1, min(127, int(velocity)))
+        duration = entry.get("duration")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+            raise ApiError(400, "note duration must be a number")
+        duration = float(duration)
+        if not math.isfinite(duration) or not (0 < duration <= 1024):
+            raise ApiError(400, f"note duration {duration} out of range (0, 1024]")
+        out.append(
+            {
+                "chan": int(chan),
+                "step": int(step),
+                "note": int(note),
+                "velocity": velocity,
+                "duration": duration,
+            }
+        )
+    return out
+
+
 def seq_record(sim: dict, body: dict) -> dict:
     action = body.get("action")
     rec = sim["seq"]["record"]
@@ -1764,6 +1830,7 @@ def seq_record(sim: dict, body: dict) -> dict:
         if isinstance(quantize, bool) or not isinstance(quantize, int) or quantize not in (1, 2, 3, 4, 6, 8, 16):
             raise ApiError(400, "quantize must be one of 1,2,3,4,6,8,16")
         replace = body.get("replace", False) is True
+        client_capture = body.get("clientCapture", False) is True
         play_scene(sim, phrase)
         rec.update(
             {
@@ -1776,6 +1843,7 @@ def seq_record(sim: dict, body: dict) -> dict:
                 "recorded": 0,
                 "elapsed_secs": 0.0,
                 "started_at": time.time(),
+                "clientCapture": client_capture,
                 "held": {},
                 "notes": [],
             }
@@ -1791,6 +1859,17 @@ def seq_record(sim: dict, body: dict) -> dict:
         elapsed = record_elapsed(sim, rec, now)
         record_finish_held(sim, rec, elapsed)
         phrase = int(rec["phrase"])
+        client_notes = parse_client_notes_sim(body.get("notes"))
+        for note in client_notes:
+            if rec.get("chan") is not None and int(note["chan"]) != int(rec["chan"]):
+                continue
+            if int(note["chan"]) not in live_deck_channels(sim):
+                continue
+            lane = scene_lane(sim, phrase, int(note["chan"]))
+            steps = max(1, int(lane.get("steps", DEFAULT_STEPS) or DEFAULT_STEPS))
+            note["step"] = int(note["step"]) % steps
+            note["duration"] = float(max(1.0, min(float(steps), float(note["duration"]))))
+            rec.setdefault("notes", []).append(note)
         by_key = {}
         for note in rec.get("notes", []):
             by_key[(int(note["chan"]), int(note["step"]), int(note["note"]))] = deep(note)
@@ -1825,6 +1904,7 @@ def seq_record(sim: dict, body: dict) -> dict:
         rec["started_at"] = None
         rec["held"] = {}
         rec["notes"] = []
+        rec["clientCapture"] = False
         status = record_status(sim)
         status.update(
             {
@@ -1840,6 +1920,7 @@ def seq_record(sim: dict, body: dict) -> dict:
         rec["recorded"] = 0
         rec["elapsed_secs"] = 0.0
         rec["started_at"] = None
+        rec["clientCapture"] = False
         rec["held"] = {}
         rec["notes"] = []
         touch(sim)
@@ -3125,17 +3206,37 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, f"phrase {phrase} does not exist")
                 view = seq_state_view(SIM, phrase)
                 channels = live_deck_channels(SIM)
+                clock = seq_transport_clock(SIM) if view["playing"] else None
+                decks = []
+                for chan, d in zip(channels, view["decks"]):
+                    steps = max(1, int(d.get("steps", DEFAULT_STEPS) or DEFAULT_STEPS))
+                    pos = (
+                        float(clock["step_float"]) % steps
+                        if clock is not None and int(d["play_state"]) != 0
+                        else 0.0
+                    )
+                    decks.append(
+                        {
+                            "chan": chan,
+                            "play_state": d["play_state"],
+                            "play_step": int(pos),
+                            "position": pos,
+                        }
+                    )
+                root = next((d for d in decks if int(d["play_state"]) != 0), None)
+                root_pos = float(root["position"]) if root else 0.0
                 self.send_json(
                     {
                         "ok": True,
                         "beat": view["beat"],
                         "playing": view["playing"],
                         "playing_sequences": view["playing_sequences"],
-                        "step": view["step"],
-                        "decks": [
-                            {"chan": chan, "play_state": d["play_state"], "play_step": d["play_step"]}
-                            for chan, d in zip(channels, view["decks"])
-                        ],
+                        "step": int(root["play_step"]) if root else 0,
+                        "position": root_pos,
+                        "tempo": float(SIM["seq"]["tempo"]),
+                        "bpb": int(SIM["seq"].get("bpb", 4)),
+                        "steps_per_beat": STEPS_PER_BEAT,
+                        "decks": decks,
                     }
                 )
             elif path == "/api/seq/timing":

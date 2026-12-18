@@ -534,6 +534,8 @@ export const SeqPlayheadDeck = Schema.Struct({
   chan: Schema.Int,
   playState: Schema.Int,
   playStep: Schema.Int,
+  /** Fractional engine step position for the client-side playhead clock. */
+  position: Schema.Number,
 })
 export type SeqPlayheadDeck = typeof SeqPlayheadDeck.Type
 
@@ -543,9 +545,42 @@ export const SeqPlayhead = Schema.Struct({
   playing: Schema.Boolean,
   playingSequences: Schema.Int,
   step: Schema.Int,
+  position: Schema.Number,
+  tempo: Schema.Number,
+  bpb: Schema.Int,
+  stepsPerBeat: Schema.Int,
   decks: Schema.Array(SeqPlayheadDeck),
 })
 export type SeqPlayhead = typeof SeqPlayhead.Type
+
+/** Per-deck client-side playhead anchor: fractional step at clock.atMs. */
+export const SeqClockAnchor = Schema.Struct({
+  chan: Schema.Int,
+  step: Schema.Number,
+  len: Schema.Int,
+})
+export type SeqClockAnchor = typeof SeqClockAnchor.Type
+
+/** Client-side transport clock used to animate the playhead smoothly and to
+ * quantize client-recorded keyboard notes against the same timeline. */
+export const SeqClock = Schema.Struct({
+  playing: Schema.Boolean,
+  synced: Schema.Boolean,
+  atMs: Schema.Number,
+  stepMs: Schema.Number,
+  anchors: Schema.Array(SeqClockAnchor),
+  length: Schema.Int,
+})
+export type SeqClock = typeof SeqClock.Type
+
+export const EMPTY_SEQ_CLOCK: SeqClock = {
+  playing: false,
+  synced: false,
+  atMs: 0,
+  stepMs: 125,
+  anchors: [],
+  length: 16,
+}
 
 export const SeqSceneSummary = Schema.Struct({
   index: Schema.Int,
@@ -642,6 +677,18 @@ export const DEFAULT_SEQ_RECORD_STATUS: SeqRecordStatus = {
   notes: [],
 }
 
+/** Browser note held during a client-captured take (preview + completion). */
+export const SeqClientHeldNote = Schema.Struct({
+  chan: Schema.Int,
+  note: Schema.Int,
+  velocity: Schema.Int,
+  rawStart: Schema.Number,
+  step: Schema.Int,
+  duration: Schema.Number,
+  startedAtMs: Schema.Number,
+})
+export type SeqClientHeldNote = typeof SeqClientHeldNote.Type
+
 /** UI state for the recorder controls (`pending` counts in-flight actions). */
 export const SeqRecordState = Schema.Struct({
   recording: Schema.Boolean,
@@ -652,7 +699,16 @@ export const SeqRecordState = Schema.Struct({
   replace: Schema.Boolean,
   recorded: Schema.Int,
   elapsedSecs: Schema.Number,
+  /** Server-reported live preview (hardware/routed captures). */
   notes: Schema.Array(SeqRecordNote),
+  /** True while this browser records its own keyboard notes client-side. */
+  clientCapture: Schema.Boolean,
+  /** Completed quantized browser notes for the active take. */
+  clientNotes: Schema.Array(SeqRecordNote),
+  /** Currently held browser notes (provisional preview). */
+  held: Schema.Array(SeqClientHeldNote),
+  /** Client receipt timestamp used for count-in gating. */
+  takeStartedAtMs: Schema.Number,
   pending: Schema.Int,
   error: Schema.NullOr(Schema.String),
 })
@@ -668,6 +724,10 @@ export const EMPTY_SEQ_RECORD: SeqRecordState = {
   recorded: 0,
   elapsedSecs: 0,
   notes: [],
+  clientCapture: false,
+  clientNotes: [],
+  held: [],
+  takeStartedAtMs: 0,
   pending: 0,
   error: null,
 }
@@ -835,6 +895,8 @@ export const SeqModel = Schema.Struct({
   /** Active pointer gesture on the roll, cleared on pointer end/blur/scene change. */
   rollDrag: Schema.NullOr(SeqRollDrag),
   playSteps: Schema.Array(SeqPlayStep),
+  /** Client-side smooth transport clock anchored from fractional playhead polls. */
+  clock: SeqClock,
   notePrefs: Schema.Array(SeqNotePref),
   pending: Schema.Int,
   scenes: Schema.Array(SeqSceneSummary),
@@ -875,6 +937,7 @@ export const EMPTY_SEQ: SeqModel = {
   rollClipboard: [],
   rollDrag: null,
   playSteps: [],
+  clock: EMPTY_SEQ_CLOCK,
   notePrefs: [],
   pending: 0,
   scenes: [],

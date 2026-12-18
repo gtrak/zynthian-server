@@ -463,6 +463,24 @@ pub fn normalize_take_notes(notes: &[TakeNote]) -> Vec<TakeNote> {
     map.into_values().collect()
 }
 
+/// Merge browser-recorded client notes after server-captured notes so client
+/// timing wins on the same `(chan, step, note)`, filtering to accepted
+/// channels and clamping to each lane's shape.
+fn merge_client_notes(take: &ActiveTake, client_notes: Vec<TakeNote>) -> Vec<TakeNote> {
+    let mut combined = take.notes.clone();
+    for mut note in client_notes {
+        if !take.accepts_chan(note.chan) {
+            continue;
+        }
+        let shape = take.shape_for(note.chan);
+        let lane = shape.steps.max(1);
+        note.step %= lane;
+        note.duration = note.duration.clamp(1.0, lane as f32);
+        combined.push(note);
+    }
+    normalize_take_notes(&combined)
+}
+
 pub fn channels_with_notes(notes: &[TakeNote]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     for note in notes {
@@ -541,12 +559,16 @@ struct StartConfig {
     count_in: u8,
     quantize: u8,
     replace: bool,
+    /// Browser records its own keyboard notes client-side and submits them
+    /// on stop; RT capture still records hardware/routed MIDI but skips
+    /// browser-queued `tx_synth` notes to avoid duplicates.
+    client_capture: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum RecordRequest {
     Start(StartConfig),
-    Stop,
+    Stop { notes: Vec<TakeNote> },
     Cancel,
 }
 
@@ -606,13 +628,87 @@ fn parse_start_config(obj: &Value) -> Result<StartConfig, SeqApiError> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad_request("replace must be a boolean")),
     };
+    let client_capture = match obj.get("clientCapture") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad_request("clientCapture must be a boolean")),
+    };
     Ok(StartConfig {
         phrase,
         chan,
         count_in,
         quantize,
         replace,
+        client_capture,
     })
+}
+
+/// Parse browser-recorded notes sent with `action:"stop"` (client-side
+/// capture).  Entries are validated and clamped defensively; malformed entries
+/// are a 400 so a buggy client cannot silently corrupt a take.
+fn parse_client_notes(obj: &Value) -> Result<Vec<TakeNote>, SeqApiError> {
+    let Some(value) = obj.get("notes") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = value
+        .as_array()
+        .ok_or_else(|| bad_request("notes must be an array"))?;
+    if entries.len() > 4096 {
+        return Err(bad_request("client notes batch too large (max 4096)"));
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !entry.is_object() {
+            return Err(bad_request("each note must be an object"));
+        }
+        let chan = optional_u64(entry, "chan")?
+            .ok_or_else(|| bad_request("note chan is required"))?;
+        let chan = u8::try_from(chan)
+            .map_err(|_| bad_request(format!("note chan {chan} out of range 0..15")))?;
+        if chan > 15 {
+            return Err(bad_request(format!("note chan {chan} out of range 0..15")));
+        }
+        let step = optional_u64(entry, "step")?
+            .ok_or_else(|| bad_request("note step is required"))?;
+        let step = u32::try_from(step)
+            .map_err(|_| bad_request(format!("note step {step} out of range")))?;
+        if step > 4095 {
+            return Err(bad_request(format!("note step {step} out of range 0..4095")));
+        }
+        let note = optional_u64(entry, "note")?
+            .ok_or_else(|| bad_request("note pitch is required"))?;
+        let note = u8::try_from(note)
+            .map_err(|_| bad_request(format!("note pitch {note} out of range 0..127")))?;
+        if note > 127 {
+            return Err(bad_request(format!("note pitch {note} out of range 0..127")));
+        }
+        let velocity = optional_u64(entry, "velocity")?.unwrap_or(100);
+        let velocity = u8::try_from(velocity)
+            .map_err(|_| bad_request(format!("note velocity {velocity} out of range 0..127")))?
+            .clamp(1, 127);
+        let duration_raw = match entry.get("duration") {
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .ok_or_else(|| bad_request("note duration must be a number"))?,
+            _ => return Err(bad_request("note duration is required")),
+        };
+        if !duration_raw.is_finite() || !(0.0 < duration_raw && duration_raw <= 1024.0) {
+            return Err(bad_request(format!(
+                "note duration {duration_raw} out of range (0, 1024]"
+            )));
+        }
+        out.push(TakeNote {
+            chan,
+            step,
+            note,
+            velocity,
+            duration: duration_raw as f32,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_record_request(raw: &str) -> Result<RecordRequest, SeqApiError> {
@@ -625,7 +721,9 @@ fn parse_record_request(raw: &str) -> Result<RecordRequest, SeqApiError> {
     };
     match action {
         "start" => Ok(RecordRequest::Start(parse_start_config(&obj)?)),
-        "stop" => Ok(RecordRequest::Stop),
+        "stop" => Ok(RecordRequest::Stop {
+            notes: parse_client_notes(&obj)?,
+        }),
         "cancel" => Ok(RecordRequest::Cancel),
         other => Err(bad_request(format!(
             "unknown action '{other}' (expected start|stop|cancel)"
@@ -702,7 +800,7 @@ impl RecordHandle {
     pub async fn post(&self, body: &str) -> Result<Value, SeqApiError> {
         match parse_record_request(body)? {
             RecordRequest::Start(config) => self.start(config).await,
-            RecordRequest::Stop => self.stop().await,
+            RecordRequest::Stop { notes } => self.stop(notes).await,
             RecordRequest::Cancel => self.cancel().await,
         }
     }
@@ -756,11 +854,12 @@ impl RecordHandle {
             };
             inner.take = Some(take);
         }
-        self.bridge.set_recording(true);
+        self.bridge
+            .set_recording_mode(true, !config.client_capture);
         self.get()
     }
 
-    async fn stop(&self) -> Result<Value, SeqApiError> {
+    async fn stop(&self, client_notes: Vec<TakeNote>) -> Result<Value, SeqApiError> {
         let _op = self.op_lock.lock().await;
         let (take, status) = {
             let mut inner = self.lock();
@@ -805,7 +904,7 @@ impl RecordHandle {
         };
 
         let phrase = take.phrase;
-        let notes = normalize_take_notes(&take.notes);
+        let notes = merge_client_notes(&take, client_notes);
         let recorded = notes.len().min(usize::from(u16::MAX)) as u16;
         let channels = channels_with_notes(&notes);
 
@@ -1246,6 +1345,64 @@ mod tests {
     }
 
     #[test]
+    fn client_notes_merge_after_hardware_and_clamp_to_lane() {
+        let start = Instant::now();
+        let mut active = take(start, 0, 1);
+        active.notes.push(TakeNote {
+            chan: 0,
+            step: 2,
+            note: 60,
+            velocity: 80,
+            duration: 1.0,
+        });
+        let merged = merge_client_notes(
+            &active,
+            vec![
+                TakeNote {
+                    chan: 0,
+                    step: 2,
+                    note: 60,
+                    velocity: 100,
+                    duration: 4.0,
+                },
+                TakeNote {
+                    chan: 0,
+                    step: 31,
+                    note: 62,
+                    velocity: 90,
+                    duration: 99.0,
+                },
+                TakeNote {
+                    chan: 9,
+                    step: 1,
+                    note: 60,
+                    velocity: 90,
+                    duration: 1.0,
+                },
+            ],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                TakeNote {
+                    chan: 0,
+                    step: 2,
+                    note: 60,
+                    velocity: 100,
+                    duration: 4.0,
+                },
+                TakeNote {
+                    chan: 0,
+                    step: 15,
+                    note: 62,
+                    velocity: 90,
+                    duration: 16.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn notes_are_deduped_and_sorted_by_channel_step_note() {
         let notes = vec![
             TakeNote {
@@ -1375,6 +1532,7 @@ mod tests {
                 count_in: 0,
                 quantize: 1,
                 replace: false,
+                client_capture: false,
             })
         );
         assert_eq!(
@@ -1388,11 +1546,12 @@ mod tests {
                 count_in: 4,
                 quantize: 16,
                 replace: true,
+                client_capture: false,
             })
         );
         assert_eq!(
             parse_record_request("{\"action\":\"stop\"}").unwrap(),
-            RecordRequest::Stop
+            RecordRequest::Stop { notes: vec![] }
         );
         assert_eq!(
             parse_record_request("{\"action\":\"cancel\"}").unwrap(),
@@ -1410,7 +1569,32 @@ mod tests {
                 count_in: 0,
                 quantize: 1,
                 replace: false,
+                client_capture: false,
             })
+        );
+
+        assert!(matches!(
+            parse_record_request("{\"action\":\"start\",\"clientCapture\":true}").unwrap(),
+            RecordRequest::Start(StartConfig {
+                client_capture: true,
+                ..
+            })
+        ));
+        let client_notes = parse_record_request(
+            "{\"action\":\"stop\",\"notes\":[{\"chan\":2,\"step\":4,\"note\":60,\"velocity\":90,\"duration\":4}]}",
+        )
+        .unwrap();
+        assert_eq!(
+            client_notes,
+            RecordRequest::Stop {
+                notes: vec![TakeNote {
+                    chan: 2,
+                    step: 4,
+                    note: 60,
+                    velocity: 90,
+                    duration: 4.0,
+                }]
+            }
         );
 
         for bad in [
@@ -1431,6 +1615,10 @@ mod tests {
             "{\"action\":\"start\",\"quantize\":5}",
             "{\"action\":\"start\",\"quantize\":17}",
             "{\"action\":\"start\",\"replace\":\"yes\"}",
+            "{\"action\":\"start\",\"clientCapture\":\"yes\"}",
+            "{\"action\":\"stop\",\"notes\":{}}",
+            "{\"action\":\"stop\",\"notes\":[{\"chan\":16,\"step\":0,\"note\":60,\"duration\":1}]}",
+            "{\"action\":\"stop\",\"notes\":[{\"chan\":0,\"step\":0,\"note\":60,\"duration\":0}]}",
         ] {
             assert!(
                 matches!(parse_record_request(bad), Err(SeqApiError::BadRequest(_))),

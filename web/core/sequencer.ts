@@ -6,6 +6,9 @@ import type {
   Deck,
   SeqArrangementState,
   SeqArrangementView,
+  SeqClientHeldNote,
+  SeqClock,
+  SeqClockAnchor,
   SeqLane,
   SeqModel,
   SeqNoteRef,
@@ -16,6 +19,7 @@ import type {
   SeqState,
   SeqStepNotes,
   SeqNote,
+  SeqRecordNote,
   SeqRecordState,
   SeqRecordStatus,
   SeqTiming,
@@ -306,6 +310,75 @@ export const playStepFor = (seq: SeqModel, chan: number): number => {
   const step = seq.playSteps.find((p) => p.chan === chan)?.step
   if (seq.playing && step !== undefined) return step
   return seq.step > 0 ? seq.step : 0
+}
+
+export const laneStepsForChan = (seq: SeqModel, chan: number): number => {
+  const lane = seq.lanes.find((l) => l.chan === chan)
+  if (lane !== undefined && lane.steps > 0) return lane.steps
+  return seq.length > 0 ? seq.length : DEFAULT_STEPS
+}
+
+const positiveMod = (value: number, mod: number): number => {
+  if (!(mod > 0)) return 0
+  return ((value % mod) + mod) % mod
+}
+
+const shortestStepDiff = (observed: number, predicted: number, len: number): number => {
+  if (!(len > 0)) return observed - predicted
+  let diff = positiveMod(observed - predicted, len)
+  if (diff > len / 2) diff -= len
+  return diff
+}
+
+export interface SeqClockPosition {
+  /** Unwrapped fractional step (useful for durations). */
+  readonly raw: number
+  /** Fractional step wrapped into the lane loop (for the visual playhead). */
+  readonly wrapped: number
+  readonly step: number
+  readonly len: number
+}
+
+/** Evaluate the client transport clock at a local timestamp (ms, same origin
+ * as `performance.now()`, rAF timestamps and DOM event.timeStamp). */
+export const seqClockPosition = (
+  clock: SeqClock,
+  chan: number,
+  atMs: number,
+): SeqClockPosition => {
+  const anchor: SeqClockAnchor | undefined =
+    clock.anchors.find((a) => a.chan === chan) ?? clock.anchors[0]
+  const len = anchor !== undefined && anchor.len > 0 ? anchor.len : clock.length > 0 ? clock.length : DEFAULT_STEPS
+  if (!clock.playing || anchor === undefined) {
+    return { raw: 0, wrapped: 0, step: 0, len }
+  }
+  const stepMs = Number.isFinite(clock.stepMs) && clock.stepMs > 0 ? clock.stepMs : 125
+  const at = Number.isFinite(atMs) ? atMs : clock.atMs
+  const raw = anchor.step + (at - clock.atMs) / stepMs
+  const wrapped = positiveMod(raw, len)
+  return { raw, wrapped, step: Math.floor(wrapped), len }
+}
+
+/** Quantize a recorded note start/end to the grid, matching seq_record.rs:
+ * both boundaries round to the grid, start wraps into the lane, duration is a
+ * multiple of the grid unit (minimum one unit, clamped to the lane). */
+export const quantizeRecordNote = (
+  rawStartStep: number,
+  rawEndStep: number,
+  quantize: number,
+  laneSteps: number,
+): { readonly step: number; readonly duration: number } => {
+  const lane = Math.max(1, Math.floor(Number.isFinite(laneSteps) ? laneSteps : DEFAULT_STEPS))
+  const grid = Math.max(1, Math.floor(Number.isFinite(quantize) ? quantize : 1))
+  const startRaw = Number.isFinite(rawStartStep) && rawStartStep > 0 ? rawStartStep : 0
+  const endRaw = Number.isFinite(rawEndStep) && rawEndStep > startRaw ? rawEndStep : startRaw
+  const startUnits = Math.round(startRaw / grid)
+  let endUnits = Math.round(endRaw / grid)
+  if (endUnits <= startUnits) endUnits = startUnits + 1
+  const step = positiveMod(startUnits * grid, lane)
+  const unit = Math.min(grid, lane)
+  const span = Math.max(Math.min((endUnits - startUnits) * grid, lane), unit)
+  return { step, duration: span }
 }
 
 const stepInRange = (lane: SeqLane, step: number): boolean =>
@@ -1244,7 +1317,15 @@ export const seqSetLength = (
 export const seqStart = (seq: SeqModel): SeqTransition => {
   if (seq.playing) return { seq, requests: [] }
   return {
-    seq: addPending({ ...seq, playing: true, step: 0 }, 1),
+    seq: addPending(
+      {
+        ...seq,
+        playing: true,
+        step: 0,
+        clock: { ...seq.clock, playing: true, synced: false, anchors: [] },
+      },
+      1,
+    ),
     requests: [{ _tag: "Transport", action: "start" }],
   }
 }
@@ -1252,7 +1333,15 @@ export const seqStart = (seq: SeqModel): SeqTransition => {
 export const seqStop = (seq: SeqModel): SeqTransition => {
   if (!seq.playing) return { seq, requests: [] }
   return {
-    seq: addPending({ ...seq, playing: false, step: 0 }, 1),
+    seq: addPending(
+      {
+        ...seq,
+        playing: false,
+        step: 0,
+        clock: { ...seq.clock, playing: false, synced: false, anchors: [] },
+      },
+      1,
+    ),
     requests: [{ _tag: "Transport", action: "stop" }],
   }
 }
@@ -1294,22 +1383,113 @@ export const applySeqState = (
     length: Math.max(DEFAULT_STEPS, ...state.decks.map((d) => d.steps)),
     lanes,
     playSteps: state.decks.map((d) => ({ chan: d.chan, step: d.playStep })),
+    ...(!state.playing
+      ? {
+          clock: { ...seq.clock, playing: false, synced: false, anchors: [] },
+        }
+      : {}),
   }
 }
 
-export const applySeqPlayhead = (seq: SeqModel, playhead: SeqPlayhead): SeqModel => {
+export const applySeqPlayhead = (
+  seq: SeqModel,
+  playhead: SeqPlayhead,
+  atMs = 0,
+  rttMs = 0,
+): SeqModel => {
   const playSteps = playhead.decks.map((d) => ({ chan: d.chan, step: d.playStep }))
   const wasPlaying = seq.playing
+  const tempo =
+    Number.isFinite(playhead.tempo) && playhead.tempo > 0
+      ? playhead.tempo
+      : seq.tempo > 0
+        ? seq.tempo
+        : 120
+  const spb =
+    Number.isFinite(playhead.stepsPerBeat) && playhead.stepsPerBeat > 0
+      ? playhead.stepsPerBeat
+      : 4
+  const stepMs = 60000 / tempo / spb
+  if (!playhead.playing) {
+    return {
+      ...seq,
+      error: null,
+      beat: playhead.beat,
+      playing: false,
+      step: 0,
+      playSteps,
+      clock: {
+        ...seq.clock,
+        playing: false,
+        synced: false,
+        atMs,
+        stepMs: Number.isFinite(stepMs) && stepMs > 0 ? stepMs : 125,
+        anchors: [],
+        length: seq.length > 0 ? seq.length : DEFAULT_STEPS,
+      },
+      ...(wasPlaying ? { step: 0 } : {}),
+    }
+  }
+  const length = seq.length > 0 ? seq.length : DEFAULT_STEPS
+  const rttSteps = Number.isFinite(rttMs) && rttMs > 0 && stepMs > 0 ? rttMs / 2 / stepMs : 0
+  const anchors: SeqClockAnchor[] = playhead.decks.map((d) => ({
+    chan: d.chan,
+    step:
+      (Number.isFinite(d.position) && d.position >= 0 ? d.position : d.playStep) + rttSteps,
+    len: laneStepsForChan(seq, d.chan),
+  }))
+  if (anchors.length === 0) {
+    anchors.push({
+      chan: -1,
+      step: (Number.isFinite(playhead.position) ? playhead.position : playhead.step) + rttSteps,
+      len: length,
+    })
+  }
+  const observedRoot = Math.max(
+    0,
+    (Number.isFinite(playhead.position) ? playhead.position : playhead.step) + rttSteps,
+  )
+  const rootAnchor = anchors[0]!
+  const rootStep = Math.floor(positiveMod(observedRoot, rootAnchor.len))
+  const prev = seq.clock
+  if (prev.synced && prev.playing && prev.anchors.length > 0) {
+    const prevRoot = prev.anchors.find((a) => a.chan === rootAnchor.chan) ?? prev.anchors[0]!
+    const prevPos = seqClockPosition(prev, prevRoot.chan, atMs)
+    const drift = shortestStepDiff(observedRoot, prevPos.raw, rootAnchor.len)
+    const tempoSame = Math.abs(prev.stepMs - stepMs) < 0.001
+    const sameChannels =
+      prev.anchors.length === anchors.length &&
+      anchors.every((a) => prev.anchors.some((b) => b.chan === a.chan && b.len === a.len))
+    // The local clock free-runs smoothly between polls; only re-anchor on a
+    // real seek/tempo/lane change or substantial drift. This avoids the cursor
+    // twitching by a few ms every poll from network jitter.
+    if (tempoSame && sameChannels && Math.abs(drift) < 0.25) {
+      return {
+        ...seq,
+        error: null,
+        beat: playhead.beat,
+        playing: true,
+        step: rootStep,
+        playSteps,
+        clock: { ...prev, playing: true, synced: true },
+      }
+    }
+  }
   return {
     ...seq,
     error: null,
     beat: playhead.beat,
-    playing: playhead.playing,
-    step: playhead.playing ? playhead.step : 0,
+    playing: true,
+    step: rootStep,
     playSteps,
-    // On stop the old UI reset the displayed playhead to none; view derives
-    // playing/step from this model, so keeping step 0 is equivalent.
-    ...(wasPlaying && !playhead.playing ? { step: 0 } : {}),
+    clock: {
+      playing: true,
+      synced: true,
+      atMs: Number.isFinite(atMs) ? atMs : 0,
+      stepMs: Number.isFinite(stepMs) && stepMs > 0 ? stepMs : 125,
+      anchors,
+      length,
+    },
   }
 }
 
@@ -1326,9 +1506,14 @@ export const seqPollState = (
   return applySeqState(seq, state, decks)
 }
 
-export const seqPollPlayhead = (seq: SeqModel, playhead: SeqPlayhead): SeqModel => {
+export const seqPollPlayhead = (
+  seq: SeqModel,
+  playhead: SeqPlayhead,
+  atMs = 0,
+  rttMs = 0,
+): SeqModel => {
   if (seq.pending !== 0 || !playhead.ok) return seq
-  return applySeqPlayhead(seq, playhead)
+  return applySeqPlayhead(seq, playhead, atMs, rttMs)
 }
 
 export const seqPollFailed = (seq: SeqModel, message: string): SeqModel => ({ ...seq, error: message })
@@ -1659,17 +1844,160 @@ const seqRecordCompleted = (
 export const seqRecordStarted = (
   state: SeqRecordState,
   status: SeqRecordStatus,
-): SeqRecordState => seqRecordCompleted(state, status)
+  atMs = 0,
+): SeqRecordState => ({
+  ...seqRecordCompleted(state, status),
+  clientNotes: [],
+  held: [],
+  takeStartedAtMs: Number.isFinite(atMs) ? atMs : 0,
+})
 
 export const seqRecordStopped = (
   state: SeqRecordState,
   status: SeqRecordStatus,
-): SeqRecordState => seqRecordCompleted(state, status)
+): SeqRecordState => ({
+  ...seqRecordCompleted(state, status),
+  clientCapture: false,
+  clientNotes: [],
+  held: [],
+  takeStartedAtMs: 0,
+})
 
 export const seqRecordCancelled = (
   state: SeqRecordState,
   status: SeqRecordStatus,
-): SeqRecordState => seqRecordCompleted(state, status)
+): SeqRecordState => ({
+  ...seqRecordCompleted(state, status),
+  clientCapture: false,
+  clientNotes: [],
+  held: [],
+  takeStartedAtMs: 0,
+})
+
+/** Merge server-reported preview notes with client-recorded notes and
+ * held-note previews (client entries win on the same chan/step/pitch). */
+export const seqRecordClientPreview = (
+  record: SeqRecordState,
+): ReadonlyArray<SeqRecordNote> => {
+  const map = new Map<string, SeqRecordNote>()
+  const put = (n: SeqRecordNote): void => {
+    map.set(`${n.chan}:${n.step}:${n.note}`, n)
+  }
+  for (const n of record.notes) put(n)
+  for (const n of record.clientNotes) put(n)
+  for (const h of record.held) {
+    put({
+      chan: h.chan,
+      step: h.step,
+      note: h.note,
+      velocity: h.velocity,
+      duration: h.duration,
+    })
+  }
+  return [...map.values()].sort((a, b) => a.chan - b.chan || a.step - b.step || a.note - b.note)
+}
+
+const dedupeRecordNotes = (notes: ReadonlyArray<SeqRecordNote>): ReadonlyArray<SeqRecordNote> => {
+  const map = new Map<string, SeqRecordNote>()
+  for (const n of notes) map.set(`${n.chan}:${n.step}:${n.note}`, n)
+  return [...map.values()].sort((a, b) => a.chan - b.chan || a.step - b.step || a.note - b.note)
+}
+
+/** Start a client-tracked note during a browser-captured take. */
+export const seqRecordClientNoteOn = (
+  seq: SeqModel,
+  chan: number,
+  note: number,
+  velocity: number,
+  atMs?: number,
+): SeqModel => {
+  const record = seq.record
+  if (!record.recording || !record.clientCapture) return seq
+  const at = atMs !== undefined && Number.isFinite(atMs) ? atMs : seq.clock.atMs
+  if (record.countIn > 0 && record.takeStartedAtMs > 0) {
+    const tempo = seq.tempo > 0 && Number.isFinite(seq.tempo) ? seq.tempo : 120
+    const countInMs = record.countIn * Math.max(1, seq.bpb) * 60000 / tempo
+    if (at - record.takeStartedAtMs < countInMs) return seq
+  }
+  const pitch = clampNote(note)
+  const clock = seq.clock
+  const rawStart =
+    clock.playing && clock.synced ? seqClockPosition(clock, chan, at).raw : seq.step
+  const laneSteps = laneStepsForChan(seq, chan)
+  const q = quantizeRecordNote(rawStart, rawStart, record.quantize, laneSteps)
+  const held: SeqClientHeldNote = {
+    chan,
+    note: pitch,
+    velocity: clamp(Math.round(velocity), 1, 127),
+    rawStart,
+    step: q.step,
+    duration: q.duration,
+    startedAtMs: at,
+  }
+  return {
+    ...seq,
+    record: {
+      ...record,
+      held: [...record.held.filter((h) => !(h.chan === chan && h.note === pitch)), held],
+    },
+  }
+}
+
+/** Finish a client-tracked note: quantize its start/end and add it to the take. */
+export const seqRecordClientNoteOff = (
+  seq: SeqModel,
+  chan: number,
+  note: number,
+  atMs?: number,
+): SeqModel => {
+  const record = seq.record
+  if (!record.clientCapture || record.held.length === 0) return seq
+  const pitch = clampNote(note)
+  const idx = record.held.findIndex((h) => h.chan === chan && h.note === pitch)
+  if (idx < 0) return seq
+  const held = record.held[idx]!
+  const at = atMs !== undefined && Number.isFinite(atMs) ? atMs : held.startedAtMs
+  const stepMs = seq.clock.stepMs > 0 && Number.isFinite(seq.clock.stepMs) ? seq.clock.stepMs : 125
+  const rawEnd = held.rawStart + Math.max(0, at - held.startedAtMs) / stepMs
+  const laneSteps = laneStepsForChan(seq, chan)
+  const q = quantizeRecordNote(held.rawStart, rawEnd, record.quantize, laneSteps)
+  const completed: SeqRecordNote = {
+    chan: held.chan,
+    step: q.step,
+    note: held.note,
+    velocity: held.velocity,
+    duration: q.duration,
+  }
+  return {
+    ...seq,
+    record: {
+      ...record,
+      clientNotes: dedupeRecordNotes([...record.clientNotes, completed]),
+      held: record.held.filter((_, i) => i !== idx),
+    },
+  }
+}
+
+/** Finalize any still-held browser notes at stop/blur (provisional grid span). */
+export const seqRecordClientFinalizeHeld = (seq: SeqModel): SeqModel => {
+  const record = seq.record
+  if (!record.clientCapture || record.held.length === 0) return seq
+  const notes: SeqRecordNote[] = record.held.map((h) => ({
+    chan: h.chan,
+    step: h.step,
+    note: h.note,
+    velocity: h.velocity,
+    duration: h.duration,
+  }))
+  return {
+    ...seq,
+    record: {
+      ...record,
+      clientNotes: dedupeRecordNotes([...record.clientNotes, ...notes]),
+      held: [],
+    },
+  }
+}
 
 export const seqRecordActionFailed = (
   state: SeqRecordState,
@@ -1707,7 +2035,10 @@ export const seqRecordQuantizeUpdated = (
 
 export const seqRecordStatusText = (record: SeqRecordState): string => {
   if (record.error !== null) return `error — ${record.error}`
-  if (record.recording) return `rec ${record.elapsedSecs.toFixed(1)}s · ${record.recorded} notes`
+  if (record.recording) {
+    const count = Math.max(record.recorded, seqRecordClientPreview(record).length)
+    return `rec ${record.elapsedSecs.toFixed(1)}s · ${count} notes`
+  }
   if (record.recorded > 0) return `last take: ${record.recorded} notes`
   return "idle"
 }

@@ -857,13 +857,69 @@ browserTest("piano roll records keyboard notes quantized to the selected grid", 
       async () => (await H.getJson<any>("/api/seq/record")).recording === true,
     )
 
+    // The playhead is animated client-side at frame rate, not stepped by
+    // server polls: sample its CSS transform across a short interval.
+    await page.waitForFunction(
+      () => (document.querySelector("#seq-playhead") as HTMLElement | null)?.style.opacity === "1",
+      null,
+      { timeout: 5000 },
+    )
+    const cursorX = async () =>
+      (await page.locator("#seq-playhead").evaluate((el: Element) => {
+        const transform = (el as HTMLElement).style.transform || getComputedStyle(el).transform
+        const matrix = /matrix\(([^)]+)\)/.exec(transform)
+        if (matrix) {
+          const parts = matrix[1]!.split(",").map((v) => Number(v.trim()))
+          return parts[4] ?? 0
+        }
+        return Number(transform.replace(/[^0-9.-]/g, "")) || 0
+      })) as number
+    const cursor0 = await cursorX()
+    await page.waitForTimeout(80)
+    const cursor1 = await cursorX()
+    await page.waitForTimeout(160)
+    const cursor2 = await cursorX()
+    expect(cursor1 - cursor0).toBeGreaterThan(2)
+    expect(cursor2 - cursor1).toBeGreaterThan(10)
+
     // Holding a computer-keyboard note shows its quantized live preview in
-    // the focused roll lane while the take is in progress.
+    // the focused roll lane while the take is in progress, aligned with the
+    // client-side cursor.
     await page.keyboard.down("a")
     await page
       .locator("#seq-grid .roll-cell.preview")
       .first()
       .waitFor({ state: "visible", timeout: 5000 })
+    const alignment = await page.evaluate(() => {
+      const grid = document.querySelector("#seq-grid")
+      const ph = document.querySelector("#seq-playhead") as HTMLElement | null
+      const c0 = grid?.querySelector('[data-step="0"]') as HTMLElement | null
+      const c1 = grid?.querySelector('[data-step="1"]') as HTMLElement | null
+      if (!(grid instanceof HTMLElement) || ph === null || c0 === null || c1 === null) return null
+      const g = grid.getBoundingClientRect()
+      const r0 = c0.getBoundingClientRect()
+      const r1 = c1.getBoundingClientRect()
+      const matrix = /matrix\(([^)]+)\)/.exec(getComputedStyle(ph).transform)
+      if (!matrix) return null
+      const x = Number(matrix[1]!.split(",")[4]?.trim() ?? 0)
+      const stride = r1.left - r0.left
+      if (!(stride > 0)) return null
+      const watch = Array.from(grid.querySelectorAll(".roll-cell")).map((el) =>
+        Number((el as HTMLElement).dataset.step),
+      )
+      const len = Math.max(...watch.filter(Number.isFinite)) + 1
+      const preview = grid.querySelector(".roll-cell.preview") as HTMLElement | null
+      if (preview === null) return null
+      const cursorStep = (x - (r0.left - g.left)) / stride
+      return { cursorStep, previewStep: Number(preview.dataset.step), len }
+    })
+    if (alignment === null) throw new Error("could not measure playhead/preview alignment")
+    const rawDiff = Math.abs(alignment.cursorStep - alignment.previewStep)
+    const alignedDiff = Math.min(rawDiff, alignment.len - (rawDiff % alignment.len))
+    expect(
+      alignedDiff,
+      `preview step ${alignment.previewStep} near cursor ${alignment.cursorStep.toFixed(2)}`,
+    ).toBeLessThanOrEqual(2.6)
     await page.waitForTimeout(650)
     await page.keyboard.up("a")
     await page.waitForTimeout(200)
@@ -885,6 +941,7 @@ browserTest("piano roll records keyboard notes quantized to the selected grid", 
     )
     const notes = laneNotes(await H.getJson<any>(`/api/seq/scene/${temp.index}`), chan)
     expect(notes.length).toBeGreaterThanOrEqual(2)
+    expect(new Set(notes.map((n: any) => n.step)).size).toBeGreaterThanOrEqual(2)
     for (const note of notes) {
       expect(note.step % 4, `note start ${note.step} aligned to quantize 4`).toBe(0)
       expect(Number(note.duration) % 4, `note duration ${note.duration} aligned`).toBe(0)

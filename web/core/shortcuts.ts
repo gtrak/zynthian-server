@@ -32,6 +32,8 @@ export interface KeyDownPayload {
   readonly ctrl?: boolean
   readonly alt?: boolean
   readonly meta?: boolean
+  /** DOM event.timeStamp in ms (same origin as performance.now/rAF). */
+  readonly timeStamp?: number
 }
 
 /** Route hash without assuming a complete model in unit tests. */
@@ -111,14 +113,21 @@ export const keyDownMessage = (model: AppModel, p: KeyDownPayload): AppMessage |
     if (mod) return undefined
     if (p.repeat) return undefined
     if (model.keyboard.heldKeys.includes(k)) return undefined
-    return AppMessage.ShortcutKeyDown({ key: k, semitone })
+    return p.timeStamp !== undefined
+      ? AppMessage.ShortcutKeyDown({ key: k, semitone, atMs: p.timeStamp })
+      : AppMessage.ShortcutKeyDown({ key: k, semitone })
   }
   return undefined
 }
 
-export const keyUpMessage = (model: AppModel, p: { readonly key: string; readonly editable: boolean }): AppMessage | undefined => {
+export const keyUpMessage = (
+  model: AppModel,
+  p: { readonly key: string; readonly editable: boolean; readonly timeStamp?: number },
+): AppMessage | undefined => {
   if (p.editable) return undefined
   const k = p.key.toLowerCase()
   if (!model.keyboard.heldKeys.includes(k)) return undefined
-  return AppMessage.ShortcutKeyUp({ key: k })
+  return p.timeStamp !== undefined
+    ? AppMessage.ShortcutKeyUp({ key: k, atMs: p.timeStamp })
+    : AppMessage.ShortcutKeyUp({ key: k })
 }

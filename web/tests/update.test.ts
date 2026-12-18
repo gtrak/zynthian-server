@@ -702,7 +702,58 @@ describe("sequencer UI transitions", () => {
     const pending = { ...polled, seq: { ...polled.seq, pending: 1 } }
     expect(step(pending, AppMessage.SeqStatePolled({ state }))[0].seq.loaded).toBe(true) // ignored (same seq)
     const [started] = step(polled, AppMessage.ClickedSeqPlay())
-    const [ph] = step({ ...started, seq: { ...started.seq, pending: 0 } }, AppMessage.SeqPlayheadPolled({ phrase: 0, playhead: { ok: true, beat: 2, playing: true, playingSequences: 1, step: 4, decks: [{ chan: 0, playState: 1, playStep: 4 }] } }))
+    const [ph] = step(
+      { ...started, seq: { ...started.seq, pending: 0 } },
+      AppMessage.SeqPlayheadPolled({
+        phrase: 0,
+        playhead: {
+          ok: true,
+          beat: 2,
+          playing: true,
+          playingSequences: 1,
+          step: 4,
+          position: 4.25,
+          tempo: 120,
+          bpb: 4,
+          stepsPerBeat: 4,
+          decks: [{ chan: 0, playState: 1, playStep: 4, position: 4.25 }],
+        },
+        atMs: 1000,
+        rttMs: 0,
+      }),
+    )
+    expect(ph.seq.clock).toMatchObject({
+      playing: true,
+      synced: true,
+      atMs: 1000,
+      stepMs: 125,
+    })
+    expect(ph.seq.clock.anchors[0]).toMatchObject({ chan: 0, step: 4.25 })
+    // A later poll with negligible drift keeps the original anchor (smooth
+    // free-running cursor) while still updating the integer step.
+    const [ph2] = step(
+      ph,
+      AppMessage.SeqPlayheadPolled({
+        phrase: 0,
+        playhead: {
+          ok: true,
+          beat: 4,
+          playing: true,
+          playingSequences: 1,
+          step: 12,
+          position: 12.25,
+          tempo: 120,
+          bpb: 4,
+          stepsPerBeat: 4,
+          decks: [{ chan: 0, playState: 1, playStep: 12, position: 12.25 }],
+        },
+        atMs: 2000,
+        rttMs: 0,
+      }),
+    )
+    expect(ph2.seq.clock.atMs).toBe(1000)
+    expect(ph2.seq.clock.anchors[0]?.step).toBeCloseTo(4.25, 6)
+    expect(ph2.seq.step).toBe(12)
     expect(ph.seq.step).toBe(4)
     expect(ph.seq.playing).toBe(true)
     // while an edit is pending the poll is ignored

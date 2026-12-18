@@ -472,9 +472,22 @@ live deck sequences; `playing_sequences` is the engine-global count.
   "playing": false,
   "playing_sequences": 0,
   "step": 0,
-  "decks": [{"chan": 0, "play_state": 0, "play_step": 0}]
+  "position": 0.0,
+  "tempo": 120.0,
+  "bpb": 4,
+  "steps_per_beat": 4,
+  "decks": [{"chan": 0, "play_state": 0, "play_step": 0, "position": 0.0}]
 }
 ```
+
+`position` (root = first playing deck, and per deck) is the **fractional** engine
+step position (`getSequencePlayPosition / clocks_per_step`), plus `tempo`,
+`bpb` and `steps_per_beat`. The web client anchors a local transport clock from
+this fractional position (midpoint RTT-corrected on receipt) and then animates
+the playhead smoothly at frame rate with `performance.now()`/rAF; sparse polls
+only re-anchor on stop/start, tempo changes or drift > 0.25 step, so network
+jitter does not make the cursor jump. The same client clock drives keyboard
+recording quantization and live previews.
 
 ### `SeqSceneView` (`/api/seq/scenes`)
 
@@ -504,9 +517,11 @@ live deck sequences; `playing_sequences` is the engine-global count.
 `recorded` is the number of completed notes captured in the current/last take
 (held notes are finalized on stop); `elapsedSecs` runs while recording and is
 frozen at the stop time. While recording, `notes` is the live quantized take
-preview (`{chan,step,note,velocity,duration}` entries, including provisional
-grid-length entries for currently held notes); it is empty when idle/after
-stop.
+preview from server capture (`{chan,step,note,velocity,duration}` entries,
+including provisional grid-length entries for currently held notes); it is
+empty when idle/after stop. With `clientCapture: true` the server preview only
+contains hardware/routed captures — the browser merges its client-tracked
+keyboard preview locally until it submits the take on stop.
 
 ### Arrangement view (`/api/seq/arrangement`)
 
@@ -710,13 +725,17 @@ notes:
   against the engine phrase count), `chan` (0..15, default no channel filter),
   `countIn` (0..4 bars, default 0), `quantize` (grid in engine steps; one of
   `1, 2, 3, 4, 6, 8, 16`, default 1 = 1/16 step), `replace` (bool, default
-  false = overdub).  Invalid fields, an already active recording, or no live
-  decks answer a JSON 400.  Start launches the selected scene from position 0
-  through the same logic as `/api/seq/scene/play` (resets other lanes,
-  transport, persists `active`), snapshots the scene's tempo/step shapes from
-  the returned `SeqStateView`, and uses the transport-start instant captured
-  right after the play-state batch as `started_at` so timestamps align with
-  the engine playhead (not the later state-view round trip).
+  false = overdub), `clientCapture` (bool, default false).  Invalid fields, an
+  already active recording, or no live decks answer a JSON 400.  Start launches
+  the selected scene from position 0 through the same logic as
+  `/api/seq/scene/play` (resets other lanes, transport, persists `active`),
+  snapshots the scene's tempo/step shapes from the returned `SeqStateView`, and
+  uses the transport-start instant captured right after the play-state batch as
+  `started_at` so timestamps align with the engine playhead (not the later
+  state-view round trip).  With `clientCapture: true` the RT capture queue
+  still records hardware/routed MIDI but skips browser-queued `tx_synth` notes;
+  the browser tracks its own keyboard notes with the client transport clock and
+  submits them on stop.  `clientCapture: false` keeps full server capture.
 * Capture is RT-safe: `jack::process_callback` copies every channel message
   actually written to `midi_out` (queued `/ws/midi` notes and realtime-routed
   hardware/Launchpad transformed notes) into a lock-free 2048-entry queue only
@@ -738,8 +757,11 @@ notes:
   at the CC instant.  Events are filtered to the live deck channels (and
   `chan` when given).  While recording, `GET /api/seq/record` includes the
   normalized `notes` preview (completed notes plus provisional held notes).
-* `action:"stop"` finalizes held notes at the stop instant, then groups all
-  notes by channel.  For each
+* `action:"stop"` may include `notes` (client-captured notes, max 4096
+  `{chan,step,note,velocity,duration}` objects; validated and clamped to the
+  lane).  Held notes are finalized at the stop instant, client notes are merged
+  after server-captured notes (client timing wins on the same
+  `(chan,step,note)`), then all notes are grouped by channel.  For each
   channel with notes it ensures the deck pattern exists, then sends one ordered
   bridge batch: `selectPattern(pattern)`, optional `clearPattern(pattern)` when
   `replace` is true, `addNote(step, note, velocity, duration, 0.0)` for every

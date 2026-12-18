@@ -10,7 +10,7 @@
 // pointers.
 
 import { Effect, Queue, Schema, Stream } from "effect"
-import { Mount } from "effect/ui"
+import { Component, Mount } from "effect/ui"
 import { AppMessage } from "../domain/messages.js"
 
 export interface RollCellEvent {
@@ -113,4 +113,67 @@ export const RollDragMount = Mount.makeStream(
         ).pipe(Effect.forkScoped)
       }),
     ),
+)
+
+
+/** Smooth client-side playhead overlay.  Tracks the engine transport clock
+ * completely client-side between sparse server sync polls; the mount reads
+ * the rendered step columns so it stays aligned through scrolling and zoom. */
+export const SeqPlayheadMount = Mount.make(
+  "SeqPlayhead",
+  {
+    args: {
+      playing: Schema.Boolean,
+      anchorStep: Schema.Number,
+      anchorAtMs: Schema.Number,
+      stepMs: Schema.Number,
+      length: Schema.Int,
+    },
+  },
+  (node: HTMLElement, initial, changes) =>
+    Effect.gen(function*() {
+      let cfg = initial
+      const render = (now: number): void => {
+        if (!cfg.playing) {
+          node.style.opacity = "0"
+          return
+        }
+        const grid = node.parentElement
+        if (grid === null) return
+        const sample = grid.querySelector('[data-step="0"]')
+        if (!(sample instanceof HTMLElement)) return
+        const next = grid.querySelector('[data-step="1"]')
+        const gridRect = grid.getBoundingClientRect()
+        const r0 = sample.getBoundingClientRect()
+        const r1 = next instanceof HTMLElement ? next.getBoundingClientRect() : null
+        const x0 = r0.left - gridRect.left
+        const stride = r1 !== null ? r1.left - r0.left : r0.width + 2
+        const len = cfg.length > 0 ? cfg.length : 1
+        const stepMs = cfg.stepMs > 0 && Number.isFinite(cfg.stepMs) ? cfg.stepMs : 125
+        const raw = cfg.anchorStep + (now - cfg.anchorAtMs) / stepMs
+        const wrapped = ((raw % len) + len) % len
+        node.style.opacity = "1"
+        node.style.transform = `translateX(${x0 + wrapped * stride}px)`
+      }
+      let raf = 0
+      const tick = (now: number): void => {
+        render(now)
+        raf = requestAnimationFrame(tick)
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          raf = requestAnimationFrame(tick)
+          return () => cancelAnimationFrame(raf)
+        }),
+        (stop) => Effect.sync(stop),
+      )
+      yield* Stream.runForEach(changes, (next) =>
+        Effect.sync(() => {
+          cfg = next
+          render(typeof performance !== "undefined" ? performance.now() : 0)
+        }),
+      ).pipe(Effect.forkScoped)
+      yield* Effect.never
+      return Component.noop
+    }),
 )

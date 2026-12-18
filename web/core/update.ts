@@ -90,6 +90,9 @@ import {
   seqQueueFailed,
   seqRecordActionFailed,
   seqRecordCancelled,
+  seqRecordClientFinalizeHeld,
+  seqRecordClientNoteOff,
+  seqRecordClientNoteOn,
   seqRecordCountInUpdated,
   seqRecordFailed,
   seqRecordFetched,
@@ -276,13 +279,15 @@ const releaseAll = (model: AppModel): UpdateResult => {
     _tag: "MidiSynth",
     bytes: [0x80 | chan, note, 0],
   }))
-  return [
-    {
-      ...model,
-      keyboard: { ...model.keyboard, activeUi: [], heldKeys: [], pointers: [] },
-    },
-    cmds,
-  ]
+  const released: AppModel = {
+    ...model,
+    keyboard: { ...model.keyboard, activeUi: [], heldKeys: [], pointers: [] },
+  }
+  const next =
+    released.seq.record.clientCapture && released.seq.record.held.length > 0
+      ? { ...released, seq: seqRecordClientFinalizeHeld(released.seq) }
+      : released
+  return [next, cmds]
 }
 
 const panicAll = (model: AppModel): UpdateResult => {
@@ -320,31 +325,34 @@ const toggleSeqPlay = (model: AppModel): UpdateResult => {
 
 const focusChannel = (model: AppModel): number => deckChannel(focusDeck(model))
 
-const addUiNote = (model: AppModel, note: number, velocity: number): UpdateResult => {
+const addUiNote = (
+  model: AppModel,
+  note: number,
+  velocity: number,
+  atMs?: number,
+): UpdateResult => {
   if (model.keyboard.activeUi.includes(note)) return [model, []]
   const chan = focusChannel(model)
-  return [
-    {
-      ...model,
-      keyboard: { ...model.keyboard, activeUi: [...model.keyboard.activeUi, note] },
-    },
-    [{ _tag: "MidiSynth", bytes: [0x90 | chan, note, clamp(velocity, 1, 127)] }],
-  ]
+  const next: AppModel = {
+    ...model,
+    keyboard: { ...model.keyboard, activeUi: [...model.keyboard.activeUi, note] },
+    seq: seqRecordClientNoteOn(model.seq, chan, note, velocity, atMs),
+  }
+  return [next, [{ _tag: "MidiSynth", bytes: [0x90 | chan, note, clamp(velocity, 1, 127)] }]]
 }
 
-const removeUiNote = (model: AppModel, note: number): UpdateResult => {
+const removeUiNote = (model: AppModel, note: number, atMs?: number): UpdateResult => {
   if (!model.keyboard.activeUi.includes(note)) return [model, []]
   const chan = focusChannel(model)
-  return [
-    {
-      ...model,
-      keyboard: {
-        ...model.keyboard,
-        activeUi: model.keyboard.activeUi.filter((n) => n !== note),
-      },
+  const next: AppModel = {
+    ...model,
+    keyboard: {
+      ...model.keyboard,
+      activeUi: model.keyboard.activeUi.filter((n) => n !== note),
     },
-    [{ _tag: "MidiSynth", bytes: [0x80 | chan, note, 0] }],
-  ]
+    seq: seqRecordClientNoteOff(model.seq, chan, note, atMs),
+  }
+  return [next, [{ _tag: "MidiSynth", bytes: [0x80 | chan, note, 0] }]]
 }
 
 const closeSheet = (model: AppModel): UpdateResult => {
@@ -994,7 +1002,10 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
 
     case "SeqPlayheadPolled": {
       if (msg.phrase !== model.seqScene) return noCmd(model)
-      return noCmd({ ...model, seq: seqPollPlayhead(model.seq, msg.playhead) })
+      return noCmd({
+        ...model,
+        seq: seqPollPlayhead(model.seq, msg.playhead, msg.atMs ?? 0, msg.rttMs ?? 0),
+      })
     }
 
     case "SeqPollFailed": {
@@ -1489,7 +1500,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       ]
       let next: AppModel = { ...model, keyboard: { ...model.keyboard, pointers } }
       const cmds: CoreCmd[] = []
-      const noted = addUiNote(next, hit.note, hit.velocity)
+      const noted = addUiNote(next, hit.note, hit.velocity, msg.atMs)
       next = noted[0]
       cmds.push(...noted[1])
       return [next, cmds]
@@ -1502,7 +1513,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       const hit = hitSurface(model.surface, model.octave, model.canvas, msg.x, msg.y)
       if (hit._tag === "Key" && hit.note === pointer.target.note) return noCmd(model)
       // release previous
-      const rel = removeUiNote(model, pointer.target.note)
+      const rel = removeUiNote(model, pointer.target.note, msg.atMs)
       let next = rel[0]
       const cmds: CoreCmd[] = [...rel[1]]
       if (hit._tag === "Key") {
@@ -1512,7 +1523,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
             : p,
         )
         next = { ...next, keyboard: { ...next.keyboard, pointers } }
-        const noted = addUiNote(next, hit.note, hit.velocity)
+        const noted = addUiNote(next, hit.note, hit.velocity, msg.atMs)
         next = noted[0]
         cmds.push(...noted[1])
       } else {
@@ -1537,7 +1548,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       if (pointer.target._tag === "Pad") {
         cmds.push({ _tag: "LpAction", action: { _tag: "Pad", i: pointer.target.index, on: false, vel: 0 } })
       } else {
-        const rel = removeUiNote(next, pointer.target.note)
+        const rel = removeUiNote(next, pointer.target.note, msg.atMs)
         next = rel[0]
         cmds.push(...rel[1])
       }
@@ -1553,7 +1564,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       }
       const note = next.octave + msg.semitone
       if (note > keyboardEnd(next.octave)) return noCmd(next)
-      return addUiNote(next, note, 100)
+      return addUiNote(next, note, 100, msg.atMs)
     }
 
     case "ShortcutKeyUp": {
@@ -1565,7 +1576,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
       }
       const semitone = SETTINGS_KEY.semitoneMap[key]
       if (semitone === undefined) return noCmd(cleared)
-      return removeUiNote(cleared, cleared.octave + semitone)
+      return removeUiNote(cleared, cleared.octave + semitone, msg.atMs)
     }
 
     case "WindowBlurred": {
@@ -3158,13 +3169,31 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     case "ClickedSeqRecord": {
       const record = model.seq.record
       if (record.pending > 0 || model.seq.scenesBusy) return noCmd(model)
-      const requested = seqRecordRequested(record)
+      if (record.recording) {
+        const finalizedSeq = seqRecordClientFinalizeHeld(model.seq)
+        const stopRecord = finalizedSeq.record
+        const notes =
+          stopRecord.clientCapture && stopRecord.clientNotes.length > 0
+            ? [...stopRecord.clientNotes]
+            : []
+        const next: AppModel = {
+          ...model,
+          seq: { ...finalizedSeq, record: seqRecordRequested(stopRecord) },
+        }
+        const cmd: CoreCmd =
+          notes.length > 0 ? { _tag: "SeqRecordStop", notes } : { _tag: "SeqRecordStop" }
+        return [next, [cmd]]
+      }
+      const requested: typeof record = {
+        ...seqRecordRequested(record),
+        clientCapture: true,
+        clientNotes: [],
+        held: [],
+        takeStartedAtMs: 0,
+      }
       const next: AppModel = {
         ...model,
         seq: { ...model.seq, record: requested },
-      }
-      if (record.recording) {
-        return [next, [{ _tag: "SeqRecordStop" }]]
       }
       return [
         next,
@@ -3176,6 +3205,7 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
             countIn: record.countIn,
             quantize: record.quantize,
             replace: record.replace,
+            clientCapture: true,
           },
         ],
       ]
@@ -3214,12 +3244,15 @@ export const update = (model: AppModel, msg: AppMessage): UpdateResult => {
     }
 
     case "SeqRecordStarted": {
-      const nextRecord = seqRecordStarted(model.seq.record, msg.status)
+      const nextRecord = seqRecordStarted(model.seq.record, msg.status, msg.atMs ?? 0)
       const nextSeq = {
         ...model.seq,
         record: nextRecord,
         playing: msg.status.recording ? true : model.seq.playing,
         step: msg.status.recording ? 0 : model.seq.step,
+        clock: msg.status.recording
+          ? { ...model.seq.clock, playing: true, synced: false, anchors: [] }
+          : model.seq.clock,
         scenes: model.seq.scenes.map((scene) =>
           scene.index === model.seqScene && msg.status.recording
             ? { ...scene, playing: true }

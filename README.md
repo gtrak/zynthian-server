@@ -81,10 +81,11 @@ SysEx. See [`NOTICE`](NOTICE) for the full per-component breakdown.
 * **Scenes** (engine phrase rows in scene 0): add, duplicate, rename, remove, select and
   play/stop, with per-scene grid/roll editing, undo/redo and timing controls
   (metronome mode/volume, swing, quantise).
-* **MIDI recording** straight from the box: capture routed hardware, Launchpad and
-  browser keyboard notes at the JACK output into the selected scene (R / ● rec),
-  quantising both starts and durations to the selected grid, with count-in bars,
-  live quantized roll previews, overdub or replace, and undoable takes.
+* **MIDI recording** straight from the box: routed hardware/Launchpad MIDI is
+  captured at the JACK output while browser keyboard notes are tracked client-side
+  against a smooth client-side playhead clock (R / ● rec), quantising both starts
+  and durations to the selected grid with immediate aligned live previews, count-in
+  bars, overdub or replace, and undoable takes.
 * **Song arrangement**: chain scenes with repeat counts and optional loop; play/stop
   hands-free with automatic scene advances, persisted in `webui-seq.json`.
 * Tempo, transport, pattern length, note add/remove, two-step clear and playhead polling.

@@ -207,6 +207,9 @@ pub struct SeqPlayDeckView {
     pub chan: u8,
     pub play_state: u8,
     pub play_step: u32,
+    /// Fractional step position (engine clock / clocks_per_step) for the
+    /// client-side playhead clock.
+    pub position: f32,
 }
 
 #[derive(serde::Serialize)]
@@ -216,6 +219,11 @@ pub struct SeqPlayheadView {
     pub playing: bool,
     pub playing_sequences: u64,
     pub step: u32,
+    /// Fractional step of the first playing deck (0 when stopped).
+    pub position: f32,
+    pub tempo: f64,
+    pub bpb: u8,
+    pub steps_per_beat: u32,
     pub decks: Vec<SeqPlayDeckView>,
 }
 
@@ -677,9 +685,14 @@ pub async fn playhead_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<Value, SeqA
             return Err(bad_request(format!("phrase {phrase} does not exist")));
         }
     }
+    let tempo = rpc.get_tempo().await?;
+    let bpb = rpc.get_bpb().await?;
+    let ppqn = rpc.get_ppqn().await?;
     let beat = rpc.get_beat().await?;
     let playing_sequences = rpc.get_playing_sequences().await?;
     let mut decks = Vec::new();
+    let mut fallback_spb = 0u32;
+    let mut playing_spb: Option<u32> = None;
     for chan in channels {
         let play_state = rpc.get_play_state(SEQ_SCENE, phrase, chan).await?;
         let position = rpc
@@ -692,24 +705,40 @@ pub async fn playhead_for_phrase(rpc: &SeqRpc, phrase: u8) -> Result<Value, SeqA
             Some(pattern) => rpc.get_clocks_per_step(pattern).await?,
             None => 0,
         };
+        let spb = steps_per_beat(ppqn, clocks_per_step);
+        if fallback_spb == 0 {
+            fallback_spb = spb;
+        }
+        if play_state_is_playing(play_state) && playing_spb.is_none() {
+            playing_spb = Some(spb);
+        }
+        let position_steps = if clocks_per_step > 0 {
+            position as f32 / clocks_per_step as f32
+        } else {
+            0.0
+        };
         decks.push(SeqPlayDeckView {
             chan,
             play_state,
             play_step: clock_to_step(position, clocks_per_step),
+            position: position_steps,
         });
     }
     let playing = decks.iter().any(|d| play_state_is_playing(d.play_state));
-    let step = decks
-        .iter()
-        .find(|d| play_state_is_playing(d.play_state))
-        .map(|d| d.play_step)
-        .unwrap_or(0);
+    let first_playing = decks.iter().find(|d| play_state_is_playing(d.play_state));
+    let step = first_playing.map(|d| d.play_step).unwrap_or(0);
+    let position = first_playing.map(|d| d.position).unwrap_or(0.0);
+    let steps_per_beat = playing_spb.unwrap_or(fallback_spb);
     let view = SeqPlayheadView {
         ok: true,
         beat,
         playing,
         playing_sequences,
         step,
+        position,
+        tempo,
+        bpb,
+        steps_per_beat,
         decks,
     };
     to_value(&view).map_err(SeqApiError::Seq)

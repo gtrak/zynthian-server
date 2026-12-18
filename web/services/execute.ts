@@ -969,10 +969,15 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
             countIn: cmd.countIn,
             quantize: cmd.quantize,
             replace: cmd.replace,
+            clientCapture: cmd.clientCapture === true,
           })
           .pipe(
             Effect.match({
-              onSuccess: (r) => AppMessage.SeqRecordStarted({ status: r.status }),
+              onSuccess: (r) =>
+                AppMessage.SeqRecordStarted({
+                  status: r.status,
+                  atMs: typeof performance !== "undefined" ? performance.now() : 0,
+                }),
               onFailure: (e) => AppMessage.SeqRecordActionFailed({ message: e.message }),
             }),
           )
@@ -981,7 +986,17 @@ export const executeCoreCmd = (cmd: CoreCmd): Effect.Effect<AppMessage, never, C
     case "SeqRecordStop":
       return Effect.gen(function*() {
         const { api } = yield* coreServices
-        return yield* api.seqRecordPost({ action: "stop" }).pipe(
+        const body: Record<string, unknown> = { action: "stop" }
+        if (cmd.notes !== undefined && cmd.notes.length > 0) {
+          body.notes = cmd.notes.map((n) => ({
+            chan: n.chan,
+            step: n.step,
+            note: n.note,
+            velocity: n.velocity,
+            duration: n.duration,
+          }))
+        }
+        return yield* api.seqRecordPost(body).pipe(
           Effect.match({
             onSuccess: (r) =>
               AppMessage.SeqRecordStopped({

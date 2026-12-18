@@ -601,6 +601,10 @@ struct Shared {
     /// Armed by `seq_record`; while true every channel message actually
     /// written to `midi_out` is copied into `record_q` (lock-free).
     record_on: std::sync::atomic::AtomicBool,
+    /// Whether browser-queued `tx_synth` messages are included in recording.
+    /// Client-capture takes skip them so the browser can record its own
+    /// keyboard notes without duplicates while hardware routes still capture.
+    record_synth: std::sync::atomic::AtomicBool,
     record_q: ArrayQueue<MidiPacket>,
     record_dropped: std::sync::atomic::AtomicU32,
 }
@@ -711,6 +715,7 @@ impl JackBridge {
             audio_seq: std::sync::atomic::AtomicU32::new(0),
             audio_wanted: std::sync::atomic::AtomicBool::new(false),
             record_on: std::sync::atomic::AtomicBool::new(false),
+            record_synth: std::sync::atomic::AtomicBool::new(true),
             record_q: ArrayQueue::new(2048),
             record_dropped: std::sync::atomic::AtomicU32::new(0),
         });
@@ -861,7 +866,17 @@ impl JackBridge {
     /// drains anything left from a previous take so a later take never sees
     /// stale events.
     pub fn set_recording(&self, on: bool) {
+        self.set_recording_mode(on, true);
+    }
+
+    /// Like `set_recording`, with control over whether browser-queued synth
+    /// messages (`tx_synth`) are captured. Hardware `midi_out` writes are
+    /// always captured while `on` is true.
+    pub fn set_recording_mode(&self, on: bool, include_synth: bool) {
         while self.shared.record_q.pop().is_some() {}
+        self.shared
+            .record_synth
+            .store(include_synth, std::sync::atomic::Ordering::SeqCst);
         self.shared
             .record_on
             .store(on, std::sync::atomic::Ordering::SeqCst);
@@ -1097,6 +1112,10 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
     let recording = shared
         .record_on
         .load(std::sync::atomic::Ordering::Relaxed);
+    let record_synth = recording
+        && shared
+            .record_synth
+            .load(std::sync::atomic::Ordering::Relaxed);
     unsafe {
         let buf = jack_port_get_buffer(shared.midi_out, nframes);
         jack_midi_clear_buffer(buf);
@@ -1108,7 +1127,7 @@ extern "C" fn process_callback(nframes: c_uint, arg: *mut c_void) -> c_int {
             match shared.tx_synth.pop() {
                 Some(pkt) => {
                     if jack_midi_event_write(buf, 0, pkt.data.as_ptr(), pkt.len as usize) == 0
-                        && recording
+                        && record_synth
                         && is_channel_midi(&pkt)
                     {
                         push_record(shared, pkt);

@@ -888,19 +888,19 @@ describe("core command interpreter", () => {
     expect(await runCore(executeCoreCmd({ _tag: "FetchSeqRecord" }), { api })).toEqual(
       AppMessage.SeqRecordFetched({ status: seqRecordStatusFixture({ phrase: 1 }) }),
     )
-    expect(
-      await runCore(
-        executeCoreCmd({
-          _tag: "SeqRecordStart",
-          phrase: 1,
-          chan: null,
-          countIn: 2,
-          quantize: 8,
-          replace: true,
-        }),
-        { api },
-      ),
-    ).toEqual(AppMessage.SeqRecordStarted({ status: startedStatus }))
+    const startedMsg = await runCore(
+      executeCoreCmd({
+        _tag: "SeqRecordStart",
+        phrase: 1,
+        chan: null,
+        countIn: 2,
+        quantize: 8,
+        replace: true,
+      }),
+      { api },
+    )
+    expect(startedMsg).toMatchObject({ _tag: "SeqRecordStarted", status: startedStatus })
+    expect(startedMsg._tag === "SeqRecordStarted" && typeof startedMsg.atMs).toBe("number")
     expect(
       await runCore(executeCoreCmd({ _tag: "SeqRecordStop" }), { api }),
     ).toEqual(
@@ -924,6 +924,7 @@ describe("core command interpreter", () => {
         countIn: 2,
         quantize: 8,
         replace: true,
+        clientCapture: false,
       },
       { action: "stop" },
       { action: "cancel" },

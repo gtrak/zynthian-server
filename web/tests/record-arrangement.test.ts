@@ -15,7 +15,9 @@ import {
 import {
   applySeqArrangementView,
   applySeqEditView,
+  applySeqPlayhead,
   applySeqRecordStatus,
+  applySeqState,
   parseSeqArrangementRepeats,
   parseSeqRecordCountIn,
   parseSeqRecordQuantize,
@@ -41,7 +43,9 @@ import {
   seqRecordCountInUpdated,
   seqRecordFailed,
   seqRecordFetched,
+  seqRecordClientPreview,
   seqRecordQuantizeUpdated,
+  seqRecordStatusText,
   seqRecordRequested,
   seqRecordStarted,
   seqRecordStatusText,
@@ -531,6 +535,9 @@ describe("record update transitions", () => {
     }
     const [starting, startCmds] = step(m, AppMessage.ClickedSeqRecord())
     expect(starting.seq.record.pending).toBe(1)
+    expect(starting.seq.record.clientCapture).toBe(true)
+    expect(starting.seq.record.clientNotes).toEqual([])
+    expect(starting.seq.record.held).toEqual([])
     expect(startCmds).toEqual([
       {
         _tag: "SeqRecordStart",
@@ -539,6 +546,7 @@ describe("record update transitions", () => {
         countIn: 2,
         quantize: 8,
         replace: false,
+        clientCapture: true,
       },
     ])
 
@@ -601,6 +609,106 @@ describe("record update transitions", () => {
     )
     expect(cancelled.seq.record.recording).toBe(false)
     expect(cancelled.seq.record.pending).toBe(0)
+  })
+
+  test("client-tracked recording quantizes browser keys and sends notes on stop", () => {
+    const base = loadedModel()
+    const decks = decksOf(base)
+    const playing = applySeqPlayhead(
+      applySeqState(base.seq, seqStateFixture(), decks),
+      {
+        ok: true,
+        beat: 0,
+        playing: true,
+        playingSequences: 1,
+        step: 0,
+        position: 0,
+        tempo: 120,
+        bpb: 4,
+        stepsPerBeat: 4,
+        decks: [{ chan: 0, playState: 1, playStep: 0, position: 0 }],
+      },
+      1000,
+      0,
+    )
+    const recording: AppModel = {
+      ...base,
+      seqView: "roll",
+      location: { hash: "#/seq", historySheet: null, from: null },
+      seq: {
+        ...playing,
+        record: {
+          ...playing.record,
+          recording: true,
+          phrase: 0,
+          quantize: 4,
+          clientCapture: true,
+          takeStartedAtMs: 1000,
+        },
+      },
+    }
+    // Key down at +300 ms = raw step 2.4 -> quantized grid 4 => step 4.
+    const [down, downCmds] = step(
+      recording,
+      AppMessage.ShortcutKeyDown({ key: "a", semitone: 0, atMs: 1300 }),
+    )
+    expect(downCmds[0]?._tag).toBe("MidiSynth")
+    expect(down.seq.record.held).toHaveLength(1)
+    expect(down.seq.record.held[0]).toMatchObject({
+      chan: 0,
+      note: 48,
+      velocity: 100,
+      step: 4,
+      duration: 4,
+    })
+    expect(seqRecordClientPreview(down.seq.record)).toEqual([
+      { chan: 0, step: 4, note: 48, velocity: 100, duration: 4 },
+    ])
+    expect(seqRecordStatusText(down.seq.record)).toContain("1 notes")
+    // Release at +1300 ms: raw end 10.4 -> quantized end 12 => duration 8.
+    const [up] = step(down, AppMessage.ShortcutKeyUp({ key: "a", atMs: 2300 }))
+    expect(up.seq.record.held).toEqual([])
+    expect(up.seq.record.clientNotes).toEqual([
+      { chan: 0, step: 4, note: 48, velocity: 100, duration: 8 },
+    ])
+    expect(seqRecordClientPreview(up.seq.record)).toEqual([
+      { chan: 0, step: 4, note: 48, velocity: 100, duration: 8 },
+    ])
+
+    // Stopping sends the client notes with the stop command.
+    const [stopping, stopCmds] = step(up, AppMessage.ClickedSeqRecord())
+    expect(stopCmds).toEqual([
+      {
+        _tag: "SeqRecordStop",
+        notes: [{ chan: 0, step: 4, note: 48, velocity: 100, duration: 8 }],
+      },
+    ])
+    expect(stopping.seq.record.pending).toBe(1)
+    // A held key is finalized as a provisional grid-length note at stop.
+    const [heldDown] = step(
+      recording,
+      AppMessage.ShortcutKeyDown({ key: "s", semitone: 2, atMs: 1300 }),
+    )
+    const [, heldStopCmds] = step(heldDown, AppMessage.ClickedSeqRecord())
+    expect(heldStopCmds).toEqual([
+      {
+        _tag: "SeqRecordStop",
+        notes: [{ chan: 0, step: 4, note: 50, velocity: 100, duration: 4 }],
+      },
+    ])
+    // Stopped/cancelled responses clear the client take.
+    const [stopped] = step(
+      stopping,
+      AppMessage.SeqRecordStopped({
+        status: seqRecordStatusFixture({ recorded: 1 }),
+        recorded: 1,
+        channels: [0],
+        view: seqStateFixture(),
+      }),
+    )
+    expect(stopped.seq.record.clientCapture).toBe(false)
+    expect(stopped.seq.record.clientNotes).toEqual([])
+    expect(stopped.seq.record.held).toEqual([])
   })
 
   test("count-in/quantize selects guard recording and surface failures", () => {

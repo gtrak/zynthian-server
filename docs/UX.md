@@ -482,9 +482,19 @@ open; **R** or `● rec` toggles recording (FL Studio's record binding). The
 `grid` selector (`step` / `2 steps` / `beat` / `2 beats` / `bar`) sets the
 quantize grid: recorded note starts and durations snap to grid multiples and
 wrap into the lane, and count-in bars gate input without shifting timestamps
-off the transport playhead. While recording, the roll shows quantized live
-preview cells (including currently held notes) on the focused lane; stopping
-finalizes held notes too and the preview becomes real pattern notes.
+off the transport playhead.
+
+The playhead is tracked **client-side**: a sparse `/api/seq/playhead` poll
+supplies the fractional engine step plus tempo/steps-per-beat and anchors a
+local `performance.now()` clock, and a requestAnimationFrame overlay animates
+the cursor continuously between syncs (small network-jitter drift is ignored
+so it never twitches). Browser keyboard/on-screen key input uses that same
+local clock for note-on/off timestamps and quantization, so the quantized live
+preview cells (including held notes) appear immediately and stay visually
+aligned with the cursor; stopping sends the client take with the existing
+server-captured hardware notes and finalizes them together. The roll preview
+is therefore live rather than waiting on the 250 ms recorder poll, and held
+notes are finalized on stop/blur too.
 
 **Stop recording** (`■ stop` or `R`) finalizes the take and keeps the transport
 playing — DAW-style, so you can audition the recorded pattern straight away;
